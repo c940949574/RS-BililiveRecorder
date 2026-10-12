@@ -1,0 +1,35 @@
+<Project>
+    <PropertyGroup>
+        <Copyright>Copyright © 2018-2026 Genteure</Copyright>
+        <Authors>Genteure</Authors>
+        <Company>$(Authors)</Company>
+        <LangVersion>11.0</LangVersion>
+        <Nullable>enable</Nullable>
+        <SolutionName>BililiveRecorder</SolutionName>
+    </PropertyGroup>
+    <Target Name="_DisableCommandLineWarnings" BeforeTargets="ValidateCommandLineProperties">
+        <!-- Disable warning message -->
+        <!-- warning NETSDK1179: One of '- -self-contained' or '- -no-self-contained' options are required when '- -runtime' is used. -->
+        <!--<Message Importance="High" Text="DEBUG1: $(_CommandLineDefinedRuntimeIdentifier) $(_CommandLineDefinedSelfContained) $(TargetFrameworkIdentifier) $([MSBuild]::VersionGreaterThanOrEquals($(TargetFrameworkVersion), '6.0'))"/>-->
+        <PropertyGroup 
+            Condition="'$(_CommandLineDefinedRuntimeIdentifier)' == 'true' and
+                   '$(TargetFrameworkIdentifier)' == '.NETCoreApp' and
+                   $([MSBuild]::VersionGreaterThanOrEquals($(TargetFrameworkVersion), '6.0'))">
+            <_CommandLineDefinedSelfContained>true</_CommandLineDefinedSelfContained>
+        </PropertyGroup>
+        <!--<Message Importance="High" Text="DEBUG12 $(_CommandLineDefinedRuntimeIdentifier) $(_CommandLineDefinedSelfContained) $(TargetFrameworkIdentifier) $([MSBuild]::VersionGreaterThanOrEquals($(TargetFrameworkVersion), '6.0'))"/>-->
+    </Target>
+    <ItemGroup>
+        <PackageReference Include="Microsoft.CodeAnalysis.BannedApiAnalyzers" Version="5.6.0">
+            <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+            <PrivateAssets>all</PrivateAssets>
+        </PackageReference>
+        <PackageReference Include="GitVersion.MsBuild" Version="6.8.2">
+            <PrivateAssets>all</PrivateAssets>
+            <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+        </PackageReference>
+    </ItemGroup>
+    <ItemGroup>
+        <AdditionalFiles Include="$(MSBuildThisFileDirectory)BannedSymbols.txt" Link="BannedSymbols.txt"/>
+    </ItemGroup>
+</Project>
