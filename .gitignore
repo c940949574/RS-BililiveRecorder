@@ -266,3 +266,8 @@ BililiveRecorder.Cli/Properties/launchSettings.json
 
 **/*.received.*
 BililiveRecorder.Web/embeded/ui/
+release-out/
+
+
+# 本地备份文件（如图标回退用的 *.orig），不进版本库
+*.orig
