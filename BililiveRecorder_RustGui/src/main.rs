@@ -6,7 +6,6 @@ mod series;
 use api::{ApiClient, Room};
 use config::Kind;
 use eframe::egui;
-use egui_plot::{Line, Plot, Polygon};
 use launcher::Launcher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -320,7 +319,6 @@ struct App {
     /// 从核心 API 拿到的真实录播文件目录（连上外部核心时与本地推断可能不同）
     api_workdir: Option<String>,
     logs: Vec<api::LogEntry>,
-    elapsed: f64,
     /// 关窗收尾只做一次，避免重复停核心
     shutting_down: bool,
     /// 设置窗口当前页签：0 连接与界面，1 常用录制，2 高级录制
@@ -342,6 +340,8 @@ struct App {
     room_dialog: Option<RoomDialog>,
     /// 日志级别筛选："" 表示全部
     log_level: String,
+    /// 自动录制按钮的彩色图标（首帧加载后缓存）
+    auto_icon: Option<egui::TextureHandle>,
 }
 
 impl App {
@@ -363,12 +363,13 @@ impl App {
             last_poll: Instant::now() - Duration::from_secs(10),
             status: String::new(), add_room_input: String::new(),
             show_settings: false, show_logs: false, logs: Vec::new(), api_workdir: None,
-            elapsed: 0.0, shutting_down: false,
+            shutting_down: false,
             settings_tab: 0, settings: SettingsState::default(),
             import_preview: None,
             sort_mode: 0, filter: 0, search: String::new(), show_meta: true,
             pending_delete: None, room_dialog: None, log_level: String::new(),
             confirm_auto_off: false,
+            auto_icon: None,
         }
     }
 
@@ -876,7 +877,7 @@ impl App {
                     let s = self.series.entry(r.key()).or_insert_with(|| Series::new(self.cfg.max_points));
                     if r.recording {
                         s.push(Sample {
-                            time: self.elapsed,
+                            time: now_secs(),
                             mbps: r.io_stats.network_mbps,
                             disk_mbps: r.io_stats.disk_mbps,
                         });
@@ -1024,7 +1025,6 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
-        self.elapsed += ctx.input(|i| i.unstable_dt as f64);
 
         // 关窗前收尾：停掉录制（让 FLV 正常写完）并结束自己拉起的录制核心。
         // eframe 在部分平台是直接 exit(0) 退出，不会走 Drop，所以必须在这里做，
@@ -1047,6 +1047,11 @@ impl eframe::App for App {
         // 已经在收尾了，不再拉取房间列表、不再画界面
         if self.shutting_down {
             return;
+        }
+
+        // 首帧把自动录制按钮的彩色图标注册成纹理
+        if self.auto_icon.is_none() {
+            self.auto_icon = load_auto_icon(ctx);
         }
 
         // 第一次打开录制设置页时读一遍核心配置
@@ -1090,7 +1095,10 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("录播姬");
+                ui.set_height(30.0);
+                ui.add(egui::Label::new(
+                    egui::RichText::new("录播姬").size(18.0).strong().color(self.th.text),
+                ));
                 ui.separator();
                 ui.colored_label(core_color, &core_text);
                 if rooms_len > 0 { ui.label(format!("{rooms_len} 个房间")); }
@@ -1151,12 +1159,14 @@ impl eframe::App for App {
         self.render_confirm_dialogs(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             ui.horizontal(|ui| {
+                ui.set_height(26.0);
                 ui.label("添加房间:");
-                let input = ui.add(
+                let input = ui.add_sized(
+                    egui::vec2(210.0, 26.0),
                     egui::TextEdit::singleline(&mut self.add_room_input)
-                        .hint_text("房间号或直播间链接")
-                        .desired_width(210.0),
+                        .hint_text("房间号或直播间链接"),
                 );
                 let submitted = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("添加").clicked() || submitted {
@@ -1175,10 +1185,10 @@ impl eframe::App for App {
 
                 ui.separator();
                 ui.label("搜索");
-                ui.add(
+                ui.add_sized(
+                    egui::vec2(170.0, 26.0),
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("标题 / 主播 / 房间号")
-                        .desired_width(170.0),
+                        .hint_text("标题 / 主播 / 房间号"),
                 );
                 egui::ComboBox::from_id_salt("sort_mode")
                     .selected_text(match self.sort_mode { 1 => "按房间号", 2 => "按状态", _ => "默认顺序" })
@@ -1197,9 +1207,10 @@ impl eframe::App for App {
                         ui.selectable_value(&mut self.filter, 2, "直播中");
                         ui.selectable_value(&mut self.filter, 3, "空闲");
                     });
-                ui.checkbox(&mut self.show_meta, "显示标题与分区");
+                ui.checkbox(&mut self.show_meta, "显示标题");
             });
             ui.horizontal(|ui| {
+                ui.set_height(26.0);
                 if ui.small_button("刷新全部").clicked() { self.batch("refresh_all"); }
                 if ui.small_button("全部开始").clicked() { self.batch("start_all"); }
                 if ui.small_button("全部停止").clicked() { self.batch("stop_all"); }
@@ -1213,18 +1224,20 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let rooms = self.visible_rooms();
                 // 自适应网格：按可用宽度决定列数（每格最小 360px，最多 4 列）。
-                // 用 Grid 而不是手动 horizontal 排布，保证同行卡片顶部对齐。
+                // 逐行用 horizontal 排布，不用 egui::Grid——Grid 在这个场景下会把首行
+                // 让出来当空行，导致工具栏和第一行卡片之间空出一整行高度。
                 let avail = ui.available_width();
                 let gap = 10.0;
                 let min_card = 360.0;
                 let cols = ((avail / min_card).floor() as usize).clamp(1, 4);
                 let col_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(240.0);
-                egui::Grid::new("room_grid")
-                    .num_columns(cols)
-                    .min_col_width(col_w)
-                    .spacing(egui::vec2(gap, 6.0))
-                    .show(ui, |ui| {
-                        for (i, room) in rooms.iter().enumerate() {
+                for (row_i, chunk) in rooms.chunks(cols).enumerate() {
+                    if row_i > 0 {
+                        ui.add_space(6.0);
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for room in chunk {
                             ui.allocate_ui_with_layout(
                                 egui::vec2(col_w, 0.0),
                                 egui::Layout::top_down(egui::Align::Min),
@@ -1235,12 +1248,9 @@ impl eframe::App for App {
                                     self.render_room_card(ui, room);
                                 },
                             );
-                            if (i + 1) % cols == 0 {
-                                ui.end_row();
-                            }
                         }
-                        ui.end_row();
                     });
+                }
                 if rooms.is_empty() {
                     if !self.rooms.is_empty() {
                         ui.add_space(12.0);
@@ -1252,13 +1262,246 @@ impl eframe::App for App {
             });
         });
 
-        ctx.request_repaint_after(Duration::from_millis(300));
+        // 有房间在录制就按 ~60fps 连续刷新：X 轴随时间滑动，折线才是顺的；
+        // 全空闲时降到 4fps，别白烧 CPU
+        let any_rec = self.rooms.iter().any(|r| r.recording);
+        ctx.request_repaint_after(if any_rec {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(250)
+        });
     }
 }
 
 /// 富文本小工具：弱化文字
 fn weak_text(th: &Theme, s: &str) -> egui::RichText {
     egui::RichText::new(s.to_string()).color(th.muted)
+}
+
+/// 把内置的彩色 🎥 图标解码成纹理
+fn load_auto_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let bytes = include_bytes!("../assets/auto_record.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        img.as_raw(),
+    );
+    Some(ctx.load_texture("auto_record", color, egui::TextureOptions::LINEAR))
+}
+
+/// 卡片里的图标按钮（34×26 细边框方块，图形几何居中）
+fn card_icon_btn(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    on: bool,
+    th: &Theme,
+    enabled: bool,
+    icon: Option<&egui::TextureHandle>,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 26.0), egui::Sense::click());
+    let fill = if on { th.pill } else { egui::Color32::TRANSPARENT };
+    let bd = if on { th.up.gamma_multiply(0.55) } else { th.line };
+    let color = if !enabled { th.line } else if on { th.up_soft } else { th.muted };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        egui::CornerRadius::same(6),
+        fill,
+        egui::Stroke::new(1.0, bd),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(tex) = icon {
+        let r = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+        p.image(
+            tex.id(),
+            r,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::proportional(16.0),
+            color,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 录制按钮：录制中是方块、空闲是圆点，全部用 painter 画，绝对居中
+fn card_rec_btn(ui: &mut egui::Ui, recording: bool, th: &Theme) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 26.0), egui::Sense::click());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        egui::CornerRadius::same(6),
+        egui::Color32::TRANSPARENT,
+        egui::Stroke::new(1.0, th.line),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    if recording {
+        p.rect_filled(
+            egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)),
+            egui::CornerRadius::same(2),
+            th.up,
+        );
+    } else {
+        p.circle_filled(c, 6.5, th.up);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 图例：一段彩色短线 + 灰色文字
+fn card_legend(ui: &mut egui::Ui, label: &str, color: egui::Color32, th: &Theme) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 10.0), egui::Sense::hover());
+    let cy = rect.center().y;
+    let p = ui.painter();
+    p.line_segment(
+        [egui::pos2(rect.left(), cy), egui::pos2(rect.left() + 9.0, cy)],
+        egui::Stroke::new(2.0, color),
+    );
+    p.text(
+        egui::pos2(rect.left() + 12.0, cy),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(8.5),
+        th.muted,
+    );
+}
+
+fn card_ghost_btn(ui: &mut egui::Ui, text: &str, w: f32, size: f32, th: &Theme, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
+    let color = if enabled { th.text } else { th.line };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        egui::CornerRadius::same(5),
+        egui::Color32::TRANSPARENT,
+        egui::Stroke::new(1.0, th.line),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(size),
+        color,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 末端趋势外推：按最后两点的斜率把序列延到 x1，补掉 60fps 滑动与 1s 采样之间的空隙。
+/// 直接横着延会拖出一条明显的水平红线，按斜率接才像曲线自己走到边上。
+fn extrapolate(seq: &mut Vec<(f64, f64)>, x1: f64) {
+    let Some(&(lt, lv)) = seq.last() else {
+        return;
+    };
+    let gap = x1 - lt;
+    if !(gap > 0.02 && gap < 3.0) {
+        return;
+    }
+    let slope = if seq.len() >= 2 {
+        let (t0, v0) = seq[seq.len() - 2];
+        if lt - t0 > 0.01 {
+            ((lv - v0) / (lt - t0)).clamp(-3.0, 3.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    seq.push((lt + gap * 0.5, (lv + slope * gap * 0.5).max(0.0)));
+    seq.push((x1, (lv + slope * gap).max(0.0)));
+}
+
+/// 末端淡出尾巴：把最后一点按斜率延到右边界，但透明度一路降到 0。
+/// 这样 60fps 滑动时末端不会和右边界之间留一条空档，也不会出现一条明亮的假平线。
+fn fading_tail(
+    seq: &[(f64, f64)],
+    x1: f64,
+    color: egui::Color32,
+    width: f32,
+    map: &dyn Fn(f64, f64) -> egui::Pos2,
+    painter: &egui::Painter,
+) {
+    let Some(&(lt, lv)) = seq.last() else {
+        return;
+    };
+    let gap = x1 - lt;
+    if !(gap > 0.02 && gap < 3.0) {
+        return;
+    }
+    let slope = if seq.len() >= 2 {
+        let (t0, v0) = seq[seq.len() - 2];
+        if lt - t0 > 0.01 {
+            ((lv - v0) / (lt - t0)).clamp(-3.0, 3.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let [r, g, b, _] = color.to_array();
+    const STEPS: usize = 6;
+    for i in 0..STEPS {
+        let f0 = i as f64 / STEPS as f64;
+        let f1 = (i + 1) as f64 / STEPS as f64;
+        // 从 60% 不透明度一路衰减到 0
+        let alpha = ((1.0 - (f0 + f1) * 0.5) * 0.6 * 255.0) as u8;
+        let p0 = map(lt + gap * f0, (lv + slope * gap * f0).max(0.0));
+        let p1 = map(lt + gap * f1, (lv + slope * gap * f1).max(0.0));
+        painter.line_segment(
+            [p0, p1],
+            egui::Stroke::new(width, egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)),
+        );
+    }
+}
+
+/// Chaikin 切角平滑：折线变圆润，且不会像 Catmull-Rom 那样过冲出峰
+fn chaikin(pts: &[(f64, f64)], iters: usize) -> Vec<(f64, f64)> {
+    let mut cur = pts.to_vec();
+    for _ in 0..iters {
+        if cur.len() < 3 {
+            break;
+        }
+        let mut next: Vec<(f64, f64)> = Vec::with_capacity(cur.len() * 2);
+        next.push(cur[0]);
+        for w in cur.windows(2) {
+            let (p, q) = (w[0], w[1]);
+            next.push((p.0 * 0.75 + q.0 * 0.25, p.1 * 0.75 + q.1 * 0.25));
+            next.push((p.0 * 0.25 + q.0 * 0.75, p.1 * 0.25 + q.1 * 0.75));
+        }
+        next.push(cur[cur.len() - 1]);
+        cur = next;
+    }
+    cur
+}
+
+/// 当前 Unix 时间（秒，带小数）
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// 折线图 X 轴刻度：Unix 秒 -> 本地时分秒
+fn clock_label(secs: f64) -> String {
+    let t = secs as i64 + 8 * 3600; // 固定 UTC+8
+    format!("{:02}:{:02}:{:02}", (t / 3600) % 24, (t / 60) % 60, t % 60)
 }
 
 /// 有限数值保留 n 位小数；NaN / Infinity 显示为 "—"
@@ -1322,20 +1565,48 @@ impl App {
 
     fn render_room_card(&mut self, ui: &mut egui::Ui, room: &Room) {
         let key = room.key();
+        // 固定高度：录不录制卡片都一样高，折线区吃掉剩余高度
+        const CARD_H: f32 = 190.0;
+        const WINDOW_SECS: f64 = 50.0;
         let card = egui::Frame::new()
             .fill(self.th.card)
             .stroke(egui::Stroke::new(0.5, self.th.line))
-            .corner_radius(10.0)
-            .inner_margin(egui::Margin::symmetric(14, 10))
+            .corner_radius(12.0)
+            .inner_margin(egui::Margin::symmetric(14, 12))
             .shadow(self.th.card_shadow);
 
         card.show(ui, |ui| {
-            // 标题行：名字 + 状态胶囊 + 播放 + 更多菜单
+            ui.set_width(ui.available_width());
+            ui.set_height(CARD_H);
+
+            // Header：左「名字 + 状态」/ 右「按钮组」，定宽分栏，互不挤压
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(room.display_name()).size(15.0).strong().color(self.th.text));
-                self.status_pill(ui, room);
+                ui.set_height(28.0);
+                let btns_w = 178.0;
+                let left_w = (ui.available_width() - btns_w).max(70.0);
+                let name_w = (left_w - 58.0).max(40.0);
+
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(name_w);
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let name = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(room.display_name()).size(15.0).strong().color(self.th.text),
+                            )
+                            .truncate(),
+                        );
+                        name.on_hover_text(format!("{} · 房间 {}", room.display_area(), room.room_id));
+                        self.status_pill(ui, room);
+                    },
+                );
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button("…", |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
+                    ui.menu_button(egui::RichText::new("…").size(13.0), |ui| {
                         if ui.button("房间设置…").clicked() {
                             let r = room.clone();
                             self.open_room_settings(&r);
@@ -1368,89 +1639,313 @@ impl App {
                             ui.close_menu();
                         }
                     });
-                    if ui.add_enabled(room.recording, egui::Button::new("⏵ 播放")).clicked() {
+
+                    let play = card_ghost_btn(ui, "▶ 播放", 56.0, 11.0, &self.th, room.recording);
+                    if play.on_hover_text("播放正在录的文件").clicked() && room.recording {
                         let r = room.clone();
                         self.play_current(&r);
                     }
+
+                    let tip = if room.recording { "停止录制" } else { "开始录制" };
+                    if card_rec_btn(ui, room.recording, &self.th)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.act(&key, if room.recording { "stop" } else { "start" });
+                    }
+
+                    // 自动录制：图标开关
+                    if card_icon_btn(ui, "🎥", room.auto_record, &self.th, true, self.auto_icon.as_ref())
+                        .on_hover_text("自动录制：开播就录")
+                        .clicked()
+                    {
+                        self.toggle_auto(room, !room.auto_record);
+                    }
                 });
             });
-            if self.show_meta {
-                ui.label(egui::RichText::new(room.display_title()).small().color(self.th.muted));
-                ui.label(egui::RichText::new(format!("{} · 房间 {}", room.display_area(), room.room_id)).small().color(self.th.muted));
-            } else {
-                ui.label(egui::RichText::new(format!("房间 {}", room.room_id)).small().color(self.th.muted));
-            }
 
-            // 码率行：大数字 + 单位，右侧录制控制
+            // 第二行：直播标题（房间号/分区收进名字的悬停提示里，不再单占一行）
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let mbps = room.io_stats.network_mbps;
-                ui.add(egui::Label::new(
-                    egui::RichText::new(if mbps.is_finite() { format!("{mbps:.2}") } else { "—".to_string() })
-                        .size(22.0).strong().color(if room.recording { self.th.up_soft } else { self.th.muted }),
-                ));
-                ui.label(egui::RichText::new("Mbps").small().color(self.th.muted));
-                ui.label(egui::RichText::new(format!("写入 {:.2} MB/s", room.io_stats.disk_mbps)).small().color(self.th.muted));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if room.recording {
-                        if ui.small_button("停止录制").clicked() { self.act(&key, "stop"); }
-                    } else if ui.small_button("开始录制").clicked() { self.act(&key, "start"); }
-                });
-            });
-
-            // 录制中：码率折线（面积填充 + MA 均线）
-            if room.recording {
-                let s = self.series.get(&key).cloned().unwrap_or_else(|| Series::new(self.cfg.max_points));
-                let plot_id = egui::Id::new(format!("spark_{}", key));
-                let plot = Plot::new(plot_id)
-                    .height(56.0)
-                    .show_axes(false)
-                    .show_grid(false)
-                    .allow_zoom(false)
-                    .allow_drag(false)
-                    .allow_scroll(false);
-                let response = plot.show(ui, |plot_ui| {
-                    let area = s.area_points();
-                    if !area.is_empty() {
-                        plot_ui.polygon(
-                            Polygon::new("面积", area)
-                                .fill_color(self.th.area)
-                                .stroke(egui::Stroke::NONE),
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 16.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if self.show_meta {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(room.display_title()).size(11.5).color(self.th.muted),
+                            )
+                            .truncate(),
                         );
                     }
-                    plot_ui.line(Line::new("码率", s.points()).color(self.th.up).width(1.8_f32));
-                    if s.len() >= self.cfg.ma_long {
-                        plot_ui.line(Line::new(format!("MA{}", self.cfg.ma_short), s.ma(self.cfg.ma_short)).color(self.th.short).width(1.2_f32));
-                        plot_ui.line(Line::new(format!("MA{}", self.cfg.ma_long), s.ma(self.cfg.ma_long)).color(self.th.long).width(1.2_f32));
-                    }
-                }).response;
-                let (avg, max, _min) = s.stats();
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("━ 码率").small().color(self.th.up));
-                    ui.label(egui::RichText::new(format!("╌ MA{}", self.cfg.ma_long)).small().color(self.th.long));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(format!(
-                            "均值 {:.2} · 峰值 {:.2} · 速度比 {}",
-                            avg, max, fmt_finite(room.recording_stats.duration_ratio, 2),
-                        )).small().color(self.th.muted));
+                },
+            );
+
+            // 指标行：26px 数字 + 单位 + 写入，右侧图例；整行定宽占位
+            ui.add_space(2.0);
+            let mbps = room.io_stats.network_mbps;
+            let full_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(full_w, 30.0),
+                egui::Layout::left_to_right(egui::Align::Max),
+                |ui| {
+                    ui.set_width(full_w);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(fmt_finite(mbps, 2))
+                            .size(26.0)
+                            .strong()
+                            .color(if room.recording { self.th.up_soft } else { self.th.text }),
+                    ));
+                    ui.label(egui::RichText::new("Mbps").size(11.5).color(self.th.muted));
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!("写入 {:.2} MB/s", room.io_stats.disk_mbps))
+                            .size(11.0)
+                            .color(self.th.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(egui::RichText::new(format!("MA{}", self.cfg.ma_long)).size(10.0).color(self.th.muted));
+                        ui.label(egui::RichText::new("━").size(10.0).color(self.th.long));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(format!("MA{}", self.cfg.ma_short)).size(10.0).color(self.th.muted));
+                        ui.label(egui::RichText::new("━").size(10.0).color(self.th.short));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("码率").size(10.0).color(self.th.muted));
+                        ui.label(egui::RichText::new("━").size(10.0).color(self.th.up));
                     });
-                });
-                if response.hovered() {
+                },
+            );
+
+            // 折线行：占满宽度，吃掉剩余高度（空闲也占位，画一条贴底红线）
+            ui.add_space(4.0);
+            let s = self.series.get(&key).cloned().unwrap_or_else(|| Series::new(self.cfg.max_points));
+            let now = now_secs();
+            let (x0, x1) = (now - WINDOW_SECS, now);
+            // Y 轴自适应：按峰值取整齐刻度（4 等分），下限 2，不设上限
+            let peak = s.stats().1;
+            let raw = (peak * 1.15 / 4.0).max(0.25);
+            let mag = 10f64.powf(raw.log10().floor());
+            let n = raw / mag;
+            let nice = if n <= 1.0 {
+                1.0
+            } else if n <= 2.0 {
+                2.0
+            } else if n <= 2.5 {
+                2.5
+            } else if n <= 5.0 {
+                5.0
+            } else {
+                10.0
+            };
+            let mut step = nice * mag;
+            if step * 4.0 < 2.0 {
+                step = 0.5;
+            }
+            let y_max = step * 4.0;
+            let recording = room.recording;
+            let th = self.th.clone();
+            let (ma_short, ma_long) = (self.cfg.ma_short, self.cfg.ma_long);
+            let chart_h = ui.available_height().max(56.0);
+
+            // 手绘折线：网格和刻度都自己画，宽度严格等于卡片内容宽，不受容器游标影响
+            let (rect, chart_resp) =
+                ui.allocate_exact_size(egui::vec2(full_w, chart_h), egui::Sense::hover());
+            self.draw_sparkline(ui, rect, &s, recording, x0, x1, y_max, ma_short, ma_long);
+            let response = Some(chart_resp);
+
+            if let Some(response) = response {
+                if recording && response.hovered() {
                     let tip_pos = response.hover_pos().unwrap_or(response.rect.center());
-                    let (short, long) = (self.cfg.ma_short, self.cfg.ma_long);
-                    let (ma_s, ma_l) = (self.ma_last(&s, short), self.ma_last(&s, long));
-                    egui::show_tooltip_at(ui.ctx(), ui.layer_id(), plot_id.with("tip"), tip_pos, |ui| {
+                    let (avg, max, min) = s.stats();
+                    let (ma_s, ma_l) = (self.ma_last(&s, ma_short), self.ma_last(&s, ma_long));
+                    egui::show_tooltip_at(ui.ctx(), ui.layer_id(), egui::Id::new(("spark_tip", &key)), tip_pos, |ui| {
                         ui.label(egui::RichText::new("码率详情").strong());
-                        ui.label(format!("当前 {:.2} Mbps", room.io_stats.network_mbps));
-                        ui.label(format!("均值 {:.2} / 峰值 {:.2} / 谷值 {:.2}", avg, max, _min));
-                        ui.colored_label(self.th.short, format!("MA{short} {ma_s:.2}"));
-                        ui.colored_label(self.th.long, format!("MA{long} {ma_l:.2}"));
+                        ui.label(format!("当前 {:.2} Mbps", mbps));
+                        ui.label(format!("均值 {:.2} / 峰值 {:.2} / 谷值 {:.2}", avg, max, min));
+                        ui.colored_label(th.short, format!("MA{ma_short} {ma_s:.2}"));
+                        ui.colored_label(th.long, format!("MA{ma_long} {ma_l:.2}"));
                         ui.label(format!("写入 {:.2} MB/s · 总写入 {:.1} MB",
                             room.io_stats.disk_mbps, room.recording_stats.total_output_bytes as f64 / 1048576.0));
                     });
                 }
             }
         });
+    }
+
+    /// 手绘码率折线：占满 rect，左侧 Y 刻度、底部时间刻度，宽度不受布局游标影响
+    fn draw_sparkline(
+        &self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        s: &Series,
+        recording: bool,
+        x0: f64,
+        x1: f64,
+        y_max: f64,
+        ma_short: usize,
+        ma_long: usize,
+    ) {
+        let th = &self.th;
+        let painter = ui.painter_at(rect);
+        let axis_w = 26.0;
+        let label_h = 14.0;
+        let plot = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + axis_w, rect.top() + 2.0),
+            egui::pos2(rect.right() - 2.0, rect.bottom() - label_h),
+        );
+        if plot.width() < 20.0 || plot.height() < 16.0 {
+            return;
+        }
+
+        let grid = egui::Stroke::new(0.5, th.line.gamma_multiply(0.8));
+        let font = egui::FontId::proportional(8.5);
+
+        // 横向网格 + Y 刻度
+        let step = y_max / 4.0;
+        let dec = if step < 1.0 { 1 } else { 0 };
+        for i in 0..=4 {
+            let y = plot.top() + plot.height() * i as f32 / 4.0;
+            painter.line_segment([egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)], grid);
+            let v = y_max * (1.0 - i as f64 / 4.0);
+            painter.text(
+                egui::pos2(plot.left() - 4.0, y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{:.*}", dec, v),
+                font.clone(),
+                th.muted,
+            );
+        }
+        // 纵向网格：中间 4 条照旧，最左、最右这两根边线不画（它会贴着裁剪边界，
+        // 和面积右端叠在一起像一条描边），时间刻度仍然 6 个
+        for i in 0..=5 {
+            let x = plot.left() + plot.width() * i as f32 / 5.0;
+            if i != 0 && i != 5 {
+                painter.line_segment(
+                    [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                    grid,
+                );
+            }
+            let t = x0 + (x1 - x0) * i as f64 / 5.0;
+            let align = if i == 0 {
+                egui::Align2::LEFT_TOP
+            } else if i == 5 {
+                egui::Align2::RIGHT_TOP
+            } else {
+                egui::Align2::CENTER_TOP
+            };
+            painter.text(
+                egui::pos2(x, plot.bottom() + 2.0),
+                align,
+                clock_label(t),
+                font.clone(),
+                th.muted,
+            );
+        }
+
+        let map = |t: f64, v: f64| {
+            let fx = ((t - x0) / (x1 - x0)).clamp(0.0, 1.0) as f32;
+            let fy = (v / y_max).clamp(0.0, 1.0) as f32;
+            egui::pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
+        };
+
+        // 样本全集：均线要用窗口外的历史才能从左边一直画到头，不能只取窗口内的点
+        let all: Vec<(f64, f64)> = s.samples().map(|x| (x.time, x.mbps)).collect();
+
+        // 左边界外多留两秒：曲线从窗口左侧自然滑入，而不是到点就整段断掉
+        let mut pts: Vec<(f64, f64)> = all
+            .iter()
+            .copied()
+            .filter(|p| p.0 >= x0 - 2.0 && p.1.is_finite())
+            .collect();
+        // 面积单独一份：右端只水平补到边界（不按斜率抬升），否则会沿边缘拖出一条竖直窄条
+        let mut fill_pts = pts.clone();
+        if recording {
+            if let Some(&(lt, lv)) = pts.last() {
+                let gap = x1 - lt;
+                if gap > 0.02 && gap < 3.0 {
+                    fill_pts.push((x1, lv));
+                }
+            }
+        }
+
+        if recording && pts.len() >= 2 {
+            // 切角平滑：每帧 X 轴都在滑动，折线必须是圆润的，否则看着一顿一顿
+            let filled: Vec<egui::Pos2> =
+                chaikin(&fill_pts, 2).iter().map(|&(t, v)| map(t, v)).collect();
+            // 面积：逐段四边形填，避免非凸多边形填充出错。
+            // 两端各做一段透明度渐隐，否则色块垂直收口的那条边（尤其贴着最右侧时）
+            // 会形成一条明显的竖线，看着像图表被框了一道边
+            let base_l = plot.bottom();
+            let fade_w = 14.0f32;
+            let [ar, ag, ab, aa] = th.area.to_array();
+            for w in filled.windows(2) {
+                let cx = (w[0].x + w[1].x) * 0.5;
+                let k = (((cx - plot.left()) / fade_w).min((plot.right() - cx) / fade_w))
+                    .clamp(0.0, 1.0);
+                if k <= 0.0 {
+                    continue;
+                }
+                let quad = vec![
+                    egui::pos2(w[0].x, base_l),
+                    w[0],
+                    w[1],
+                    egui::pos2(w[1].x, base_l),
+                ];
+                let fill =
+                    egui::Color32::from_rgba_unmultiplied(ar, ag, ab, (aa as f32 * k) as u8);
+                painter.add(egui::Shape::convex_polygon(quad, fill, egui::Stroke::NONE));
+            }
+            // 主线只画真实采样点，末端那一小截用淡出补到边界，不留一条假的红线
+            let line: Vec<egui::Pos2> = chaikin(&pts, 2).iter().map(|&(t, v)| map(t, v)).collect();
+            painter.add(egui::Shape::line(line, egui::Stroke::new(1.8, th.up)));
+            fading_tail(&pts, x1, th.up, 1.8, &map, &painter);
+
+            // 均线：用全量样本算滑动均值（前面补上窗口外的历史，左边才不会空一段），
+            // 再裁到窗口内；末端同样淡出到边界，两条线从左边一直贯穿到右边
+            for (window, color) in [(ma_short, th.short), (ma_long, th.long)] {
+                if window == 0 || all.len() < window {
+                    continue;
+                }
+                let mut sum = 0.0;
+                let mut out: Vec<(f64, f64)> = Vec::with_capacity(all.len());
+                for i in 0..all.len() {
+                    sum += all[i].1;
+                    if i >= window {
+                        sum -= all[i - window].1;
+                    }
+                    if i + 1 >= window {
+                        out.push((all[i].0, sum / window as f64));
+                    }
+                }
+                out.retain(|p| p.0 >= x0 - 2.0);
+                if out.len() < 2 {
+                    continue;
+                }
+                let line: Vec<egui::Pos2> =
+                    chaikin(&out, 2).iter().map(|&(t, v)| map(t, v)).collect();
+                painter.add(egui::Shape::line(line, egui::Stroke::new(1.1, color)));
+                fading_tail(&out, x1, color, 1.1, &map, &painter);
+            }
+        } else {
+            painter.line_segment(
+                [
+                    egui::pos2(plot.left(), plot.bottom() - 0.5),
+                    egui::pos2(plot.right(), plot.bottom() - 0.5),
+                ],
+                egui::Stroke::new(1.2, th.up.gamma_multiply(0.6)),
+            );
+        }
+    }
+
+    /// 切换某个房间的自动录制（改完立刻重新拉一次列表，让卡片状态跟上）
+    fn toggle_auto(&mut self, room: &Room, on: bool) {
+        self.status = match self.client.set_auto_record(room.room_id, on) {
+            Ok(()) => format!("{}：自动录制已{}", room.display_name(), if on { "开启" } else { "关闭" }),
+            Err(e) => format!("切换自动录制失败：{e}"),
+        };
+        self.last_poll = Instant::now() - Duration::from_secs(10);
     }
 
     /// 状态胶囊：录制中 / 直播中 / 空闲
@@ -1462,16 +1957,24 @@ impl App {
         } else {
             ("空闲", self.th.muted)
         };
-        // 文字用主题主色保证对比度，彩色只留在描边上
-        let text_color = if room.recording || room.streaming { self.th.text } else { self.th.text };
-        egui::Frame::new()
-            .fill(self.th.pill)
-            .stroke(egui::Stroke::new(0.5, color.gamma_multiply(0.5)))
-            .corner_radius(99.0)
-            .inner_margin(egui::Margin::symmetric(8, 2))
-            .show(ui, |ui| {
-                ui.colored_label(text_color, egui::RichText::new(text).size(11.0).strong());
-            });
+        // 和右侧按钮同一套圆角矩形：高 26、圆角 6、1px 描边，文字居中
+        let text_color = self.th.text;
+        let font = egui::FontId::proportional(9.5);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font, text_color);
+        let w = galley.size().x + 14.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect(
+            rect,
+            egui::CornerRadius::same(6),
+            self.th.pill,
+            egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        let pos = rect.center() - galley.size() / 2.0;
+        p.galley(pos, galley, text_color);
     }
 
     fn render_settings(&mut self, ctx: &egui::Context) {
@@ -2172,6 +2675,8 @@ fn apply_style(ctx: &egui::Context, th: &Theme) {
     v.selection.stroke = egui::Stroke::new(1.0, th.up);
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 4.0);
+    // 统一控件高度，避免同一行里按钮 / 输入框 / 下拉框高低不齐
+    style.spacing.interact_size = egui::vec2(24.0, 26.0);
     ctx.set_style(style);
 }
 
@@ -2237,6 +2742,20 @@ fn is_font_file(p: &Path) -> bool {
             e == "ttf" || e == "ttc" || e == "otf"
         })
         .unwrap_or(false)
+}
+
+/// 窗口图标：把打包进 exe 的 256 图标交给窗口系统，任务栏/Alt-Tab 才显示自己的图标。
+fn load_window_icon() -> egui::IconData {
+    const BYTES: &[u8] = include_bytes!("../assets/app_256.png");
+    match image::load_from_memory(BYTES) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            egui::IconData { rgba: rgba.into_raw(), width, height }
+        }
+        // 读失败也不能让程序起不来，退化成 1x1 透明图标
+        Err(_) => egui::IconData { rgba: vec![0, 0, 0, 0], width: 1, height: 1 },
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -2395,7 +2914,9 @@ fn main() -> eframe::Result<()> {
     let minimized = args.iter().any(|a| a == "--minimized");
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 720.0])
-        .with_title("RS录播姬");
+        .with_title("RS录播姬")
+        // 不设的话 eframe 用的是自带的默认图标，任务栏里看不到自己的标识
+        .with_icon(load_window_icon());
     let options = eframe::NativeOptions {
         viewport,
         // 关窗后正常返回，让 App 的 Drop 收尾能跑到

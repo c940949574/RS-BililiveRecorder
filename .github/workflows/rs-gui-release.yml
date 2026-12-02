@@ -2,6 +2,7 @@ name: RS GUI CI & Release
 
 # 只在 RS（Rust）GUI 相关的分支和 tag 上跑，避免和上游 WPF 的构建互相干扰。
 # 推 rs-v* tag 时会顺带建 Release 并挂上打包好的 zip。
+# 注意：通过 API 创建的 tag 不会触发 push 事件，必须用 git push 推 tag 才会跑到这里。
 
 on:
   push:
@@ -64,7 +65,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $out = Join-Path $env:RUNNER_TEMP 'out'
-          pwsh -NoProfile -File BililiveRecorder_RustGui/tools/package.ps1 -OutDir $out
+          $pack = Join-Path $env:GITHUB_WORKSPACE 'BililiveRecorder_RustGui\tools\package.ps1'
+          & $pack -OutDir $out
           Get-ChildItem $out -File | ForEach-Object { '{0}  {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
           $zip = (Get-ChildItem $out -Filter '*.zip' -File | Select-Object -First 1).FullName
           if (-not $zip) { throw '打包脚本没有产出 zip' }
