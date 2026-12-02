@@ -263,6 +263,16 @@ enum ImportKind {
     Gui,
 }
 
+/// 添加房间前的探测结果
+enum RoomProbe {
+    /// 房间存在：真实房间号、主播名、开播状态
+    Valid { room_id: i64, uname: String, live: i64 },
+    /// B 站明确说没有这个房间
+    Invalid(String),
+    /// 网络等问题，无法判断：只提示，不拦添加
+    Unknown(String),
+}
+
 /// 选好文件后先预览，确认了才真正覆盖
 #[derive(Clone)]
 struct ImportPreview {
@@ -297,6 +307,83 @@ fn import_core_config(src: &Path, target: &Path) -> Result<Option<PathBuf>, Stri
     };
     std::fs::copy(src, target).map_err(|e| format!("写入 {} 失败：{e}", target.display()))?;
     Ok(backup)
+}
+
+/// 从配置里的房间对象取出房间号，兼容 数字 / {"Value": n} / {"HasValue":true,"Value":n} 三种写法
+fn config_room_id(room: &Value) -> Option<i64> {
+    let raw = room
+        .get("RoomId")
+        .or_else(|| room.get("roomId"))
+        .or_else(|| room.get("room_id"))?;
+    if let Some(n) = raw.as_i64() {
+        return Some(n);
+    }
+    if let Some(n) = raw.as_u64() {
+        return Some(n as i64);
+    }
+    let inner = raw.get("Value").or_else(|| raw.get("value"))?;
+    inner.as_i64().or_else(|| inner.as_u64().map(|u| u as i64))
+}
+
+/// 只导入旧配置里的房间：保留现有全局设置，按房间号去重后追加。
+/// 返回 (新增数, 跳过数, 备份文件)
+fn import_core_rooms(src: &Path, target: &Path) -> Result<(usize, usize, Option<PathBuf>), String> {
+    let text = std::fs::read_to_string(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("不是合法的 JSON：{e}"))?;
+    let incoming = v
+        .get("Rooms")
+        .or_else(|| v.get("rooms"))
+        .and_then(|r| r.as_array())
+        .cloned()
+        .ok_or_else(|| "文件里没有 Rooms / rooms 数组".to_string())?;
+    if incoming.is_empty() {
+        return Err("这个配置里没有房间".into());
+    }
+
+    let mut current: Value = if target.exists() {
+        let t = std::fs::read_to_string(target).map_err(|e| format!("读取现有配置失败：{e}"))?;
+        serde_json::from_str(&t).map_err(|e| format!("现有配置不是合法 JSON：{e}"))?
+    } else {
+        json!({ "version": 3, "global": {}, "rooms": [] })
+    };
+
+    // 跟着现有文件的大小写走，避免凭空多出一个 Rooms 键
+    let key = if current.get("rooms").is_some() { "rooms" } else { "Rooms" };
+    let mut merged: Vec<Value> = match current.get(key) {
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    let mut have: Vec<i64> = merged.iter().filter_map(config_room_id).collect();
+
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    for room in incoming {
+        match config_room_id(&room) {
+            Some(id) if !have.contains(&id) => {
+                have.push(id);
+                merged.push(room);
+                added += 1;
+            }
+            _ => skipped += 1,
+        }
+    }
+    if added == 0 {
+        return Ok((0, skipped, None));
+    }
+
+    current[key] = Value::Array(merged);
+    let dir = target.parent().ok_or_else(|| "目标路径没有父目录".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    let backup = if target.exists() {
+        let b = dir.join(format!("config.json.bak-{}", chrono_like_stamp()));
+        std::fs::copy(target, &b).map_err(|e| format!("备份现有配置失败：{e}"))?;
+        Some(b)
+    } else {
+        None
+    };
+    let out = serde_json::to_string_pretty(&current).map_err(|e| format!("序列化配置失败：{e}"))?;
+    std::fs::write(target, out).map_err(|e| format!("写入 {} 失败：{e}", target.display()))?;
+    Ok((added, skipped, backup))
 }
 
 struct App {
@@ -486,12 +573,46 @@ impl App {
         });
     }
 
-    /// 真正执行导入：先备份现有文件，再覆盖，必要时重启核心
-    fn apply_import(&mut self) {
+    /// 真正执行导入：先备份现有文件，再覆盖，必要时重启核心。
+    /// `rooms_only` 只对核心配置有意义：只把房间合并进来，保留现有的全局设置。
+    fn apply_import(&mut self, rooms_only: bool) {
         let Some(p) = self.import_preview.take() else { return };
         let data_dir = self.data_dir();
         if let Err(e) = std::fs::create_dir_all(&data_dir) {
             self.status = format!("创建 {} 失败：{e}", data_dir.display());
+            return;
+        }
+
+        if p.kind == ImportKind::Core && rooms_only {
+            let target = self.core_config_file();
+            let (added, skipped, backup) = match import_core_rooms(&p.path, &target) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.status = format!("导入失败：{e}");
+                    return;
+                }
+            };
+            if added == 0 {
+                self.status = format!("没有新房间可导入（{skipped} 个已存在或无法识别）");
+                return;
+            }
+            let backup_note = backup
+                .as_ref()
+                .and_then(|b| b.file_name().map(|n| n.to_string_lossy().to_string()))
+                .map(|n| format!("，原文件已备份为 {n}"))
+                .unwrap_or_default();
+            let running = self.launcher.pid().is_some();
+            if running && p.restart_core {
+                self.launcher.stop();
+                self.launcher.reset();
+            }
+            self.last_poll = Instant::now() - Duration::from_secs(10);
+            self.status = format!(
+                "已从 {} 导入 {added} 个房间（跳过 {skipped} 个）{}{}",
+                p.file_name,
+                backup_note,
+                if running { "，录制核心正在重启…" } else { "" }
+            );
             return;
         }
 
@@ -788,6 +909,92 @@ impl App {
             }
         }
         Err("没认出房间号：支持纯数字、https://live.bilibili.com/12345 这类链接".into())
+    }
+
+    /// 探一下房间是否真实存在（走 B 站公开接口，不需要登录，也不依赖录制核心）
+    fn probe_room(id: i64) -> RoomProbe {
+        let http = match reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .user_agent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return RoomProbe::Unknown(format!("创建请求失败：{e}")),
+        };
+
+        let init: Value = match http
+            .get("https://api.live.bilibili.com/room/v1/Room/room_init")
+            .query(&[("id", id.to_string())])
+            .header("Referer", "https://live.bilibili.com/")
+            .send()
+            .and_then(|r| r.json())
+        {
+            Ok(v) => v,
+            Err(e) => return RoomProbe::Unknown(format!("请求 B 站失败：{e}")),
+        };
+
+        let code = init.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 {
+            let msg = init
+                .get("message")
+                .or_else(|| init.get("msg"))
+                .and_then(Value::as_str)
+                .unwrap_or("B 站没有这个直播间");
+            return RoomProbe::Invalid(format!("{msg}（房间 {id}）"));
+        }
+
+        let real = init
+            .pointer("/data/room_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(id);
+        let live = init
+            .pointer("/data/live_status")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        // 主播名拿不到不影响添加，失败就当空
+        let uname = http
+            .get("https://api.live.bilibili.com/live_user/v1/UserInfo/get_anchor_in_room")
+            .query(&[("roomid", real.to_string())])
+            .header("Referer", "https://live.bilibili.com/")
+            .send()
+            .and_then(|r| r.json::<Value>())
+            .ok()
+            .and_then(|v| v.pointer("/data/info/uname").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+
+        RoomProbe::Valid { room_id: real, uname, live }
+    }
+
+    /// 校验 → 去重 → 调核心添加，结果写进状态栏
+    fn try_add_room(&mut self) -> Result<(), String> {
+        let id = Self::parse_room_input(&self.add_room_input)?;
+        let mut real = id;
+        let mut note = String::new();
+        match Self::probe_room(id) {
+            RoomProbe::Invalid(msg) => return Err(msg),
+            RoomProbe::Valid { room_id, uname, live } => {
+                real = room_id;
+                if !uname.is_empty() {
+                    note = format!("，主播 {uname}{}", if live == 0 { "（未开播）" } else { "" });
+                }
+                if real != id {
+                    note.push_str(&format!("，短号 {id} 对应 {real}"));
+                }
+            }
+            RoomProbe::Unknown(e) => note = format!("，未能校验（{e}）"),
+        }
+        if self.rooms.iter().any(|r| r.room_id == real || r.room_id == id) {
+            return Err(format!("房间 {real} 已经在列表里了"));
+        }
+        self.client
+            .add_room(id, true)
+            .map_err(|e| format!("添加失败：{e}"))?;
+        self.status = format!("已添加房间 {real}{note}");
+        self.add_room_input.clear();
+        Ok(())
     }
 
     fn visible_rooms(&self) -> Vec<Room> {
@@ -1170,15 +1377,8 @@ impl eframe::App for App {
                 );
                 let submitted = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("添加").clicked() || submitted {
-                    match Self::parse_room_input(&self.add_room_input) {
-                        Ok(id) => match self.client.add_room(id, true) {
-                            Ok(()) => {
-                                self.status = format!("已添加房间 {id}");
-                                self.add_room_input.clear();
-                            }
-                            Err(e) => self.status = format!("添加失败：{e}"),
-                        },
-                        Err(e) => self.status = e,
+                    if let Err(e) = self.try_add_room() {
+                        self.status = e;
                     }
                     self.last_poll = Instant::now() - Duration::from_secs(10);
                 }
@@ -2092,7 +2292,15 @@ impl App {
                                         ui.label(weak_text(&self.th, &p.summary));
                                         ui.horizontal(|ui| {
                                             if ui.button("确认导入").clicked() {
-                                                self.apply_import();
+                                                self.apply_import(false);
+                                            }
+                                            if p.kind == ImportKind::Core
+                                                && ui
+                                                    .button("仅导入房间")
+                                                    .on_hover_text("只把房间合并进现有配置，保留当前的全局录制设置")
+                                                    .clicked()
+                                            {
+                                                self.apply_import(true);
                                             }
                                             if ui.small_button("取消").clicked() {
                                                 self.import_preview = None;
@@ -2844,6 +3052,24 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // 排错用：不开界面，单独跑一次「添加房间」前的有效性校验
+    if let Some(i) = args.iter().position(|a| a == "--probe-room") {
+        let Some(id) = args.get(i + 1).and_then(|s| s.parse::<i64>().ok()) else {
+            eprintln!("用法：--probe-room <房间号>");
+            std::process::exit(2);
+        };
+        match App::probe_room(id) {
+            RoomProbe::Valid { room_id, uname, live } => println!(
+                "有效：输入 {id} → 房间 {room_id}，主播 {}，{}",
+                if uname.is_empty() { "(未取到)" } else { uname.as_str() },
+                if live == 0 { "未开播" } else { "直播中" }
+            ),
+            RoomProbe::Invalid(msg) => println!("无效：{msg}"),
+            RoomProbe::Unknown(msg) => println!("无法校验：{msg}"),
+        }
+        return Ok(());
+    }
+
     // 排错用：验证单个房间设置的「读 -> 打包 -> 回写」
     if let Some(i) = args.iter().position(|a| a == "--dump-room") {
         let Some(room_id) = args.get(i + 1).and_then(|s| s.parse::<i64>().ok()) else {
@@ -2954,6 +3180,41 @@ mod tests {
         assert!(App::parse_room_input("abc").is_err());
         assert!(App::parse_room_input("https://space.bilibili.com/123").is_err());
         assert!(App::parse_room_input("0").is_err());
+    }
+
+    #[test]
+    fn import_core_rooms_keeps_global_and_appends_new() {
+        let dir = std::env::temp_dir().join(format!("rs-import-rooms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cur = dir.join("data").join("config.json");
+        std::fs::create_dir_all(cur.parent().unwrap()).unwrap();
+        let src = dir.join("old.json");
+
+        let current = r#"{"version":3,"global":{"cuttingNumber":39},"rooms":[{"RoomId":{"HasValue":true,"Value":111},"AutoRecord":{"HasValue":true}}]}"#;
+        std::fs::write(&cur, current).unwrap();
+        let incoming = r#"{"Rooms":[{"RoomId":111},{"RoomId":{"Value":222}}],"Global":{"cuttingNumber":5}}"#;
+        std::fs::write(&src, incoming).unwrap();
+
+        let (added, skipped, backup) = super::import_core_rooms(&src, &cur).unwrap();
+        assert_eq!((added, skipped), (1, 1));
+        assert!(backup.is_some(), "覆盖前要留备份");
+        assert_eq!(std::fs::read_to_string(backup.unwrap()).unwrap(), current);
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cur).unwrap()).unwrap();
+        // 全局设置保持原有，不被旧文件的 Global 覆盖
+        assert_eq!(merged["global"]["cuttingNumber"], 39);
+        let rooms = merged["rooms"].as_array().unwrap();
+        assert_eq!(rooms.len(), 2);
+        assert_eq!(super::config_room_id(&rooms[1]), Some(222));
+
+        // 再导一次：没有新房间，不应写文件
+        let again = super::import_core_rooms(&src, &cur).unwrap();
+        assert_eq!(again.0, 0);
+        assert!(again.2.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
