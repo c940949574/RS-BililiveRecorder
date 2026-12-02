@@ -1,107 +1,94 @@
-<div style="text-align:center">
-<img width="20%" src=".github/assets/logo.svg">
+<div align="center">
+  <img src="docs/icon.png" width="110" alt="RS 录播姬">
 
-# mikufans录播姬
+# RS 录播姬
 
-[![Build and Test](https://github.com/BililiveRecorder/BililiveRecorder/actions/workflows/build.yml/badge.svg?branch=dev)](https://github.com/BililiveRecorder/BililiveRecorder/actions/workflows/build.yml)
-[![Version](https://img.shields.io/github/tag/Bililive/BililiveRecorder.svg?label=Version)](#)
-[![License](https://img.shields.io/github/license/Bililive/BililiveRecorder.svg)](#)
-[![Crowdin](https://badges.crowdin.net/bililiverecorder/localized.svg)](https://crowdin.com/project/bililiverecorder)
+哔哩哔哩直播录制工具的 Rust 桌面版 · 录制核心使用官方 BililiveRecorder.Cli
+
+[下载](#下载) · [功能](#功能) · [从源码构建](#从源码构建) · [配置示例](#配置示例) · [关于上游](#关于上游与许可)
 
 </div>
 
-[简体中文 README | Simplified Chinese](README_CN.md)
+![主界面](docs/screenshot-main.png)
 
-GitHub is a global platform, and theoretically, everyone should use English. But since this project is mostly meant for Chinese user and rely on a Chinese website [BiliBili](https://live.bilibili.com) ([_wikipedia_](https://en.wikipedia.org/wiki/Bilibili)), most things related to this project like code comments, documentations and other related repositories are written in Chinese. This README file will always use English so people like _you_ can understand what is this, and perhaps make some use out of it.
+## 这是什么
 
-Software UI is available in
+RS 录播姬是 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveRecorder) 的衍生发行版，和上游的关系很明确：
 
-- 简体中文 (Source and default)
-- 繁体中文
-- 日本語
-- English
+- **录制内核不改**：直接调用官方 `BililiveRecorder.Cli.exe`，录制、分片、修复、配置格式与官方版完全一致；
+- **界面重写**：桌面层用 Rust + egui 实现，单 exe 启动，界面层不依赖 .NET 运行时（CLI 为自包含发布）；
+- **配置互通**：能直接导入旧版 WPF 的 `config.json` 和 `gui-settings.json`，导入前自动备份。
 
-## Installation
+## 功能
 
-See [rec.danmuji.org](https://rec.danmuji.org) (in Chinese) for Windows installer with auto update.
+- 多房间同时录制，主播开播自动开始（自动录制按房间单独记忆）
+- 房间卡片实时状态：开播 / 录制中 / 空闲、直播间标题、码率曲线（近 3 分钟，含 MA3 / MA10）、当前写入速度与文件体积
+- 批量操作：刷新全部、全部开始、全部停止、自动录制全开 / 全关
+- 查找房间：按标题、主播名、房间号搜索，可切排序方式与状态筛选
+- 录制策略：标准 / 原始数据两种录制模式，按时长自动分段（默认 39 分钟）、按标题变化分段、弹幕记录
+- 文件名模板：Fluid 模板，支持房间子目录，可「用示例数据测试」即时预览结果
+- 高级设置：网络、时序、用户脚本、Webhook，每一项都能跟随全局或按房间单独覆盖
+- 日志面板：按级别过滤、一键复制当前列表
+- 边录边看：房间卡片「⏵ 播放」，把播放器指向 `ffplay.exe` 就能追到直播最新画面
+- 关窗口可最小化继续录制；`--dump-settings` 打印实际生效的全部设置，方便排查
 
-Alernatively, you can download from [releases](https://github.com/BililiveRecorder/BililiveRecorder/releases) page.  
-The zip file available at the releases page does not have auto update enabled. You are welcome to watch this repository for new releases. (Click the "Watch" dropdown menu, then "Custom", and check the "Releases" checkbox).
+> 原始数据模式（RawData）不支持分段，需要分段请使用标准模式。
 
-Binary files of the command line version are available for Linux, macOS, and Windows at [releases](https://github.com/BililiveRecorder/BililiveRecorder/releases).
+## 下载
 
-Docker images can be pulled from [Docker Hub `bililive/recorder`](https://hub.docker.com/r/bililive/recorder) or [`ghcr.io/bililiverecorder/bililiverecorder`](https://github.com/bililiverecorder/BililiveRecorder/pkgs/container/bililiverecorder).
+到 [Releases](https://github.com/c940949574/RS-BililiveRecorder/releases) 下载 `RS录播姬-<版本>-win64.zip`，解压后双击 `RS录播姬.exe` 即可，无需安装。
 
-See [rec.danmuji.org/install/versions](https://rec.danmuji.org/install/versions/) for step by step installation guides (in Chinese).
+| 路径 | 说明 |
+| --- | --- |
+| `RS录播姬.exe` | 界面 |
+| `cli\` | 录制核心（BililiveRecorder.Cli），由界面自动拉起和管理 |
+| `data\config.json` | 录制设置（全局 + 每个房间），核心读写 |
+| `data\gui-settings.json` | 界面设置（主题、保存目录、轮询间隔等） |
+| `录播文件\` | 默认录像目录，可在设置里改 |
 
-## Feature
+## 快速上手
 
-- Easy to use
-- Start recording automatically when stream starts
-- Record multiple stream at same time
-- Fix broken recording caused by broken bilibili stream server
-- Toolbox mode to fix broken bilibili stream recording recorded by other software<sup>1</sup>
-- Pure C#, no native dependency like ffmpeg<sup>2</sup>
-- Open source!
+1. 在「添加房间」输入房间号或直播间链接（如 `live.bilibili.com/12345`），回车或点「添加」；
+2. 卡片右上「…」可以打开直播间、复制房间号 / 标题，或只给这个房间单独设置；
+3. 工具栏点「自动录制全开」，之后主播开播会自动开始录制；
+4. 「设置 → 连接与界面」改保存目录，「设置 → 常用录制」改分段、弹幕和文件名模板。
 
-<sup>1</sup>: Only unprocessed flv file downloaded directly from stream servers can be fixed. If the file is downloaded or processed by FFmpeg it no longer can be fixed, FFmpeg will fvck up the already broken recording even further.  
-<sup>2</sup>: A minimal version of FFmpeg is bundled with the desktop edition of BililiveRecorder for the remux feature in toolbox.
+## 从源码构建
 
-## Versioning
-
-This project is following Semantic Versioning since version 2.0.0.
-
-Please note this does not include the public .NET API of `BililiveRecorder.Flv`, or any project within this repository for that matter. They are considered as internal implementation thus could have breaking changes in any releases.
-
-## Building from source
-
-Note: full git history is required for version generation to work.
-
-WPF version:
+需要 Rust 1.85+（edition 2024）和 .NET 10 SDK：
 
 ```powershell
-cd BililiveRecorder.WPF
-msbuild -t:restore
-msbuild
+# 只编译界面
+cargo build --release --manifest-path BililiveRecorder_RustGui\Cargo.toml
+
+# 出完整发行包（GUI + 自包含 CLI，产出 zip）
+pwsh BililiveRecorder_RustGui\tools\package.ps1 -OutDir .\out
 ```
 
-Command line version:
+图标由 `BililiveRecorder_RustGui\assets\app.ico`（7 档尺寸，编译进 exe）提供，窗口 / 任务栏图标读取同目录的 `app_256.png`。
 
-```sh
-# Build WebUI, optional
-git submodule update --init --recursive
-./webui/build.sh
-# For building on Windows:
-# ./webui/build.ps1
+## 配置示例
 
-dotnet build BililiveRecorder.Cli
+默认文件名模板：
+
+```
+{{ name | unescape }}-{{ roomId }}/{{ name | unescape }}_{{ "now" | time_zone: "Asia/Shanghai" | format_date: "yyMMdd-HHmmss" }}_{{ title | unescape }}.flv
 ```
 
-## Project structure
+渲染结果：
 
-Project | Target |
-:--- |:--- |
-BililiveRecorder.Flv | .NET Standard 2.0 |
-BililiveRecorder.Core | .NET 6<br>.NET Framework 4.7.2 |
-BililiveRecorder.Toolbox | .NET Standard 2.0 |
-BililiveRecorder.WPF | .NET Framework 4.7.2 |
-BililiveRecorder.Web | .NET 6 |
-BililiveRecorder.Cli | .NET 6 |
-
-```mermaid
-graph BT
-    toolbox(BililiveRecorder.Toolbox) --> flv(BililiveRecorder.Flv)
-    core(BililiveRecorder.Core) --> flv
-    wpf(BililiveRecorder.WPF) --> core
-    wpf --> toolbox
-    cli(BililiveRecorder.Cli) --> toolbox
-    cli ---> core
-    web(BililiveRecorder.Web) --> core
-    cli --> web
+```
+鱼吃鲨鲨-1743783069/鱼吃鲨鲨_261202-211155_这么大事早点说啊.flv
 ```
 
-## Reference & Acknowledgements
+## 已知限制
 
-- [Adobe Flash Video File Format Specification 10.1.2.01.pdf](https://www.adobe.com/content/dam/acom/en/devnet/flv/video_file_format_spec_v10_1.pdf)
-- [coreyauger/flv-streamer-2-file](https://github.com/coreyauger/flv-streamer-2-file) Used as a reference in the early stages of development
-- [zyzsdy/biliroku](https://github.com/zyzsdy/biliroku) - (probably) first BiliBili stream recording tool.
+- 目前只提供 Windows x64 构建（GUI 的进程管理与启动逻辑是 Windows 实现）；
+- 不含官方 WPF 版的「工具箱」（旧录像修复 / 转封装），需要修复损坏文件请用官方版；
+- 暂无自动更新，升级方式是替换整个目录（`data\` 可以保留）。
+
+## 关于上游与许可
+
+本项目是 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveRecorder) 的衍生作品，按 **GPL-3.0** 发布，与上游一致。
+录制核心 `BililiveRecorder.Cli` 的版权归 genteure 及上游贡献者所有，本项目只重写了桌面界面并调整了发行方式。
+上游文档：<https://rec.danmuji.org/>
