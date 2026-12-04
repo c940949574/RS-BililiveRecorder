@@ -433,7 +433,10 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let cfg = Self::load_settings();
+        let mut cfg = Self::load_settings();
+        // 旧版本可能存下过 ffplay 初始化阶段的迷你窗口（162×77 之类），
+        // 这种尺寸会让播放窗口小到看不见，读到就丢掉。
+        cfg.player_geometry = launcher::usable_geometry(cfg.player_geometry);
         let client = ApiClient::new(cfg.base_url.clone(), None, None);
         let exe_dir = std::env::current_exe().ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -1153,36 +1156,71 @@ impl App {
 
     // ---------- 播放正在录制的文件 ----------
 
-    /// 在保存目录里找该房间正在写入的 FLV（30 秒内有改动）；没有则取最新的一个
+    /// 名字里是否带这个房间号：默认模板是「主播名-房间号」，房间号在末尾；
+    /// 也兼容「房间号-主播名」「房间号」以及主播名里就有连字符的情况，
+    /// 所以按 - _ 空格切段，只要有一段正好等于房间号（或短号）就算命中。
+    fn name_matches_room(name: &str, ids: &[String]) -> bool {
+        let name = name.trim();
+        if ids.iter().any(|id| name == id) { return true; }
+        name.split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .any(|seg| ids.iter().any(|id| seg == id))
+    }
+
+    /// 收集目录下的 flv：模板可能再带年/月子目录，最多下钻 3 层
+    fn collect_flv(dir: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, u64, PathBuf)>) {
+        if depth > 3 { return; }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                Self::collect_flv(&path, depth + 1, out);
+            } else if path.extension().map(|e| e.eq_ignore_ascii_case("flv")).unwrap_or(false) {
+                if let Ok(mtime) = meta.modified() { out.push((mtime, meta.len(), path)); }
+            }
+        }
+    }
+
+    /// 在保存目录里找该房间正在写入的 FLV（30 秒内有改动）；没有则取最新一个有内容的。
+    /// 刚开录的文件可能是 0 字节，这种不返回——播放器打不开，抽帧也拿不到东西。
     fn find_recording_file(&self, room: &Room) -> Option<PathBuf> {
         let root = self.api_workdir.as_deref()
             .map(|s| s.trim_matches('"').trim().to_string())
             .filter(|s| !s.is_empty())
             .and_then(|s| { let p = PathBuf::from(&s); if p.is_dir() { Some(p) } else { None } })
             .unwrap_or_else(|| self.work_dir());
-        let prefixes = [format!("{}-", room.room_id), format!("{}-", room.short_id)];
-        let exact = [room.room_id.to_string(), room.short_id.to_string()];
+        let ids = [room.room_id.to_string(), room.short_id.to_string()];
+        Self::find_recording_in(&root, &ids)
+    }
+
+    /// 查找逻辑本体，独立出来方便命令行排错和单元测试
+    fn find_recording_in(root: &Path, ids: &[String]) -> Option<PathBuf> {
         let now = std::time::SystemTime::now();
-        let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-        for top in std::fs::read_dir(&root).ok()?.flatten() {
+        let mut found: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        for top in std::fs::read_dir(root).ok()?.flatten() {
             let path = top.path();
-            if !path.is_dir() { continue; }
+            let Ok(meta) = top.metadata() else { continue };
             let name = top.file_name().to_string_lossy().to_string();
-            if !(prefixes.iter().any(|p| name.starts_with(p)) || exact.contains(&name)) { continue; }
-            for entry in std::fs::read_dir(&path).ok()?.flatten() {
-                let f = entry.path();
-                if f.extension().map(|e| e.eq_ignore_ascii_case("flv")).unwrap_or(false) {
-                    if let Ok(meta) = entry.metadata() {
-                        if let Ok(mtime) = meta.modified() { found.push((mtime, f)); }
-                    }
+            if meta.is_dir() {
+                if Self::name_matches_room(&name, ids) {
+                    Self::collect_flv(&path, 0, &mut found);
                 }
+            } else if path.extension().map(|e| e.eq_ignore_ascii_case("flv")).unwrap_or(false)
+                && Self::name_matches_room(&name, ids)
+                && let Ok(mtime) = meta.modified()
+            {
+                // 模板里没放房间子目录时，文件直接躺在保存目录根下
+                found.push((mtime, meta.len(), path));
             }
         }
         found.sort_by(|a, b| b.0.cmp(&a.0));
         found.iter()
-            .find(|(mtime, _)| now.duration_since(*mtime).map(|d| d.as_secs() < 30).unwrap_or(false))
-            .or_else(|| found.first())
-            .map(|(_, p)| p.clone())
+            .find(|(mtime, len, _)| {
+                *len > 0 && now.duration_since(*mtime).map(|d| d.as_secs() < 30).unwrap_or(false)
+            })
+            .or_else(|| found.iter().find(|(_, len, _)| *len > 0))
+            .map(|(_, _, p)| p.clone())
     }
 
     fn play_current(&mut self, room: &Room) {
@@ -1195,7 +1233,7 @@ impl App {
                 let shown = path.display().to_string();
                 let title = format!("{} · 正在录制", room.display_name());
                 let choice = self.resolve_player();
-                match launcher::launch_player(&choice, &path, &title, self.cfg.player_geometry) {
+                match launcher::launch_player(&choice, &path, &title, self.cfg.player_geometry, true) {
                     Ok(Some(pid)) => {
                         // 后台盯窗口：播放器退出时记住最后一次的大小/位置
                         launcher::watch_player_geometry(pid, self.settings_file());
@@ -1206,8 +1244,25 @@ impl App {
                 }
             }
             None => {
-                let root = self.api_workdir.clone().unwrap_or_else(|| self.work_dir().display().to_string());
-                self.status = format!("保存目录里没有房间 {} 的录制文件：{}", room.room_id, root);
+                let root_path = self.api_workdir.as_deref()
+                    .map(|s| s.trim_matches('"').trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| self.work_dir());
+                let ids = [room.room_id.to_string(), room.short_id.to_string()];
+                // 有房间目录但里面全是 0 字节：刚开始录，还没写数据
+                let dir_exists = std::fs::read_dir(&root_path).ok().map(|it| {
+                    it.flatten().any(|e| {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        e.path().is_dir() && Self::name_matches_room(&n, &ids)
+                    })
+                }).unwrap_or(false);
+                self.status = if dir_exists {
+                    format!("房间 {} 刚开始录制，文件还没写入数据，等几秒再点播放", room.room_id)
+                } else {
+                    format!("保存目录里没有房间 {} 的录制文件：{}", room.room_id, root_path.display())
+                };
             }
         }
     }
@@ -1963,7 +2018,8 @@ impl App {
                     egui::show_tooltip_at(ui.ctx(), ui.layer_id(), egui::Id::new(("spark_tip", &key)), tip_pos, |ui| {
                         ui.label(egui::RichText::new("码率详情").strong());
                         ui.label(format!("当前 {:.2} Mbps", mbps));
-                        ui.label(format!("均值 {:.2} / 峰值 {:.2} / 谷值 {:.2}", avg, max, min));
+                        let min_txt = if min.is_finite() { format!("{min:.2}") } else { "—".to_string() };
+                        ui.label(format!("均值 {avg:.2} / 峰值 {max:.2} / 谷值 {min_txt}"));
                         ui.colored_label(th.short, format!("MA{ma_short} {ma_s:.2}"));
                         ui.colored_label(th.long, format!("MA{ma_long} {ma_l:.2}"));
                         ui.label(format!("写入 {:.2} MB/s · 总写入 {:.1} MB",
@@ -2966,6 +3022,39 @@ fn load_window_icon() -> egui::IconData {
     }
 }
 
+/// 初始窗口尺寸（逻辑像素）。
+/// 固定写 1100×720 在 150% 缩放下物理尺寸是 1650×1080，1080p 屏幕会直接铺满，
+/// 所以按「屏幕工作区 × 85%」算，再用系统 DPI 换算回逻辑像素。
+#[cfg(windows)]
+fn initial_inner_size() -> [f32; 2] {
+    use winapi::shared::windef::RECT;
+    use winapi::um::wingdi::{GetDeviceCaps, LOGPIXELSX};
+    use winapi::um::winuser::{GetDC, ReleaseDC, SystemParametersInfoW, SPI_GETWORKAREA};
+    unsafe {
+        let dpi = {
+            let hdc = GetDC(std::ptr::null_mut());
+            if hdc.is_null() {
+                96
+            } else {
+                let d = GetDeviceCaps(hdc, LOGPIXELSX as i32);
+                ReleaseDC(std::ptr::null_mut(), hdc);
+                if d > 0 { d } else { 96 }
+            }
+        };
+        let scale = (dpi as f32 / 96.0).clamp(1.0, 4.0);
+        let mut r: RECT = std::mem::zeroed();
+        let ok = SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut _, 0);
+        if ok == 0 { return [1100.0, 720.0]; }
+        let (pw, ph) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+        let w = (pw / scale * 0.85).clamp(880.0, 1280.0);
+        let h = (ph / scale * 0.85).clamp(540.0, 900.0);
+        [w, h]
+    }
+}
+
+#[cfg(not(windows))]
+fn initial_inner_size() -> [f32; 2] { [1100.0, 720.0] }
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -3070,6 +3159,30 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // 排错用：不开界面，按保存目录找这个房间现在该播的文件
+    if let Some(i) = args.iter().position(|a| a == "--find-recording") {
+        let Some(room_id) = args.get(i + 1).and_then(|s| s.parse::<i64>().ok()) else {
+            eprintln!("用法：--find-recording <房间号> [--dir <保存目录>]");
+            std::process::exit(2);
+        };
+        let dir = match args.iter().position(|a| a == "--dir").and_then(|j| args.get(j + 1)) {
+            Some(d) => PathBuf::from(d),
+            None => {
+                let c = App::load_settings();
+                if c.work_dir.trim().is_empty() { PathBuf::from(".") } else { PathBuf::from(c.work_dir.trim()) }
+            }
+        };
+        let ids = [room_id.to_string()];
+        match App::find_recording_in(&dir, &ids) {
+            Some(p) => {
+                let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                println!("找到：{}（{} B）", p.display(), len);
+            }
+            None => println!("没找到：{} 下没有房间 {room_id} 的有内容 flv", dir.display()),
+        }
+        return Ok(());
+    }
+
     // 排错用：验证单个房间设置的「读 -> 打包 -> 回写」
     if let Some(i) = args.iter().position(|a| a == "--dump-room") {
         let Some(room_id) = args.get(i + 1).and_then(|s| s.parse::<i64>().ok()) else {
@@ -3139,7 +3252,8 @@ fn main() -> eframe::Result<()> {
 
     let minimized = args.iter().any(|a| a == "--minimized");
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1100.0, 720.0])
+        .with_inner_size(initial_inner_size())
+        .with_min_inner_size([720.0, 480.0])
         .with_title("RS录播姬")
         // 不设的话 eframe 用的是自带的默认图标，任务栏里看不到自己的标识
         .with_icon(load_window_icon());
@@ -3242,6 +3356,85 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), second);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn name_matches_room_variants() {
+        let ids = ["1743783069".to_string(), "545068".to_string()];
+        // 默认模板：主播名-房间号，房间号在末尾
+        assert!(App::name_matches_room("鱼吃鲨鲨-1743783069", &ids));
+        // 上游旧模板：房间号-主播名
+        assert!(App::name_matches_room("1743783069-鱼吃鲨鲨", &ids));
+        // 只有房间号
+        assert!(App::name_matches_room("1743783069", &ids));
+        // 主播名里带连字符 / 双连字符 / 尾部连字符
+        assert!(App::name_matches_room("-KUYO--2847897", &["2847897".to_string()]));
+        assert!(App::name_matches_room("苏沐棠--13263410", &["13263410".to_string()]));
+        assert!(App::name_matches_room("1766908278-亿杯希米露-", &["1766908278".to_string()]));
+        // 短号
+        assert!(App::name_matches_room("老实憨厚的笑笑-545068", &ids));
+        // 不能误命中：数字只是名字的一部分
+        assert!(!App::name_matches_room("17437830690-某人", &ids));
+        assert!(!App::name_matches_room("主播1743783069", &ids));
+    }
+
+    #[test]
+    fn find_recording_prefers_fresh_nonempty_file() {
+        let dir = std::env::temp_dir().join(format!("rs-find-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let room_dir = dir.join("鱼吃鲨鲨-1743783069");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        // 刚开录的空文件，不能返回
+        std::fs::write(room_dir.join("空_000000-000000_x.flv"), b"").unwrap();
+        // 有内容的老文件
+        std::fs::write(room_dir.join("旧_000000-000000_x.flv"), vec![0u8; 4096]).unwrap();
+        let ids = ["1743783069".to_string()];
+        let found = App::find_recording_in(&dir, &ids).expect("应该找到有内容的 flv");
+        assert_eq!(found.file_name().unwrap().to_string_lossy(), "旧_000000-000000_x.flv");
+
+        // 其它房间目录不应被选中
+        let other = dir.join("修修猫ww-26481217");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("x.flv"), vec![1u8; 8192]).unwrap();
+        let found = App::find_recording_in(&dir, &ids).unwrap();
+        assert!(found.starts_with(&room_dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_ignore_zeros_and_use_percentile() {
+        use super::series::{Sample, Series};
+        let mut s = Series::new(180);
+        let push = |s: &mut Series, v: f64| s.push(Sample { time: 0.0, mbps: v, disk_mbps: 0.0 });
+        // 本轮前两个点：首包 burst 与 0，都要被排除
+        push(&mut s, 9.0);
+        push(&mut s, 0.0);
+        for v in [4.0, 4.2, 4.4, 4.6, 4.8, 5.0, 3.8, 3.6, 4.1, 4.3] { push(&mut s, v); }
+        // 中途掉 0（本轮收尾/断流）也不参与统计
+        push(&mut s, 0.0);
+        let (avg, max, min) = s.stats();
+        assert!((avg - 4.28).abs() < 0.01, "avg={avg}");
+        assert!((min - 3.6).abs() < 0.001, "min={min}");
+        assert!(max <= 5.0 && max >= 4.8, "max={max}");
+
+        // 有效样本不足：谷值应为 NaN，界面显示「—」
+        let mut tiny = Series::new(180);
+        push(&mut tiny, 3.0);
+        let (_, _, min) = tiny.stats();
+        assert!(min.is_nan());
+    }
+
+    #[test]
+    fn geometry_filter_drops_tiny_and_offscreen() {
+        use super::launcher::usable_geometry;
+        // ffplay 初始化阶段的迷你窗口：宽高不够，丢掉
+        assert_eq!(usable_geometry(Some([-226, 300, 162, 77])), None);
+        // 整块跑到屏幕外
+        assert_eq!(usable_geometry(Some([-30000, 300, 960, 540])), None);
+        // 正常尺寸原样保留
+        assert_eq!(usable_geometry(Some([100, 100, 960, 540])), Some([100, 100, 960, 540]));
+        assert_eq!(usable_geometry(None), None);
     }
 
     #[test]

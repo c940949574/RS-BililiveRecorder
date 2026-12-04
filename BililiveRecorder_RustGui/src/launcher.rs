@@ -337,11 +337,32 @@ fn probe_last_pts(ffplay: &Path, file: &Path) -> Option<f64> {
     last.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
 }
 
+/// 记住的窗口矩形是否还值得用：太小的（ffplay 初始化阶段的 162×77 那种）
+/// 或整块跑到屏幕外的，一律不用，交给播放器自己决定初始尺寸。
+pub fn usable_geometry(g: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    let [left, top, w, h] = g?;
+    if w < 320 || h < 240 { return None; }
+    if w > 8000 || h > 8000 { return None; }
+    if left < -20000 || top < -20000 { return None; }
+    Some([left, top, w, h])
+}
+
+/// 文件是否还在被写入（30 秒内有过改动）。只有这种才值得跳到末尾跟播。
+pub fn is_still_writing(file: &Path) -> bool {
+    std::fs::metadata(file)
+        .and_then(|m| m.modified())
+        .map(|t| std::time::SystemTime::now().duration_since(t).map(|d| d.as_secs() < 30).unwrap_or(false))
+        .unwrap_or(false)
+}
+
 /// 启动外部播放器播放文件。非阻塞：不等播放器退出。
-/// geometry = Some([左,上,宽,高]) 时按此打开窗口（ffplay）。
+/// geometry = Some([左,上,宽,高]) 时按此打开窗口（ffplay），无效尺寸会被忽略。
+/// follow_live = true 且文件还在写入时，快进到最后约 1.5 秒前，直接对上实时画面；
+/// 播放已经录完的文件则从头开始，不做这个跳转。
 /// 成功返回播放器进程号（System 方式返回 None），供窗口位置记忆用。
 pub fn launch_player(choice: &PlayerChoice, file: &Path, title: &str,
-                     geometry: Option<[i32; 4]>) -> Result<Option<u32>, String> {
+                     geometry: Option<[i32; 4]>, follow_live: bool) -> Result<Option<u32>, String> {
+    let geometry = usable_geometry(geometry);
     let (exe, args): (&Path, Vec<String>) = match choice {
         PlayerChoice::System => {
             open_with_default(file)?;
@@ -360,7 +381,9 @@ pub fn launch_player(choice: &PlayerChoice, file: &Path, title: &str,
                 a.push("-y".into()); a.push(h.to_string());
             }
             // 增长中的文件从头播会落后直播：快进到最后时间戳前 ~1.5 秒，直接对上实时
-            if let Some(pts) = probe_last_pts(exe, file) {
+            if follow_live && is_still_writing(file)
+                && let Some(pts) = probe_last_pts(exe, file)
+            {
                 let ss = (pts - 1.5).max(0.0);
                 a.push("-ss".into());
                 a.push(format!("{ss:.3}"));
@@ -419,17 +442,22 @@ pub fn watch_player_geometry(pid: u32, settings_path: PathBuf) {
 fn find_player_window(pid: u32) -> Option<[i32; 4]> {
     use winapi::shared::minwindef::LPARAM;
     use winapi::shared::windef::{HWND, RECT};
-    use winapi::um::winuser::{EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible};
+    use winapi::um::winuser::{EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
 
     struct Ctx { pid: u32, rect: Option<[i32; 4]> }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
         let ctx = &mut *(lparam as *mut Ctx);
         let mut wpid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut wpid);
-        if wpid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+        // 只要可见、非最小化、尺寸像个正常播放窗口的；ffplay 初始化阶段的
+        // 162×77 小窗必须排除，否则会被当成用户的窗口大小记下来。
+        if wpid == ctx.pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
             let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r) != 0 && r.right - r.left > 80 && r.bottom - r.top > 60 {
-                ctx.rect = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                if w >= 320 && h >= 240 && w <= 8000 && h <= 8000 {
+                    ctx.rect = Some([r.left, r.top, w, h]);
+                }
             }
         }
         1
