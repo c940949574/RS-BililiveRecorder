@@ -37,6 +37,8 @@ pub struct IoStats {
     #[serde(deserialize_with = "de_f64")]
     pub disk_write_duration: f64,
     pub disk_bytes_written: i64,
+    /// 核心返回的是 "diskMBps"（MB 大写），camelCase 推出来的是 diskMbps，直接匹配会一直是 0
+    #[serde(rename = "diskMBps", alias = "diskMbps")]
     #[serde(deserialize_with = "de_f64")]
     pub disk_mbps: f64,
 }
@@ -312,5 +314,27 @@ impl ApiClient {
             message: error.unwrap_or_default(),
             relative,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 核心返回的字段是 diskMBps（MB 大写），以前按 camelCase 推成 diskMbps 永远解析不到，界面上写盘速度一直是 0
+    #[test]
+    fn io_stats_reads_disk_mbps_from_core() {
+        let json = r#"{
+            "streamHost": "cn-jsyz-ct-03-102.bilivideo.com",
+            "duration": 2009.1234,
+            "networkBytesDownloaded": 1146880,
+            "networkMbps": 4.355133188932049,
+            "diskWriteDuration": 2.8532,
+            "diskBytesWritten": 1170423,
+            "diskMBps": 391.21069480974074
+        }"#;
+        let io: IoStats = serde_json::from_str(json).unwrap();
+        assert!((io.network_mbps - 4.355).abs() < 0.01);
+        assert!((io.disk_mbps - 391.21).abs() < 0.01, "disk_mbps={}", io.disk_mbps);
     }
 }

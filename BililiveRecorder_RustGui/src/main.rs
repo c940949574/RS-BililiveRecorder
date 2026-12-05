@@ -1,8 +1,21 @@
 mod api;
+mod audio;
 mod config;
 mod launcher;
+mod player;
 mod series;
+mod plot_math;
+mod theme;
+mod util;
+mod widgets;
+mod recording;
+mod dialogs;
+mod logs_panel;
+mod config_edit;
 
+mod room_card;
+mod settings_panel;
+mod sparkline;
 use api::{ApiClient, Room};
 use config::Kind;
 use eframe::egui;
@@ -10,158 +23,15 @@ use launcher::Launcher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use series::{Sample, Series};
+use plot_math::{chaikin, extrapolate, fading_tail};
+use theme::{apply_style, follows_system, install_chinese_font, next_theme_mode, read_system_dark, theme_dark_for, Theme};
+use util::{chrono_like_stamp, civil_from_days, clock_label, fmt_finite, now_secs, short_time, DEFAULT_PORT};
+use widgets::{card_ghost_btn, card_icon_btn, card_legend, card_rec_btn, load_auto_icon, weak_text};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// 界面配色：深色 / 浅色两套，跟随系统切换
-#[derive(Clone)]
-struct Theme {
-    dark: bool,
-    bg: egui::Color32,
-    card: egui::Color32,
-    hover: egui::Color32,
-    input: egui::Color32,
-    line: egui::Color32,
-    text: egui::Color32,
-    muted: egui::Color32,
-    up: egui::Color32,
-    up_soft: egui::Color32,
-    short: egui::Color32,
-    long: egui::Color32,
-    ok: egui::Color32,
-    warn: egui::Color32,
-    bad: egui::Color32,
-    /// 折线图面积填充
-    area: egui::Color32,
-    /// 状态胶囊底色
-    pill: egui::Color32,
-    /// 卡片阴影
-    card_shadow: egui::Shadow,
-}
-
-impl Theme {
-    fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                dark,
-                bg: egui::Color32::from_rgb(0x17, 0x18, 0x1C),
-                card: egui::Color32::from_rgb(0x1E, 0x20, 0x25),
-                hover: egui::Color32::from_rgb(0x2A, 0x2D, 0x33),
-                input: egui::Color32::from_rgb(0x10, 0x11, 0x14),
-                line: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),
-                text: egui::Color32::from_rgb(0xF2, 0xF3, 0xF5),
-                muted: egui::Color32::from_rgb(0x8A, 0x8D, 0x93),
-                up: egui::Color32::from_rgb(226, 75, 74),
-                up_soft: egui::Color32::from_rgb(240, 149, 149),
-                short: egui::Color32::from_rgb(239, 159, 39),
-                long: egui::Color32::from_rgb(85, 183, 235),
-                ok: egui::Color32::from_rgb(96, 190, 120),
-                warn: egui::Color32::from_rgb(239, 159, 39),
-                bad: egui::Color32::from_rgb(226, 75, 74),
-                area: egui::Color32::from_rgba_unmultiplied(226, 75, 74, 36),
-                pill: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-                card_shadow: egui::Shadow {
-                    offset: [0, 2],
-                    blur: 14,
-                    spread: 0,
-                    color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                },
-            }
-        } else {
-            Self {
-                dark,
-                bg: egui::Color32::from_rgb(0xF2, 0xF3, 0xF5),
-                card: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                hover: egui::Color32::from_rgb(0xE8, 0xEA, 0xED),
-                input: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                line: egui::Color32::from_rgba_premultiplied(0, 0, 0, 36),
-                text: egui::Color32::from_rgb(0x1B, 0x1D, 0x22),
-                muted: egui::Color32::from_rgb(0x6B, 0x6F, 0x76),
-                up: egui::Color32::from_rgb(0xA3, 0x2D, 0x2D),
-                up_soft: egui::Color32::from_rgb(0xA3, 0x2D, 0x2D),
-                short: egui::Color32::from_rgb(0x85, 0x4F, 0x0B),
-                long: egui::Color32::from_rgb(0x18, 0x5F, 0xA5),
-                ok: egui::Color32::from_rgb(0x0F, 0x6E, 0x56),
-                warn: egui::Color32::from_rgb(0x85, 0x4F, 0x0B),
-                bad: egui::Color32::from_rgb(0xA3, 0x2D, 0x2D),
-                area: egui::Color32::from_rgba_unmultiplied(163, 45, 45, 30),
-                pill: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 10),
-                card_shadow: egui::Shadow {
-                    offset: [0, 1],
-                    blur: 12,
-                    spread: 0,
-                    color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 30),
-                },
-            }
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        if self.dark { "深色" } else { "浅色" }
-    }
-}
-
-/// 读取 Windows 系统主题；true = 深色
-#[cfg(windows)]
-fn read_system_dark() -> bool {
-    use winreg::enums::HKEY_CURRENT_USER;
-    let hk = winreg::RegKey::predef(HKEY_CURRENT_USER);
-    hk.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
-        .map(|v| v == 0)
-        .unwrap_or(true)
-}
-
-#[cfg(not(windows))]
-fn read_system_dark() -> bool { true }
-
-/// 按设置决定深色/浅色：手动选过就听用户的，只有 system（或空值）才跟系统
-fn theme_dark_for(mode: &str) -> bool {
-    match mode {
-        "dark" => true,
-        "light" => false,
-        _ => read_system_dark(),
-    }
-}
-
-fn next_theme_mode(dark: bool) -> &'static str {
-    if dark { "light" } else { "dark" }
-}
-
-/// 是否跟随系统配色：只有 system（或未知值）才跟随，手动选过深色/浅色就固定住
-fn follows_system(mode: &str) -> bool {
-    !matches!(mode, "dark" | "light")
-}
-
-/// 备份文件名用的时间戳，形如 20261130-183045
-fn chrono_like_stamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
-}
-
-/// 把「1970-01-01 起的天数」换成公历年月日（UTC）
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-const DEFAULT_PORT: u16 = 2356;
 
 /// 持久化到 data/gui-settings.json 的设置
 #[derive(Clone, Serialize, Deserialize)]
@@ -429,6 +299,10 @@ struct App {
     log_level: String,
     /// 自动录制按钮的彩色图标（首帧加载后缓存）
     auto_icon: Option<egui::TextureHandle>,
+    /// 内嵌播放器（同一时间只放一个房间）
+    player: Option<player::Player>,
+    /// 每个房间上次轮询时的总写入字节与时间，用来算真实写盘速度
+    disk_seen: HashMap<String, (i64, Instant)>,
 }
 
 impl App {
@@ -460,6 +334,8 @@ impl App {
             pending_delete: None, room_dialog: None, log_level: String::new(),
             confirm_auto_off: false,
             auto_icon: None,
+            player: None,
+            disk_seen: HashMap::new(),
         }
     }
 
@@ -1083,21 +959,61 @@ impl App {
             Ok(rooms) => {
                 if self.poll_error.is_some() { self.poll_error = None; }
                 self.rooms = rooms;
+                // 写盘速度按两次轮询之间「总写入字节」的增量算：
+                // 核心给的 diskMBps 是瞬时值（1MB 写在毫秒级里完成，会飙到几百 MB/s），看着不像人话。
+                // 卡片和曲线都是直接读 io_stats.disk_mbps，所以算完要写回去。
+                let now = Instant::now();
+                let mut rates: HashMap<String, f64> = HashMap::new();
+                let mut seen_now: Vec<(String, i64)> = Vec::new();
                 for r in &self.rooms {
-                    let s = self.series.entry(r.key()).or_insert_with(|| Series::new(self.cfg.max_points));
+                    let key = r.key();
+                    let bytes = r.recording_stats.total_output_bytes;
+                    let rate = self.disk_seen.get(&key).and_then(|(pb, pt)| {
+                        let dt = now.duration_since(*pt).as_secs_f64();
+                        if bytes >= *pb && dt > 0.3 {
+                            Some((bytes - *pb) as f64 / dt / 1048576.0)
+                        } else {
+                            None
+                        }
+                    // 还没攒到两轮样本时用网络码率顶上，比核心的毫秒级瞬时值靠谱
+                    }).unwrap_or(r.io_stats.network_mbps);
+                    rates.insert(key.clone(), rate);
+                    if r.recording { seen_now.push((key, bytes)); }
+                }
+                for r in &mut self.rooms {
+                    if r.recording {
+                        if let Some(v) = rates.get(&r.key()) { r.io_stats.disk_mbps = *v; }
+                    } else {
+                        r.io_stats.disk_mbps = 0.0;
+                    }
+                }
+                for r in &self.rooms {
+                    let key = r.key();
+                    let rate = rates.get(&key).copied().unwrap_or(0.0);
+                    let s = self.series.entry(key).or_insert_with(|| Series::new(self.cfg.max_points));
                     if r.recording {
                         s.push(Sample {
                             time: now_secs(),
                             mbps: r.io_stats.network_mbps,
-                            disk_mbps: r.io_stats.disk_mbps,
+                            disk_mbps: rate,
                         });
                     } else {
                         s.clear();
                     }
                 }
+                for (k, b) in seen_now {
+                    self.disk_seen.insert(k, (b, now));
+                }
                 let keys: Vec<String> = self.series.keys().cloned().collect();
                 for k in keys {
                     if !self.rooms.iter().any(|r| r.key() == k) { self.series.remove(&k); }
+                }
+                // 调试用：设了 RS_AUTO_PLAY 就自动打开第一个在录房间的播放窗口，
+                // 方便无人值守地验证播放窗口布局，正常启动不受影响。
+                if self.player.is_none() && std::env::var_os("RS_AUTO_PLAY").is_some() {
+                    if let Some(r) = self.rooms.iter().find(|r| r.recording).cloned() {
+                        self.play_current(&r);
+                    }
                 }
             }
             Err(e) => {
@@ -1150,124 +1066,38 @@ impl App {
         self.last_poll = Instant::now() - Duration::from_secs(10);
     }
 
-    fn ma_last(&self, s: &Series, n: usize) -> f64 {
-        s.last_n_avg(n)
-    }
 
-    // ---------- 播放正在录制的文件 ----------
-
-    /// 名字里是否带这个房间号：默认模板是「主播名-房间号」，房间号在末尾；
-    /// 也兼容「房间号-主播名」「房间号」以及主播名里就有连字符的情况，
-    /// 所以按 - _ 空格切段，只要有一段正好等于房间号（或短号）就算命中。
-    fn name_matches_room(name: &str, ids: &[String]) -> bool {
-        let name = name.trim();
-        if ids.iter().any(|id| name == id) { return true; }
-        name.split(|c: char| c == '-' || c == '_' || c.is_whitespace())
-            .filter(|s| !s.is_empty())
-            .any(|seg| ids.iter().any(|id| seg == id))
-    }
-
-    /// 收集目录下的 flv：模板可能再带年/月子目录，最多下钻 3 层
-    fn collect_flv(dir: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, u64, PathBuf)>) {
-        if depth > 3 { return; }
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                Self::collect_flv(&path, depth + 1, out);
-            } else if path.extension().map(|e| e.eq_ignore_ascii_case("flv")).unwrap_or(false) {
-                if let Ok(mtime) = meta.modified() { out.push((mtime, meta.len(), path)); }
-            }
-        }
-    }
-
-    /// 在保存目录里找该房间正在写入的 FLV（30 秒内有改动）；没有则取最新一个有内容的。
-    /// 刚开录的文件可能是 0 字节，这种不返回——播放器打不开，抽帧也拿不到东西。
-    fn find_recording_file(&self, room: &Room) -> Option<PathBuf> {
-        let root = self.api_workdir.as_deref()
-            .map(|s| s.trim_matches('"').trim().to_string())
-            .filter(|s| !s.is_empty())
-            .and_then(|s| { let p = PathBuf::from(&s); if p.is_dir() { Some(p) } else { None } })
-            .unwrap_or_else(|| self.work_dir());
-        let ids = [room.room_id.to_string(), room.short_id.to_string()];
-        Self::find_recording_in(&root, &ids)
-    }
-
-    /// 查找逻辑本体，独立出来方便命令行排错和单元测试
-    fn find_recording_in(root: &Path, ids: &[String]) -> Option<PathBuf> {
-        let now = std::time::SystemTime::now();
-        let mut found: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-        for top in std::fs::read_dir(root).ok()?.flatten() {
-            let path = top.path();
-            let Ok(meta) = top.metadata() else { continue };
-            let name = top.file_name().to_string_lossy().to_string();
-            if meta.is_dir() {
-                if Self::name_matches_room(&name, ids) {
-                    Self::collect_flv(&path, 0, &mut found);
-                }
-            } else if path.extension().map(|e| e.eq_ignore_ascii_case("flv")).unwrap_or(false)
-                && Self::name_matches_room(&name, ids)
-                && let Ok(mtime) = meta.modified()
-            {
-                // 模板里没放房间子目录时，文件直接躺在保存目录根下
-                found.push((mtime, meta.len(), path));
-            }
-        }
-        found.sort_by(|a, b| b.0.cmp(&a.0));
-        found.iter()
-            .find(|(mtime, len, _)| {
-                *len > 0 && now.duration_since(*mtime).map(|d| d.as_secs() < 30).unwrap_or(false)
-            })
-            .or_else(|| found.iter().find(|(_, len, _)| *len > 0))
-            .map(|(_, _, p)| p.clone())
-    }
-
+    /// 打开内嵌播放器。播放列表、解码、切片衔接都在 player 模块里，
+    /// 这里只负责确定保存目录和起播文件。
     fn play_current(&mut self, room: &Room) {
         // 每次点播放前刷新一次真实工作目录（本地缓存失效也无妨，localhost 调用很快）
         if let Ok(wd) = self.client.get_workdir() {
             if !wd.trim().is_empty() { self.api_workdir = Some(wd); }
         }
-        match self.find_recording_file(room) {
-            Some(path) => {
-                let shown = path.display().to_string();
-                let title = format!("{} · 正在录制", room.display_name());
-                let choice = self.resolve_player();
-                match launcher::launch_player(&choice, &path, &title, self.cfg.player_geometry, true) {
-                    Ok(Some(pid)) => {
-                        // 后台盯窗口：播放器退出时记住最后一次的大小/位置
-                        launcher::watch_player_geometry(pid, self.settings_file());
-                        self.status = format!("正在播放：{shown}");
-                    }
-                    Ok(None) => self.status = format!("正在播放：{shown}"),
-                    Err(e) => self.status = e,
-                }
-            }
-            None => {
-                let root_path = self.api_workdir.as_deref()
-                    .map(|s| s.trim_matches('"').trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_dir())
-                    .unwrap_or_else(|| self.work_dir());
-                let ids = [room.room_id.to_string(), room.short_id.to_string()];
-                // 有房间目录但里面全是 0 字节：刚开始录，还没写数据
-                let dir_exists = std::fs::read_dir(&root_path).ok().map(|it| {
-                    it.flatten().any(|e| {
-                        let n = e.file_name().to_string_lossy().to_string();
-                        e.path().is_dir() && Self::name_matches_room(&n, &ids)
-                    })
-                }).unwrap_or(false);
-                self.status = if dir_exists {
-                    format!("房间 {} 刚开始录制，文件还没写入数据，等几秒再点播放", room.room_id)
-                } else {
-                    format!("保存目录里没有房间 {} 的录制文件：{}", room.room_id, root_path.display())
-                };
-            }
-        }
+        let Some(ffmpeg) = player::find_ffmpeg(&self.exe_dir, &self.cfg.player_path) else {
+            self.status = "没有找到 ffmpeg.exe：放到程序目录，或在「设置 → 播放」里指向 ffplay 所在目录".into();
+            return;
+        };
+        let start = self.find_recording_file(room);
+        let title = room.display_name().to_string();
+        let ids = vec![room.room_id.to_string(), room.short_id.to_string()];
+        self.player = Some(player::Player::start(ffmpeg, self.record_root(), ids, title.clone(), start));
+        self.status = format!("内嵌播放：{title}（切片处自动接上）");
     }
 
-    /// 播放器解析顺序：设置里填的路径 → 程序同目录的 ffplay.exe → 系统默认关联
+    /// 实际录制目录：核心报告的工作目录优先，其次界面设置里的保存目录
+    pub(crate) fn record_root(&self) -> PathBuf {
+        self.api_workdir.as_deref()
+            .map(|s| s.trim_matches('"').trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.work_dir())
+    }
+
+    /// 播放器解析顺序：设置里填的路径 → 程序同目录的 ffplay.exe → 系统默认关联。
+    /// 内嵌播放上线后前端不再调用它，保留给外部播放器回退用。
+    #[allow(dead_code)]
     fn resolve_player(&self) -> launcher::PlayerChoice {
         let p = self.cfg.player_path.trim_matches('"').trim();
         if !p.is_empty() {
@@ -1417,6 +1247,13 @@ impl eframe::App for App {
 
         if self.show_settings { self.render_settings(ctx); }
         if self.show_logs { self.render_logs(ctx); }
+        if let Some(p) = &mut self.player {
+            p.tick(ctx);
+            if !p.ui(ctx) {
+                p.stop();
+                self.player = None;
+            }
+        }
         if self.room_dialog.is_some() { self.render_room_dialog(ctx); }
         self.render_confirm_dialogs(ctx);
 
@@ -1528,1374 +1365,17 @@ impl eframe::App for App {
     }
 }
 
-/// 富文本小工具：弱化文字
-fn weak_text(th: &Theme, s: &str) -> egui::RichText {
-    egui::RichText::new(s.to_string()).color(th.muted)
-}
 
-/// 把内置的彩色 🎥 图标解码成纹理
-fn load_auto_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let bytes = include_bytes!("../assets/auto_record.png");
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let (w, h) = img.dimensions();
-    let color = egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        img.as_raw(),
-    );
-    Some(ctx.load_texture("auto_record", color, egui::TextureOptions::LINEAR))
-}
 
-/// 卡片里的图标按钮（34×26 细边框方块，图形几何居中）
-fn card_icon_btn(
-    ui: &mut egui::Ui,
-    glyph: &str,
-    on: bool,
-    th: &Theme,
-    enabled: bool,
-    icon: Option<&egui::TextureHandle>,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 26.0), egui::Sense::click());
-    let fill = if on { th.pill } else { egui::Color32::TRANSPARENT };
-    let bd = if on { th.up.gamma_multiply(0.55) } else { th.line };
-    let color = if !enabled { th.line } else if on { th.up_soft } else { th.muted };
-    let p = ui.painter();
-    p.rect(
-        rect,
-        egui::CornerRadius::same(6),
-        fill,
-        egui::Stroke::new(1.0, bd),
-        egui::StrokeKind::Inside,
-    );
-    if let Some(tex) = icon {
-        let r = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
-        p.image(
-            tex.id(),
-            r,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-    } else {
-        p.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            glyph,
-            egui::FontId::proportional(16.0),
-            color,
-        );
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// 录制按钮：录制中是方块、空闲是圆点，全部用 painter 画，绝对居中
-fn card_rec_btn(ui: &mut egui::Ui, recording: bool, th: &Theme) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 26.0), egui::Sense::click());
-    let p = ui.painter();
-    p.rect(
-        rect,
-        egui::CornerRadius::same(6),
-        egui::Color32::TRANSPARENT,
-        egui::Stroke::new(1.0, th.line),
-        egui::StrokeKind::Inside,
-    );
-    let c = rect.center();
-    if recording {
-        p.rect_filled(
-            egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)),
-            egui::CornerRadius::same(2),
-            th.up,
-        );
-    } else {
-        p.circle_filled(c, 6.5, th.up);
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// 图例：一段彩色短线 + 灰色文字
-fn card_legend(ui: &mut egui::Ui, label: &str, color: egui::Color32, th: &Theme) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 10.0), egui::Sense::hover());
-    let cy = rect.center().y;
-    let p = ui.painter();
-    p.line_segment(
-        [egui::pos2(rect.left(), cy), egui::pos2(rect.left() + 9.0, cy)],
-        egui::Stroke::new(2.0, color),
-    );
-    p.text(
-        egui::pos2(rect.left() + 12.0, cy),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(8.5),
-        th.muted,
-    );
-}
-
-fn card_ghost_btn(ui: &mut egui::Ui, text: &str, w: f32, size: f32, th: &Theme, enabled: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
-    let color = if enabled { th.text } else { th.line };
-    let p = ui.painter();
-    p.rect(
-        rect,
-        egui::CornerRadius::same(5),
-        egui::Color32::TRANSPARENT,
-        egui::Stroke::new(1.0, th.line),
-        egui::StrokeKind::Inside,
-    );
-    p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(size),
-        color,
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// 末端趋势外推：按最后两点的斜率把序列延到 x1，补掉 60fps 滑动与 1s 采样之间的空隙。
-/// 直接横着延会拖出一条明显的水平红线，按斜率接才像曲线自己走到边上。
-fn extrapolate(seq: &mut Vec<(f64, f64)>, x1: f64) {
-    let Some(&(lt, lv)) = seq.last() else {
-        return;
-    };
-    let gap = x1 - lt;
-    if !(gap > 0.02 && gap < 3.0) {
-        return;
-    }
-    let slope = if seq.len() >= 2 {
-        let (t0, v0) = seq[seq.len() - 2];
-        if lt - t0 > 0.01 {
-            ((lv - v0) / (lt - t0)).clamp(-3.0, 3.0)
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-    seq.push((lt + gap * 0.5, (lv + slope * gap * 0.5).max(0.0)));
-    seq.push((x1, (lv + slope * gap).max(0.0)));
-}
-
-/// 末端淡出尾巴：把最后一点按斜率延到右边界，但透明度一路降到 0。
-/// 这样 60fps 滑动时末端不会和右边界之间留一条空档，也不会出现一条明亮的假平线。
-fn fading_tail(
-    seq: &[(f64, f64)],
-    x1: f64,
-    color: egui::Color32,
-    width: f32,
-    map: &dyn Fn(f64, f64) -> egui::Pos2,
-    painter: &egui::Painter,
-) {
-    let Some(&(lt, lv)) = seq.last() else {
-        return;
-    };
-    let gap = x1 - lt;
-    if !(gap > 0.02 && gap < 3.0) {
-        return;
-    }
-    let slope = if seq.len() >= 2 {
-        let (t0, v0) = seq[seq.len() - 2];
-        if lt - t0 > 0.01 {
-            ((lv - v0) / (lt - t0)).clamp(-3.0, 3.0)
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-    let [r, g, b, _] = color.to_array();
-    const STEPS: usize = 6;
-    for i in 0..STEPS {
-        let f0 = i as f64 / STEPS as f64;
-        let f1 = (i + 1) as f64 / STEPS as f64;
-        // 从 60% 不透明度一路衰减到 0
-        let alpha = ((1.0 - (f0 + f1) * 0.5) * 0.6 * 255.0) as u8;
-        let p0 = map(lt + gap * f0, (lv + slope * gap * f0).max(0.0));
-        let p1 = map(lt + gap * f1, (lv + slope * gap * f1).max(0.0));
-        painter.line_segment(
-            [p0, p1],
-            egui::Stroke::new(width, egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)),
-        );
-    }
-}
-
-/// Chaikin 切角平滑：折线变圆润，且不会像 Catmull-Rom 那样过冲出峰
-fn chaikin(pts: &[(f64, f64)], iters: usize) -> Vec<(f64, f64)> {
-    let mut cur = pts.to_vec();
-    for _ in 0..iters {
-        if cur.len() < 3 {
-            break;
-        }
-        let mut next: Vec<(f64, f64)> = Vec::with_capacity(cur.len() * 2);
-        next.push(cur[0]);
-        for w in cur.windows(2) {
-            let (p, q) = (w[0], w[1]);
-            next.push((p.0 * 0.75 + q.0 * 0.25, p.1 * 0.75 + q.1 * 0.25));
-            next.push((p.0 * 0.25 + q.0 * 0.75, p.1 * 0.25 + q.1 * 0.75));
-        }
-        next.push(cur[cur.len() - 1]);
-        cur = next;
-    }
-    cur
-}
-
-/// 当前 Unix 时间（秒，带小数）
-fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-/// 折线图 X 轴刻度：Unix 秒 -> 本地时分秒
-fn clock_label(secs: f64) -> String {
-    let t = secs as i64 + 8 * 3600; // 固定 UTC+8
-    format!("{:02}:{:02}:{:02}", (t / 3600) % 24, (t / 60) % 60, t % 60)
-}
-
-/// 有限数值保留 n 位小数；NaN / Infinity 显示为 "—"
-fn fmt_finite(x: f64, digits: usize) -> String {
-    if x.is_finite() { format!("{x:.digits$}") } else { "—".to_string() }
-}
-
-/// 日志时间只显示时分秒（核心给的是完整 ISO 时间）
-fn short_time(ts: &str) -> String {
-    if ts.is_empty() {
-        return String::new();
-    }
-    let part = ts.split('T').nth(1).or_else(|| ts.split(' ').nth(1)).unwrap_or(ts);
-    part.chars().take(8).collect()
-}
 
 impl App {
-    fn render_empty_hint(&mut self, ui: &mut egui::Ui) {
-        use launcher::CoreState;
-        let data_dir = self.data_dir();
-        let can_retry = matches!(self.launcher.state, CoreState::NotFound(_) | CoreState::Failed(_));
-        ui.add_space(12.0);
-        match &self.launcher.state {
-            CoreState::NotFound(msg) | CoreState::Failed(msg) => {
-                ui.colored_label(self.th.bad, msg);
-                ui.label(weak_text(&self.th, &format!("录制核心会读取：{}", self.core_config_file().display())));
-                ui.label(weak_text(&self.th, &format!("录制文件保存到：{}", self.work_dir().display())));
-                if self.launcher.log_path.is_some() {
-                    ui.label(weak_text(&self.th, &format!("运行日志：{}", self.cli_log_file().display())));
-                }
-            }
-            CoreState::Disabled => {
-                ui.label("未连接录制核心。到「设置」里开启自动启动，或手动运行 CLI：");
-                ui.label(egui::RichText::new(format!(
-                    "BililiveRecorder.Cli run --bind {} <工作目录>",
-                    port_of(&self.cfg.base_url).unwrap_or(DEFAULT_PORT)
-                )).monospace().small());
-            }
-            _ => {
-                if let Some(e) = &self.poll_error {
-                    ui.colored_label(self.th.bad, format!("拉取房间列表失败：{e}"));
-                    ui.label(weak_text(&self.th, &format!("详见 {}", self.gui_log_file().display())));
-                } else {
-                    ui.label("还没有房间，在上方输入房间号后点「添加」。");
-                }
-            }
-        }
-        if can_retry {
-            ui.horizontal(|ui| {
-                if ui.button("重试").clicked() { self.launcher.reset(); }
-                if ui.button("打开数据目录").clicked() {
-                    let _ = std::fs::create_dir_all(&data_dir);
-                    match launcher::open_with_default(&data_dir) {
-                        Ok(()) => self.status = format!("已打开 {}", data_dir.display()),
-                        Err(e) => self.status = e,
-                    }
-                }
-            });
-        }
-    }
 
-    fn render_room_card(&mut self, ui: &mut egui::Ui, room: &Room) {
-        let key = room.key();
-        // 固定高度：录不录制卡片都一样高，折线区吃掉剩余高度
-        const CARD_H: f32 = 190.0;
-        const WINDOW_SECS: f64 = 50.0;
-        let card = egui::Frame::new()
-            .fill(self.th.card)
-            .stroke(egui::Stroke::new(0.5, self.th.line))
-            .corner_radius(12.0)
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .shadow(self.th.card_shadow);
 
-        card.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_height(CARD_H);
 
-            // Header：左「名字 + 状态」/ 右「按钮组」，定宽分栏，互不挤压
-            ui.horizontal(|ui| {
-                ui.set_height(28.0);
-                let btns_w = 178.0;
-                let left_w = (ui.available_width() - btns_w).max(70.0);
-                let name_w = (left_w - 58.0).max(40.0);
-
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_w, 28.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_max_width(name_w);
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        let name = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(room.display_name()).size(15.0).strong().color(self.th.text),
-                            )
-                            .truncate(),
-                        );
-                        name.on_hover_text(format!("{} · 房间 {}", room.display_area(), room.room_id));
-                        self.status_pill(ui, room);
-                    },
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
-                    ui.menu_button(egui::RichText::new("…").size(13.0), |ui| {
-                        if ui.button("房间设置…").clicked() {
-                            let r = room.clone();
-                            self.open_room_settings(&r);
-                            ui.close_menu();
-                        }
-                        if ui.button("打开直播间").clicked() {
-                            let url = format!("https://live.bilibili.com/{}", room.room_id);
-                            match launcher::open_url(&url) {
-                                Ok(()) => self.status = format!("已打开 {url}"),
-                                Err(e) => self.status = e,
-                            }
-                            ui.close_menu();
-                        }
-                        if ui.button("复制房间号").clicked() {
-                            ui.ctx().copy_text(room.room_id.to_string());
-                            self.status = "已复制房间号".into();
-                            ui.close_menu();
-                        }
-                        if ui.button("复制标题").clicked() {
-                            ui.ctx().copy_text(room.display_title().to_string());
-                            self.status = "已复制标题".into();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("刷新房间信息").clicked() { self.act(&key, "refresh"); ui.close_menu(); }
-                        if ui.button("切片").clicked() { self.act(&key, "split"); ui.close_menu(); }
-                        ui.separator();
-                        if ui.button(egui::RichText::new("删除房间").color(self.th.bad)).clicked() {
-                            self.pending_delete = Some((key.clone(), format!("{}({})", room.display_name(), room.room_id)));
-                            ui.close_menu();
-                        }
-                    });
-
-                    let play = card_ghost_btn(ui, "▶ 播放", 56.0, 11.0, &self.th, room.recording);
-                    if play.on_hover_text("播放正在录的文件").clicked() && room.recording {
-                        let r = room.clone();
-                        self.play_current(&r);
-                    }
-
-                    let tip = if room.recording { "停止录制" } else { "开始录制" };
-                    if card_rec_btn(ui, room.recording, &self.th)
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        self.act(&key, if room.recording { "stop" } else { "start" });
-                    }
-
-                    // 自动录制：图标开关
-                    if card_icon_btn(ui, "🎥", room.auto_record, &self.th, true, self.auto_icon.as_ref())
-                        .on_hover_text("自动录制：开播就录")
-                        .clicked()
-                    {
-                        self.toggle_auto(room, !room.auto_record);
-                    }
-                });
-            });
-
-            // 第二行：直播标题（房间号/分区收进名字的悬停提示里，不再单占一行）
-            ui.add_space(2.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 16.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    if self.show_meta {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(room.display_title()).size(11.5).color(self.th.muted),
-                            )
-                            .truncate(),
-                        );
-                    }
-                },
-            );
-
-            // 指标行：26px 数字 + 单位 + 写入，右侧图例；整行定宽占位
-            ui.add_space(2.0);
-            let mbps = room.io_stats.network_mbps;
-            let full_w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                egui::vec2(full_w, 30.0),
-                egui::Layout::left_to_right(egui::Align::Max),
-                |ui| {
-                    ui.set_width(full_w);
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.add(egui::Label::new(
-                        egui::RichText::new(fmt_finite(mbps, 2))
-                            .size(26.0)
-                            .strong()
-                            .color(if room.recording { self.th.up_soft } else { self.th.text }),
-                    ));
-                    ui.label(egui::RichText::new("Mbps").size(11.5).color(self.th.muted));
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(format!("写入 {:.2} MB/s", room.io_stats.disk_mbps))
-                            .size(11.0)
-                            .color(self.th.muted),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        ui.label(egui::RichText::new(format!("MA{}", self.cfg.ma_long)).size(10.0).color(self.th.muted));
-                        ui.label(egui::RichText::new("━").size(10.0).color(self.th.long));
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(format!("MA{}", self.cfg.ma_short)).size(10.0).color(self.th.muted));
-                        ui.label(egui::RichText::new("━").size(10.0).color(self.th.short));
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("码率").size(10.0).color(self.th.muted));
-                        ui.label(egui::RichText::new("━").size(10.0).color(self.th.up));
-                    });
-                },
-            );
-
-            // 折线行：占满宽度，吃掉剩余高度（空闲也占位，画一条贴底红线）
-            ui.add_space(4.0);
-            let s = self.series.get(&key).cloned().unwrap_or_else(|| Series::new(self.cfg.max_points));
-            let now = now_secs();
-            let (x0, x1) = (now - WINDOW_SECS, now);
-            // Y 轴自适应：按峰值取整齐刻度（4 等分），下限 2，不设上限
-            let peak = s.stats().1;
-            let raw = (peak * 1.15 / 4.0).max(0.25);
-            let mag = 10f64.powf(raw.log10().floor());
-            let n = raw / mag;
-            let nice = if n <= 1.0 {
-                1.0
-            } else if n <= 2.0 {
-                2.0
-            } else if n <= 2.5 {
-                2.5
-            } else if n <= 5.0 {
-                5.0
-            } else {
-                10.0
-            };
-            let mut step = nice * mag;
-            if step * 4.0 < 2.0 {
-                step = 0.5;
-            }
-            let y_max = step * 4.0;
-            let recording = room.recording;
-            let th = self.th.clone();
-            let (ma_short, ma_long) = (self.cfg.ma_short, self.cfg.ma_long);
-            let chart_h = ui.available_height().max(56.0);
-
-            // 手绘折线：网格和刻度都自己画，宽度严格等于卡片内容宽，不受容器游标影响
-            let (rect, chart_resp) =
-                ui.allocate_exact_size(egui::vec2(full_w, chart_h), egui::Sense::hover());
-            self.draw_sparkline(ui, rect, &s, recording, x0, x1, y_max, ma_short, ma_long);
-            let response = Some(chart_resp);
-
-            if let Some(response) = response {
-                if recording && response.hovered() {
-                    let tip_pos = response.hover_pos().unwrap_or(response.rect.center());
-                    let (avg, max, min) = s.stats();
-                    let (ma_s, ma_l) = (self.ma_last(&s, ma_short), self.ma_last(&s, ma_long));
-                    egui::show_tooltip_at(ui.ctx(), ui.layer_id(), egui::Id::new(("spark_tip", &key)), tip_pos, |ui| {
-                        ui.label(egui::RichText::new("码率详情").strong());
-                        ui.label(format!("当前 {:.2} Mbps", mbps));
-                        let min_txt = if min.is_finite() { format!("{min:.2}") } else { "—".to_string() };
-                        ui.label(format!("均值 {avg:.2} / 峰值 {max:.2} / 谷值 {min_txt}"));
-                        ui.colored_label(th.short, format!("MA{ma_short} {ma_s:.2}"));
-                        ui.colored_label(th.long, format!("MA{ma_long} {ma_l:.2}"));
-                        ui.label(format!("写入 {:.2} MB/s · 总写入 {:.1} MB",
-                            room.io_stats.disk_mbps, room.recording_stats.total_output_bytes as f64 / 1048576.0));
-                    });
-                }
-            }
-        });
-    }
-
-    /// 手绘码率折线：占满 rect，左侧 Y 刻度、底部时间刻度，宽度不受布局游标影响
-    fn draw_sparkline(
-        &self,
-        ui: &mut egui::Ui,
-        rect: egui::Rect,
-        s: &Series,
-        recording: bool,
-        x0: f64,
-        x1: f64,
-        y_max: f64,
-        ma_short: usize,
-        ma_long: usize,
-    ) {
-        let th = &self.th;
-        let painter = ui.painter_at(rect);
-        let axis_w = 26.0;
-        let label_h = 14.0;
-        let plot = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + axis_w, rect.top() + 2.0),
-            egui::pos2(rect.right() - 2.0, rect.bottom() - label_h),
-        );
-        if plot.width() < 20.0 || plot.height() < 16.0 {
-            return;
-        }
-
-        let grid = egui::Stroke::new(0.5, th.line.gamma_multiply(0.8));
-        let font = egui::FontId::proportional(8.5);
-
-        // 横向网格 + Y 刻度
-        let step = y_max / 4.0;
-        let dec = if step < 1.0 { 1 } else { 0 };
-        for i in 0..=4 {
-            let y = plot.top() + plot.height() * i as f32 / 4.0;
-            painter.line_segment([egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)], grid);
-            let v = y_max * (1.0 - i as f64 / 4.0);
-            painter.text(
-                egui::pos2(plot.left() - 4.0, y),
-                egui::Align2::RIGHT_CENTER,
-                format!("{:.*}", dec, v),
-                font.clone(),
-                th.muted,
-            );
-        }
-        // 纵向网格：中间 4 条照旧，最左、最右这两根边线不画（它会贴着裁剪边界，
-        // 和面积右端叠在一起像一条描边），时间刻度仍然 6 个
-        for i in 0..=5 {
-            let x = plot.left() + plot.width() * i as f32 / 5.0;
-            if i != 0 && i != 5 {
-                painter.line_segment(
-                    [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-                    grid,
-                );
-            }
-            let t = x0 + (x1 - x0) * i as f64 / 5.0;
-            let align = if i == 0 {
-                egui::Align2::LEFT_TOP
-            } else if i == 5 {
-                egui::Align2::RIGHT_TOP
-            } else {
-                egui::Align2::CENTER_TOP
-            };
-            painter.text(
-                egui::pos2(x, plot.bottom() + 2.0),
-                align,
-                clock_label(t),
-                font.clone(),
-                th.muted,
-            );
-        }
-
-        let map = |t: f64, v: f64| {
-            let fx = ((t - x0) / (x1 - x0)).clamp(0.0, 1.0) as f32;
-            let fy = (v / y_max).clamp(0.0, 1.0) as f32;
-            egui::pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
-        };
-
-        // 样本全集：均线要用窗口外的历史才能从左边一直画到头，不能只取窗口内的点
-        let all: Vec<(f64, f64)> = s.samples().map(|x| (x.time, x.mbps)).collect();
-
-        // 左边界外多留两秒：曲线从窗口左侧自然滑入，而不是到点就整段断掉
-        let mut pts: Vec<(f64, f64)> = all
-            .iter()
-            .copied()
-            .filter(|p| p.0 >= x0 - 2.0 && p.1.is_finite())
-            .collect();
-        // 面积单独一份：右端只水平补到边界（不按斜率抬升），否则会沿边缘拖出一条竖直窄条
-        let mut fill_pts = pts.clone();
-        if recording {
-            if let Some(&(lt, lv)) = pts.last() {
-                let gap = x1 - lt;
-                if gap > 0.02 && gap < 3.0 {
-                    fill_pts.push((x1, lv));
-                }
-            }
-        }
-
-        if recording && pts.len() >= 2 {
-            // 切角平滑：每帧 X 轴都在滑动，折线必须是圆润的，否则看着一顿一顿
-            let filled: Vec<egui::Pos2> =
-                chaikin(&fill_pts, 2).iter().map(|&(t, v)| map(t, v)).collect();
-            // 面积：逐段四边形填，避免非凸多边形填充出错。
-            // 两端各做一段透明度渐隐，否则色块垂直收口的那条边（尤其贴着最右侧时）
-            // 会形成一条明显的竖线，看着像图表被框了一道边
-            let base_l = plot.bottom();
-            let fade_w = 14.0f32;
-            let [ar, ag, ab, aa] = th.area.to_array();
-            for w in filled.windows(2) {
-                let cx = (w[0].x + w[1].x) * 0.5;
-                let k = (((cx - plot.left()) / fade_w).min((plot.right() - cx) / fade_w))
-                    .clamp(0.0, 1.0);
-                if k <= 0.0 {
-                    continue;
-                }
-                let quad = vec![
-                    egui::pos2(w[0].x, base_l),
-                    w[0],
-                    w[1],
-                    egui::pos2(w[1].x, base_l),
-                ];
-                let fill =
-                    egui::Color32::from_rgba_unmultiplied(ar, ag, ab, (aa as f32 * k) as u8);
-                painter.add(egui::Shape::convex_polygon(quad, fill, egui::Stroke::NONE));
-            }
-            // 主线只画真实采样点，末端那一小截用淡出补到边界，不留一条假的红线
-            let line: Vec<egui::Pos2> = chaikin(&pts, 2).iter().map(|&(t, v)| map(t, v)).collect();
-            painter.add(egui::Shape::line(line, egui::Stroke::new(1.8, th.up)));
-            fading_tail(&pts, x1, th.up, 1.8, &map, &painter);
-
-            // 均线：用全量样本算滑动均值（前面补上窗口外的历史，左边才不会空一段），
-            // 再裁到窗口内；末端同样淡出到边界，两条线从左边一直贯穿到右边
-            for (window, color) in [(ma_short, th.short), (ma_long, th.long)] {
-                if window == 0 || all.len() < window {
-                    continue;
-                }
-                let mut sum = 0.0;
-                let mut out: Vec<(f64, f64)> = Vec::with_capacity(all.len());
-                for i in 0..all.len() {
-                    sum += all[i].1;
-                    if i >= window {
-                        sum -= all[i - window].1;
-                    }
-                    if i + 1 >= window {
-                        out.push((all[i].0, sum / window as f64));
-                    }
-                }
-                out.retain(|p| p.0 >= x0 - 2.0);
-                if out.len() < 2 {
-                    continue;
-                }
-                let line: Vec<egui::Pos2> =
-                    chaikin(&out, 2).iter().map(|&(t, v)| map(t, v)).collect();
-                painter.add(egui::Shape::line(line, egui::Stroke::new(1.1, color)));
-                fading_tail(&out, x1, color, 1.1, &map, &painter);
-            }
-        } else {
-            painter.line_segment(
-                [
-                    egui::pos2(plot.left(), plot.bottom() - 0.5),
-                    egui::pos2(plot.right(), plot.bottom() - 0.5),
-                ],
-                egui::Stroke::new(1.2, th.up.gamma_multiply(0.6)),
-            );
-        }
-    }
-
-    /// 切换某个房间的自动录制（改完立刻重新拉一次列表，让卡片状态跟上）
-    fn toggle_auto(&mut self, room: &Room, on: bool) {
-        self.status = match self.client.set_auto_record(room.room_id, on) {
-            Ok(()) => format!("{}：自动录制已{}", room.display_name(), if on { "开启" } else { "关闭" }),
-            Err(e) => format!("切换自动录制失败：{e}"),
-        };
-        self.last_poll = Instant::now() - Duration::from_secs(10);
-    }
-
-    /// 状态胶囊：录制中 / 直播中 / 空闲
-    fn status_pill(&self, ui: &mut egui::Ui, room: &Room) {
-        let (text, color) = if room.recording {
-            ("● 录制中", self.th.up)
-        } else if room.streaming {
-            ("○ 直播中", self.th.warn)
-        } else {
-            ("空闲", self.th.muted)
-        };
-        // 和右侧按钮同一套圆角矩形：高 26、圆角 6、1px 描边，文字居中
-        let text_color = self.th.text;
-        let font = egui::FontId::proportional(9.5);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(text.to_string(), font, text_color);
-        let w = galley.size().x + 14.0;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::hover());
-        let p = ui.painter();
-        p.rect(
-            rect,
-            egui::CornerRadius::same(6),
-            self.th.pill,
-            egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
-            egui::StrokeKind::Inside,
-        );
-        let pos = rect.center() - galley.size() / 2.0;
-        p.galley(pos, galley, text_color);
-    }
-
-    fn render_settings(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_settings;
-        let work_dir = self.work_dir();
-        let data_dir = self.data_dir();
-        egui::Window::new("设置")
-            .open(&mut open)
-            .resizable(true)
-            .default_size(egui::vec2(760.0, 620.0))
-            .min_width(620.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.settings_tab, 0, "连接与界面");
-                    ui.selectable_value(&mut self.settings_tab, 1, "常用录制");
-                    ui.selectable_value(&mut self.settings_tab, 2, "高级录制");
-                });
-                ui.separator();
-
-                egui::ScrollArea::vertical()
-                    .max_height(540.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        match self.settings_tab {
-                            1 => self.render_recording_settings(ui, false),
-                            2 => self.render_recording_settings(ui, true),
-                            _ => {
-                                ui.label("连接");
-                                ui.label("API 地址");
-                                ui.text_edit_singleline(&mut self.cfg.base_url);
-                                ui.horizontal(|ui| {
-                                    ui.label("用户名");
-                                    ui.text_edit_singleline(&mut self.cfg.username);
-                                    ui.label("密码");
-                                    ui.add(egui::TextEdit::singleline(&mut self.cfg.password).password(true));
-                                });
-
-                                ui.separator();
-                                ui.label("界面配色");
-                                ui.horizontal(|ui| {
-                                    let mut mode = if self.cfg.theme_mode == "dark" || self.cfg.theme_mode == "light" {
-                                        self.cfg.theme_mode.clone()
-                                    } else { "system".to_string() };
-                                    let mut changed = false;
-                                    for (val, text) in [("system", "跟随系统"), ("dark", "深色"), ("light", "浅色")] {
-                                        if ui.radio_value(&mut mode, val.to_string(), text).changed() { changed = true; }
-                                    }
-                                    if changed {
-                                        self.cfg.theme_mode = mode;
-                                        self.th = Theme::new(theme_dark_for(&self.cfg.theme_mode));
-                                        apply_style(ctx, &self.th);
-                                        if let Err(e) = self.save_settings() {
-                                            self.gui_log(&format!("保存配色设置失败：{e}"));
-                                        }
-                                    }
-                                });
-
-                                ui.separator();
-                                ui.label("录制核心");
-                                ui.checkbox(&mut self.cfg.auto_launch, "连不上时自动启动 cli 文件夹里的录制核心");
-                                ui.checkbox(
-                                    &mut self.cfg.minimize_on_close,
-                                    "点关闭按钮时最小化，录制继续（从任务栏点回来）",
-                                );
-                                ui.label("录制文件保存目录（修改保存后自动重启录制核心）");
-                                ui.horizontal(|ui| {
-                                    ui.text_edit_singleline(&mut self.work_dir_str);
-                                    if ui.small_button("浏览…").clicked() {
-                                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                            self.work_dir_str = dir.display().to_string();
-                                        }
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("打开保存目录").clicked() {
-                                        let _ = std::fs::create_dir_all(&work_dir);
-                                        match launcher::open_with_default(&work_dir) {
-                                            Ok(()) => self.status = format!("已打开 {}", work_dir.display()),
-                                            Err(e) => self.status = e,
-                                        }
-                                    }
-                                    if ui.small_button("打开数据目录").clicked() {
-                                        let _ = std::fs::create_dir_all(&data_dir);
-                                        match launcher::open_with_default(&data_dir) {
-                                            Ok(()) => self.status = format!("已打开 {}", data_dir.display()),
-                                            Err(e) => self.status = e,
-                                        }
-                                    }
-                                    if self.launcher.pid().is_some() && ui.small_button("重启录制核心").clicked() {
-                                        self.launcher.stop();
-                                        self.launcher.reset();
-                                    }
-                                });
-
-                                ui.separator();
-                                ui.label("从旧设置文件导入");
-                                ui.horizontal(|ui| {
-                                    if ui.button("选择设置文件…").clicked() {
-                                        if let Some(f) = rfd::FileDialog::new()
-                                            .add_filter("设置文件", &["json"])
-                                            .pick_file()
-                                        {
-                                            self.begin_import(f);
-                                        }
-                                    }
-                                    ui.label(weak_text(&self.th, "支持旧版的 config.json 或 gui-settings.json"));
-                                });
-                                if let Some(p) = self.import_preview.clone() {
-                                    ui.group(|ui| {
-                                        ui.label(format!(
-                                            "{}（{}）",
-                                            p.file_name,
-                                            if p.kind == ImportKind::Core { "核心配置" } else { "界面设置" }
-                                        ));
-                                        ui.label(weak_text(&self.th, &p.summary));
-                                        ui.horizontal(|ui| {
-                                            if ui.button("确认导入").clicked() {
-                                                self.apply_import(false);
-                                            }
-                                            if p.kind == ImportKind::Core
-                                                && ui
-                                                    .button("仅导入房间")
-                                                    .on_hover_text("只把房间合并进现有配置，保留当前的全局录制设置")
-                                                    .clicked()
-                                            {
-                                                self.apply_import(true);
-                                            }
-                                            if ui.small_button("取消").clicked() {
-                                                self.import_preview = None;
-                                            }
-                                        });
-                                    });
-                                }
-
-                                ui.separator();
-                                ui.label("折线图");
-                                ui.label("轮询间隔（毫秒）");
-                                ui.add(egui::Slider::new(&mut self.cfg.poll_ms, 500..=10000));
-                                ui.label("折线图最大点数");
-                                ui.add(egui::Slider::new(&mut self.cfg.max_points, 30..=600));
-                                ui.horizontal(|ui| {
-                                    ui.label("短期均线");
-                                    ui.add(egui::DragValue::new(&mut self.cfg.ma_short).range(2..=30));
-                                    ui.label("长期均线");
-                                    ui.add(egui::DragValue::new(&mut self.cfg.ma_long).range(3..=60));
-                                });
-
-                                ui.separator();
-                                ui.label("播放");
-                                ui.label("播放器程序路径（ffplay/mpv/PotPlayer 等，留空用系统默认；ffplay 可直接看正在写的文件）");
-                                ui.text_edit_singleline(&mut self.cfg.player_path);
-
-                                ui.separator();
-                                if ui.button("保存并重连").clicked() {
-                                    let old_wd = self.cfg.work_dir.clone();
-                                    self.cfg.work_dir = self.work_dir_str.trim_matches('"').trim().to_string();
-                                    let work_dir_changed = old_wd != self.cfg.work_dir;
-                                    match self.save_settings() {
-                                        Ok(()) => {
-                                            // 目录变了就重启核心，让新目录立即生效（核心是 GUI 拉起时才传目录）
-                                            if work_dir_changed && self.launcher.pid().is_some() {
-                                                self.launcher.stop();
-                                                self.launcher.reset();
-                                                self.status = "工作目录已更改，录制核心正在重启…".into();
-                                            }
-                                            self.reconnect();
-                                        }
-                                        Err(e) => self.status = e,
-                                    }
-                                }
-                            }
-                        }
-                    });
-            });
-        self.show_settings = open;
-    }
-
-    /// 录制核心的全局设置。advanced=true 时只显示网络/时序/脚本这几组。
-    fn render_recording_settings(&mut self, ui: &mut egui::Ui, advanced: bool) {
-        let mut save = false;
-        {
-            let App { settings, client, th, .. } = self;
-
-            if let Some(err) = &settings.error {
-                ui.colored_label(th.bad, err);
-                if ui.button("重新读取").clicked() {
-                    settings.error = None;
-                    settings.loaded = false;
-                }
-                return;
-            }
-            if !settings.loaded {
-                ui.label("正在读取录制设置…");
-                return;
-            }
-
-            let groups: &[&str] = if advanced {
-                &["网络", "时序（高级）", "脚本（高级）"]
-            } else {
-                &["录制", "弹幕", "文件与命名", "通知与集成"]
-            };
-
-            for group in groups {
-                egui::CollapsingHeader::new(*group)
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for field in config::FIELDS.iter().filter(|f| f.group == *group) {
-                            let Some(state) = settings.fields.get_mut(field.key) else { continue };
-                            let default = settings
-                                .defaults
-                                .get(field.default_key)
-                                .cloned()
-                                .unwrap_or(Value::Null);
-                            render_field_row(ui, field, state, &default, th);
-
-                            if field.key == TEMPLATE_FIELD {
-                                ui.horizontal(|ui| {
-                                    if ui.button("用示例数据测试").clicked() {
-                                        let template = settings
-                                            .fields
-                                            .get(TEMPLATE_FIELD)
-                                            .and_then(|s| s.value.as_str())
-                                            .unwrap_or_default()
-                                            .to_string();
-                                        match client.generate_file_name(&template) {
-                                            Ok(check) => {
-                                                settings.template_check = Some(check);
-                                                settings.template_check_error = None;
-                                            }
-                                            Err(e) => {
-                                                settings.template_check = None;
-                                                settings.template_check_error = Some(e);
-                                            }
-                                        }
-                                    }
-                                    if let Some(check) = &settings.template_check {
-                                        if check.ok {
-                                            ui.colored_label(th.ok, format!("→ {}", check.relative));
-                                        } else {
-                                            ui.colored_label(th.bad, format!("模板有问题：{} → {}", check.message, check.relative));
-                                        }
-                                    }
-                                    if let Some(e) = &settings.template_check_error {
-                                        ui.colored_label(th.bad, format!("测试失败：{e}"));
-                                    }
-                                });
-                                ui.label(
-                                    egui::RichText::new(
-                                        "可用变量：roomId、shortId、name、uid、title、areaParent、areaChild、partIndex、qn、now；\
-                                         过滤器有 unescape、format_date、time_zone、format_qn 等，写法同 Fluid 模板。",
-                                    )
-                                    .small()
-                                    .color(th.muted),
-                                );
-                            }
-                        }
-                    });
-            }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("保存录制设置").clicked() {
-                    save = true;
-                }
-                if ui.button("全部使用默认").clicked() {
-                    for state in settings.fields.values_mut() {
-                        state.enabled = false;
-                    }
-                    save = true;
-                }
-                if ui.button("重新读取").clicked() {
-                    settings.loaded = false;
-                    settings.error = None;
-                    settings.note = None;
-                }
-                if let Some(note) = &settings.note {
-                    ui.label(egui::RichText::new(note).color(th.muted));
-                }
-            });
-            ui.label(
-                egui::RichText::new("勾选框 = 覆盖默认值；不勾选就跟随「全部使用默认」里的核心默认值。")
-                    .small()
-                    .color(th.muted),
-            );
-        }
-
-        if save {
-            self.save_recording_settings();
-        }
-    }
-
-    /// 单房间设置弹窗
-    fn render_room_dialog(&mut self, ctx: &egui::Context) {
-        let th = self.th.clone();
-        let mut open = true;
-        let mut cancel = false;
-        let mut save = false;
-        let mut reload = false;
-
-        if let Some(dialog) = self.room_dialog.as_mut() {
-            egui::Window::new(format!("房间设置 · {}", dialog.name))
-                .open(&mut open)
-                .resizable(true)
-                .default_size(egui::vec2(660.0, 560.0))
-                .show(ctx, |ui| {
-                    if let Some(err) = &dialog.error {
-                        ui.colored_label(th.bad, err);
-                        if ui.button("重新读取").clicked() {
-                            reload = true;
-                        }
-                        return;
-                    }
-                    if !dialog.loaded {
-                        ui.label("正在读取房间设置…");
-                        return;
-                    }
-
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("房间 {}", dialog.room_id)).small().color(th.muted));
-                        ui.separator();
-                        ui.checkbox(&mut dialog.auto_record, "开播时自动录制");
-                    });
-                    ui.label(
-                        egui::RichText::new("勾选的项覆盖全局设置；不勾选就跟随全局（右边灰字是当前全局值）。")
-                            .small()
-                            .color(th.muted),
-                    );
-                    ui.separator();
-
-                    egui::ScrollArea::vertical()
-                        .max_height(400.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for group in ["录制", "弹幕"] {
-                                egui::CollapsingHeader::new(group)
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        for field in config::room_fields().filter(|f| f.group == group) {
-                                            let Some(state) = dialog.fields.get_mut(field.key) else { continue };
-                                            let default = dialog
-                                                .defaults
-                                                .get(field.key)
-                                                .cloned()
-                                                .unwrap_or(Value::Null);
-                                            render_field_row(ui, field, state, &default, &th);
-                                        }
-                                    });
-                            }
-                        });
-
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button("保存").clicked() {
-                            save = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            cancel = true;
-                        }
-                        if ui.button("全部跟随全局").clicked() {
-                            for state in dialog.fields.values_mut() {
-                                state.enabled = false;
-                            }
-                            save = true;
-                        }
-                        if let Some(note) = &dialog.note {
-                            ui.label(egui::RichText::new(note).color(th.muted));
-                        }
-                    });
-                });
-        }
-
-        if save {
-            self.save_room_settings();
-        }
-        if reload {
-            self.load_room_settings();
-        }
-        if cancel {
-            open = false;
-        }
-        if !open {
-            self.room_dialog = None;
-        }
-    }
-
-    fn render_confirm_dialogs(&mut self, ctx: &egui::Context) {
-        if let Some((key, name)) = self.pending_delete.clone() {
-            let mut open = true;
-            let mut cancel = false;
-            let mut confirm = false;
-            egui::Window::new("删除房间")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label(format!("确定从列表删除 {name} 吗？"));
-                    ui.label(
-                        egui::RichText::new("只删除房间条目，已经录好的文件不会被删。")
-                            .small()
-                            .color(self.th.muted),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button(egui::RichText::new("删除").color(self.th.bad)).clicked() {
-                            confirm = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
-            if cancel {
-                open = false;
-            }
-            if confirm {
-                self.act(&key, "delete");
-                self.pending_delete = None;
-            } else if !open {
-                self.pending_delete = None;
-            }
-        }
-
-        if self.confirm_auto_off {
-            let mut open = true;
-            let mut cancel = false;
-            let mut confirm = false;
-            egui::Window::new("关闭自动录制")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label("把所有房间的「开播自动录制」关掉？之后开播不会自动开始录制。");
-                    ui.horizontal(|ui| {
-                        if ui.button("全部关闭").clicked() {
-                            confirm = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
-            if cancel {
-                open = false;
-            }
-            if confirm {
-                self.batch("auto_off");
-                self.confirm_auto_off = false;
-            } else if !open {
-                self.confirm_auto_off = false;
-            }
-        }
-    }
-
-    fn level_color(&self, level: &str) -> egui::Color32 {
-        let l = level.to_ascii_lowercase();
-        if l.starts_with("err") || l.contains("fatal") {
-            self.th.bad
-        } else if l.starts_with("warn") || l.starts_with("wrn") {
-            self.th.warn
-        } else {
-            self.th.muted
-        }
-    }
-
-    fn render_logs(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_logs;
-        let th = self.th.clone();
-        let level_filter = self.log_level.clone();
-
-        egui::Window::new("日志")
-            .open(&mut open)
-            .resizable(true)
-            .default_size(egui::vec2(880.0, 480.0))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("刷新").clicked() {
-                        if let Ok(logs) = self.client.fetch_logs() {
-                            self.logs = logs;
-                        }
-                    }
-                    egui::ComboBox::from_id_salt("log_level")
-                        .selected_text(match self.log_level.as_str() {
-                            "Error" => "仅错误",
-                            "Warning" => "仅警告",
-                            "Information" => "仅信息",
-                            _ => "全部级别",
-                        })
-                        .width(96.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.log_level, String::new(), "全部级别");
-                            ui.selectable_value(&mut self.log_level, "Information".to_string(), "仅信息");
-                            ui.selectable_value(&mut self.log_level, "Warning".to_string(), "仅警告");
-                            ui.selectable_value(&mut self.log_level, "Error".to_string(), "仅错误");
-                        });
-
-                    let matches = |log: &&api::LogEntry| {
-                        level_filter.is_empty() || log.level.eq_ignore_ascii_case(&level_filter)
-                    };
-                    if ui.button("复制当前列表").clicked() {
-                        let mut text = String::new();
-                        for log in self.logs.iter().rev().filter(matches) {
-                            text.push_str(&format!("{} [{}] {}\n", log.timestamp, log.level, log.message));
-                        }
-                        ui.ctx().copy_text(text);
-                        self.status = "已复制日志".into();
-                    }
-                    let count = self.logs.iter().filter(matches).count();
-                    ui.label(egui::RichText::new(format!("共 {count} 条")).small().color(th.muted));
-                });
-                ui.separator();
-
-                egui::ScrollArea::both().stick_to_bottom(true).show(ui, |ui| {
-                    egui::Grid::new("log_grid")
-                        .num_columns(4)
-                        .striped(true)
-                        .spacing(egui::vec2(12.0, 2.0))
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new("时间").strong().small());
-                            ui.label(egui::RichText::new("级别").strong().small());
-                            ui.label(egui::RichText::new("房间").strong().small());
-                            ui.label(egui::RichText::new("内容").strong().small());
-                            ui.end_row();
-
-                            for log in self.logs.iter().rev().take(300) {
-                                if !level_filter.is_empty() && !log.level.eq_ignore_ascii_case(&level_filter) {
-                                    continue;
-                                }
-                                ui.label(egui::RichText::new(short_time(&log.timestamp)).small().color(th.muted));
-                                ui.label(egui::RichText::new(&log.level).small().color(self.level_color(&log.level)));
-                                ui.label(
-                                    egui::RichText::new(
-                                        log.room_id.map(|r| r.to_string()).unwrap_or_default(),
-                                    )
-                                    .small()
-                                    .color(th.muted),
-                                );
-                                ui.label(egui::RichText::new(&log.message).small())
-                                    .on_hover_text(&log.message);
-                                ui.end_row();
-                            }
-                        });
-                });
-            });
-        self.show_logs = open;
-    }
 }
 
 const TEMPLATE_FIELD: &str = "optionalFileNameRecordTemplate";
 
-/// 未覆盖默认值时，展示核心当前的默认值
-fn field_preview(kind: Kind, value: &Value) -> String {
-    match kind {
-        Kind::Bool => config::bool_text(value).to_string(),
-        Kind::UInt { unit, .. } => format!("{}{}", value.as_u64().unwrap_or(0), unit),
-        Kind::Enum(_) => config::enum_text(kind, value),
-        Kind::Text | Kind::Multiline => {
-            let text = value.as_str().unwrap_or_default();
-            if text.is_empty() {
-                "（空）".to_string()
-            } else {
-                let first = text.lines().next().unwrap_or_default();
-                let mut s: String = first.chars().take(48).collect();
-                if first.chars().count() > 48 {
-                    s.push('…');
-                }
-                s
-            }
-        }
-    }
-}
-
-fn render_editor(ui: &mut egui::Ui, field: &config::Field, state: &mut FieldState) {
-    match field.kind {
-        Kind::Bool => {
-            let mut value = state.value.as_bool().unwrap_or(false);
-            if ui.checkbox(&mut value, "开启").changed() {
-                state.value = json!(value);
-            }
-        }
-        Kind::UInt { min, max, step, unit } => {
-            let mut value = state.value.as_u64().unwrap_or(min as u64) as u32;
-            if ui
-                .add(
-                    egui::DragValue::new(&mut value)
-                        .range(min..=max)
-                        .speed(step.max(1) as f64)
-                        .suffix(unit),
-                )
-                .changed()
-            {
-                state.value = json!(value);
-            }
-        }
-        Kind::Text => {
-            let mut text = state.value.as_str().unwrap_or_default().to_string();
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut text)
-                        .desired_width(300.0)
-                        .hint_text("留空使用默认"),
-                )
-                .changed()
-            {
-                state.value = json!(text);
-            }
-        }
-        Kind::Multiline => {
-            // 多行输入在下面单独占一行
-        }
-        Kind::Enum(options) => {
-            let current = state.value.as_i64().unwrap_or(0);
-            let label = options
-                .iter()
-                .find(|(_, v)| *v == current)
-                .map(|(l, _)| *l)
-                .unwrap_or("—");
-            egui::ComboBox::from_id_salt(field.key)
-                .selected_text(label)
-                .width(190.0)
-                .show_ui(ui, |ui| {
-                    for (text, value) in options {
-                        if ui.selectable_label(current == *value, *text).clicked() {
-                            state.value = json!(value);
-                        }
-                    }
-                });
-        }
-    }
-}
-
-fn render_field_row(
-    ui: &mut egui::Ui,
-    field: &config::Field,
-    state: &mut FieldState,
-    default: &Value,
-    th: &Theme,
-) {
-    ui.horizontal(|ui| {
-        let check = ui.checkbox(&mut state.enabled, "");
-        check.on_hover_text("勾选后覆盖核心默认值");
-        let label = egui::Label::new(egui::RichText::new(field.label)).truncate();
-        let response = ui.add_sized([170.0, 18.0], label);
-        if !field.hint.is_empty() {
-            response.on_hover_text(field.hint);
-        }
-        if state.enabled {
-            render_editor(ui, field, state);
-        } else {
-            ui.label(egui::RichText::new(field_preview(field.kind, default)).color(th.muted));
-        }
-    });
-
-    if state.enabled && matches!(field.kind, Kind::Multiline) {
-        let mut text = state.value.as_str().unwrap_or_default().to_string();
-        let response = ui.add(
-            egui::TextEdit::multiline(&mut text)
-                .desired_width(f32::INFINITY)
-                .desired_rows(3)
-                .hint_text("留空使用默认"),
-        );
-        if response.changed() {
-            state.value = json!(text);
-        }
-    }
-}
 
 impl Drop for App {
     fn drop(&mut self) {
@@ -2907,106 +1387,6 @@ fn port_of(url: &str) -> Option<u16> {
     url.rsplit(':').next()?.trim_end_matches('/').parse::<u16>().ok()
 }
 
-/// 把主题套到 egui 全局样式上
-fn apply_style(ctx: &egui::Context, th: &Theme) {
-    let mut style = (*ctx.style()).clone();
-    let v = &mut style.visuals;
-    v.dark_mode = th.dark;
-    v.panel_fill = th.bg;
-    v.window_fill = th.card;
-    v.extreme_bg_color = th.input;
-    v.faint_bg_color = th.card;
-    v.override_text_color = Some(th.text);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.5, th.line);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, th.text);
-    v.widgets.inactive.bg_fill = th.card;
-    v.widgets.inactive.weak_bg_fill = th.card;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, th.line);
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, th.text);
-    v.widgets.hovered.bg_fill = th.hover;
-    v.widgets.hovered.weak_bg_fill = th.hover;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(0.5, if th.dark {
-        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 50)
-    });
-    // strong()/weak() 文本不走 override_text_color，分别取 active/inactive 的字色
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, th.text);
-    v.widgets.active.bg_fill = th.hover;
-    v.widgets.active.weak_bg_fill = th.hover;
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, th.text);
-    v.selection.bg_fill = th.area;
-    v.selection.stroke = egui::Stroke::new(1.0, th.up);
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 4.0);
-    // 统一控件高度，避免同一行里按钮 / 输入框 / 下拉框高低不齐
-    style.spacing.interact_size = egui::vec2(24.0, 26.0);
-    ctx.set_style(style);
-}
-
-/// 安装中文字体：优先用程序目录 `fonts/` 里自带的字体，其次系统字体。
-/// 不硬编码用户名，换机器、换安装位置都能找到字体。
-fn install_chinese_font(ctx: &egui::Context) {
-    let exe_dir = std::env::current_exe().ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    // 1) 随包分发的字体：fonts/ 下的 ttf/ttc/otf，按文件名排序保证结果稳定
-    if let Ok(entries) = std::fs::read_dir(exe_dir.join("fonts")) {
-        let mut bundled: Vec<PathBuf> = entries.flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && is_font_file(p))
-            .collect();
-        bundled.sort();
-        candidates.extend(bundled);
-    }
-
-    // 2) Windows 自带字体（同时覆盖简体和繁体）
-    let fonts_dir = std::env::var("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
-        .join("Fonts");
-    for name in ["msyh.ttc", "msyhbd.ttc", "msyhl.ttc", "simhei.ttf", "deng.ttf", "simsun.ttc"] {
-        candidates.push(fonts_dir.join(name));
-    }
-
-    // 3) 用户自己装的字体目录（MiSans 等）
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let dir = Path::new(&local).join("Microsoft").join("Windows").join("Fonts");
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut user: Vec<PathBuf> = entries.flatten()
-                .map(|e| e.path())
-                .filter(|p| is_font_file(p))
-                .collect();
-            user.sort();
-            candidates.extend(user);
-        }
-    }
-
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(&path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "chinese".to_owned(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "chinese".to_owned());
-            fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "chinese".to_owned());
-            ctx.set_fonts(fonts);
-            return;
-        }
-    }
-}
-
-fn is_font_file(p: &Path) -> bool {
-    p.extension()
-        .map(|e| {
-            let e = e.to_string_lossy().to_ascii_lowercase();
-            e == "ttf" || e == "ttc" || e == "otf"
-        })
-        .unwrap_or(false)
-}
 
 /// 窗口图标：把打包进 exe 的 256 图标交给窗口系统，任务栏/Alt-Tab 才显示自己的图标。
 fn load_window_icon() -> egui::IconData {
