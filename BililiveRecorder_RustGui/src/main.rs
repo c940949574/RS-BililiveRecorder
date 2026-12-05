@@ -45,7 +45,7 @@ struct Config {
     ma_short: usize,
     ma_long: usize,
     auto_launch: bool,
-    /// 播放器程序路径（ffplay/mpv/PotPlayer 等）；空 = 系统默认关联程序
+    /// ffmpeg 位置（ffmpeg.exe / ffplay.exe / 目录都认）；空 = 用程序同目录
     player_path: String,
     /// 播放器窗口 [左, 上, 宽, 高]；播放器退出时自动记住，下次按此打开
     player_geometry: Option<[i32; 4]>,
@@ -1075,7 +1075,7 @@ impl App {
             if !wd.trim().is_empty() { self.api_workdir = Some(wd); }
         }
         let Some(ffmpeg) = player::find_ffmpeg(&self.exe_dir, &self.cfg.player_path) else {
-            self.status = "没有找到 ffmpeg.exe：放到程序目录，或在「设置 → 播放」里指向 ffplay 所在目录".into();
+            self.status = "没有找到 ffmpeg.exe：放到程序目录，或在「设置 → 播放」里指向 ffmpeg 所在目录".into();
             return;
         };
         let start = self.find_recording_file(room);

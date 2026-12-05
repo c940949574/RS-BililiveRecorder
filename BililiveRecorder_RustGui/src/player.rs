@@ -45,11 +45,15 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 找同目录的 ffprobe
 fn ffprobe_path(ffmpeg: &Path) -> Option<PathBuf> {
-    let dir = ffmpeg.parent()?;
-    for name in ["ffprobe.exe", "ffprobe"] {
-        let c = dir.join(name);
-        if c.is_file() { return Some(c); }
+    if let Some(dir) = ffmpeg.parent() {
+        for name in ["ffprobe.exe", "ffprobe"] {
+            let c = dir.join(name);
+            if c.is_file() { return Some(c); }
+        }
     }
+    // ffmpeg 从 PATH 找到时同目录里没有 ffprobe，再试一次 PATH
+    let ok = Command::new("ffprobe").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if ok.map(|s| s.success()).unwrap_or(false) { return Some(PathBuf::from("ffprobe")); }
     None
 }
 
@@ -126,12 +130,15 @@ pub enum State {
     Failed,
 }
 
-/// 找 ffmpeg：优先与设置里填的播放器同目录（一般是 ffplay.exe 旁边），
-/// 其次程序目录，最后交给 PATH。
+/// 找 ffmpeg：设置里填的 ffmpeg.exe / ffplay.exe / 目录 → 程序目录 → PATH
 pub fn find_ffmpeg(exe_dir: &Path, player_path: &str) -> Option<PathBuf> {
     let p = player_path.trim_matches('"').trim();
     if !p.is_empty() {
-        if let Some(dir) = Path::new(p).parent() {
+        let path = Path::new(p);
+        let mut dirs: Vec<&Path> = Vec::new();
+        if path.is_dir() { dirs.push(path); }
+        if let Some(dir) = path.parent() { dirs.push(dir); }
+        for dir in dirs {
             for name in ["ffmpeg.exe", "ffmpeg"] {
                 let c = dir.join(name);
                 if c.is_file() { return Some(c); }

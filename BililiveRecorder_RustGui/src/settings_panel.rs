@@ -157,7 +157,7 @@ impl App {
 
                                 ui.separator();
                                 ui.label("播放");
-                                ui.label("播放器程序路径（ffplay/mpv/PotPlayer 等，留空用系统默认；ffplay 可直接看正在写的文件）");
+                                ui.label("ffmpeg 所在位置（可填 ffmpeg.exe、ffplay.exe 或所在目录；留空用程序目录，需要 ffmpeg.exe 与 ffprobe.exe）");
                                 ui.text_edit_singleline(&mut self.cfg.player_path);
 
                                 ui.separator();
