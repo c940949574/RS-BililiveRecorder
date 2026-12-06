@@ -22,7 +22,11 @@ rs-rec-core.exe run --bind 7670 --config-override config.json D:\录播姬
 | 同连接分段 | ✅ | 一条连接内换文件，段间零丢失 |
 | 时间戳跳变修复 | ✅ | 应对赛事/拼接流的时间戳回跳（原始模式不做） |
 | 文件名模板 | ✅ | Fluid 子集，官方默认模板可原样渲染；留空用「主播名_时间_标题」 |
-| 弹幕录制 | ✅ | 与视频同名 `.xml`，格式对齐官方 `BasicDanmakuWriter`；开关改完即时生效 |
+| 弹幕录制 | ✅ | 与视频同名 `.xml`，格式对齐官方 `BasicDanmakuWriter`；开关改完即时生效；`RecordDanmakuRaw` 加 `raw` 属性 |
+| 画质优先级 | ✅ | `RecordingQuality`（`codec+qn` 逗号串，顺序即优先级），全不命中回退到 FLV 优先、qn 最高 |
+| 标题过滤 / 按标题切段 | ✅ | `TitleFilterPatterns` 黑名单（按行多条正则），`CuttingByTitle` 在关键帧处切新文件 |
+| 看门狗 | ✅ | `TimingWatchdogTimeout` 是读空闲语义，流不吐字节就到点断开重连 |
+| 封面保存 | ✅ | `SaveStreamCover` 存成同名 `.cover.jpg`，失败重试 3 次 |
 | Webhook V1 / V2 | ✅ | 文件级 + 六种生命周期事件 |
 | 录制后处理 | ⚠️ | 外部命令钩子，**不跑 JS**（见下） |
 | 配置 API | ✅ | `/api/config/*`、`/api/room/*` 全实现，改动即时生效并落盘 |
@@ -37,7 +41,7 @@ rs-rec-core.exe run --bind 7670 --config-override config.json D:\录播姬
 | `bili <roomId>[,<roomId>…]` | 只查房间信息与开播状态，不录制 |
 | `pull <roomId> [秒] [输出]` | 拉一段真实流存盘，冒烟用 |
 | `hls "<m3u8>" [秒] [输出]` | 直接把一个 m3u8 丢给 HLS 引擎，单独压测轮询 |
-| `danmaku <roomId> [秒] [输出xml]` | 只连弹幕，验证协议 |
+| `danmaku <roomId> [秒] [输出xml]` | 只连弹幕，验证协议；读环境变量 `RS_DANMAKU_COOKIE` 带登录态 |
 
 ## 配置
 
@@ -84,6 +88,8 @@ rs-rec-core.exe run --bind 7670 --config-override config.json D:\录播姬
 **新接口 `getDanmuInfo` 匿名必被风控**（`code=-352`，试过完整 wbi 签名和服务器下发的真 buvid3 也不行），换老接口 `room/v1/Danmu/getConf` 才通。
 
 **`protover` 决定压缩算法**。声明 2 服务端只发 zlib，绕开没有 brotli 依赖的死路。
+
+**`getConf` 的 token 只认老集群**。这个接口现在返回的列表第一位已经是 `zj-cn-live-comet.chat.bilibili.com`（新版 comet），但配发的 token 在新节点上握手成功、认证回执也不报错，之后**一个字节都不推**——看着像连上了，其实什么都没收到。所以取服务器时优先挑列表里的 `broadcastlv.chat.bilibili.com`（老集群），没有再退回第一个。
 
 **HLS 轮询必须有最小间隔**。早期版本"没新片就按目标时长一半等"，分片目标时长小的流会掉到 100ms 一轮；下载完一片立刻重拉 m3u8 那条路径更是没有任何间隔。现在每轮强制 ≥300ms（上限 1.5s），空转越久等越久，单轮最多追 8 片，失败额外退避。
 

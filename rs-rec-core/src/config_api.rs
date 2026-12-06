@@ -141,7 +141,11 @@ impl ConfigStore {
         }
     }
 
-    /// 取某个字段「被覆盖且非空」的值
+    /// 取某个字段「被覆盖且非空」的值。
+    ///
+    /// **`api_key` 必须是完整键名（`optionalXxx`），本方法不做任何前缀/大小写转换。**
+    /// 传 camelCase 名会静默返回 `None`——读不到覆盖值又走回默认逻辑，症状是
+    /// “配置明明填了却不生效”。要么用 `with_default`，要么自己补 `optional` 前缀。
     pub fn overridden(&self, api_key: &str) -> Option<&Value> {
         let node = self.global.get(api_key)?;
         if node.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false) {
@@ -318,5 +322,27 @@ mod tests {
         // 默认不分段
         assert!(s.cutting_limits().max_secs.is_none());
         assert!(s.cutting_limits().max_bytes.is_none());
+    }
+}
+
+#[cfg(test)]
+mod key_name_tests {
+    use super::*;
+
+    /// 锁死这个坑：overridden 只认完整键名，传 camelCase 会静默读不到。
+    /// 一旦有人给 overridden 加了自动转换，这条会失败——那是行为变更，要显式决策。
+    #[test]
+    fn overridden_requires_full_optional_key() {
+        let mut s = ConfigStore::default();
+        let patch = serde_json::json!({
+            "optionalRecordingQuality": { "hasValue": true, "value": "avc400" }
+        });
+        s.patch(&patch);
+
+        assert!(s.overridden("recordingQuality").is_none(), "camelCase 不应命中");
+        assert_eq!(
+            s.overridden("optionalRecordingQuality").and_then(|v| v.as_str()),
+            Some("avc400")
+        );
     }
 }

@@ -18,6 +18,61 @@ const POLL: Duration = Duration::from_secs(5);
 /// 断流后等多久重连
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
+/// 标题是否被黑名单拦住。空规则集或空标题都放行。
+fn title_blocked(filters: &[regex::Regex], title: Option<&str>) -> bool {
+    if filters.is_empty() {
+        return false;
+    }
+    match title {
+        Some(t) => filters.iter().any(|re| re.is_match(t)),
+        None => false,
+    }
+}
+
+/// 封面 URL 的扩展名（`.jpg` / `.png` / `.webp`），拿不到就按 `.jpg` 处理。
+/// 只取最后一个路径段，并且切掉 query/fragment。
+fn cover_ext(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next().unwrap_or("");
+    match name.rsplit_once('.') {
+        Some((_, e)) if !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            format!(".{}", e.to_ascii_lowercase())
+        }
+        _ => ".jpg".to_string(),
+    }
+}
+
+/// 把直播封面存到视频文件旁边，命名同官方：`录像.flv` → `录像.cover.jpg`。
+/// 失败最多重试 3 次（间隔递增），全挂了返回 None 由调用方记日志。
+fn save_cover_file(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    video: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if url.trim().is_empty() {
+        return None;
+    }
+    let target = video.with_extension(format!("cover{}", cover_ext(url)));
+    for attempt in 1..=3u32 {
+        let ok = client
+            .get(url)
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.bytes().ok())
+            .filter(|b| !b.is_empty())
+            .map(|b| std::fs::write(&target, &b).is_ok())
+            .unwrap_or(false);
+        if ok {
+            return Some(target);
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(300 * attempt as u64));
+        }
+    }
+    None
+}
+
 pub fn spawn(core: Arc<Mutex<App>>) {
     std::thread::spawn(move || {
         let client = bili::client();
@@ -75,14 +130,42 @@ pub fn spawn(core: Arc<Mutex<App>>) {
                     r.uid = info.uid;
                     r.live_status = info.live_status;
                     r.area = info.area_name.clone();
+                    r.cover = info.cover.clone();
                 }
             }
 
             let workdir = app.workdir.clone();
+            // 标题黑名单：titleFilterPatterns 按行切成多条正则，任意一条命中就跳过录制。
+            // 语义跟官方 DoesTitleAllowRecord 一致——是「命中就不录」，不是白名单。
+            // 官方那边要 0.5 秒超时保护（.NET 正则可能回溯爆炸），Rust 的 regex 是
+            // 线性时间，不需要这层护栏。
+            let title_filters: Vec<regex::Regex> = app
+                .cfg
+                .overridden("optionalTitleFilterPatterns")
+                .and_then(|v| v.as_str())
+                .map(|s| {
+                    s.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .filter_map(|l| regex::Regex::new(l).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let mut to_start: Vec<i64> = Vec::new();
             let mut stopped: Vec<i64> = Vec::new();
+            let mut block_notes: Vec<(i64, bool, String)> = Vec::new();
             for r in app.rooms.iter_mut() {
-                let should = r.auto_record && r.live_status == 1;
+                let blocked = title_blocked(&title_filters, r.live_title.as_deref());
+                if blocked != r.title_blocked {
+                    r.title_blocked = blocked;
+                    block_notes.push((
+                        r.room_id,
+                        blocked,
+                        r.live_title.clone().unwrap_or_default(),
+                    ));
+                }
+                let should = r.auto_record && r.live_status == 1 && !blocked;
                 if should && !r.recording && r.stop.is_none() {
                     to_start.push(r.room_id);
                 } else if !should && r.stop.is_some() {
@@ -97,6 +180,16 @@ pub fn spawn(core: Arc<Mutex<App>>) {
             }
             for id in stopped {
                 app.log("Info", format!("房间 {} 停止录制", id));
+            }
+            for (id, blocked, title) in block_notes {
+                app.log(
+                    "Info",
+                    if blocked {
+                        format!("房间 {} 标题命中过滤规则，跳过录制：{}", id, title)
+                    } else {
+                        format!("房间 {} 标题已不再命中过滤规则，恢复录制判断：{}", id, title)
+                    },
+                );
             }
 
             for id in to_start {
@@ -179,8 +272,28 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             }
             dm = Some(s);
         }
+        // 弹幕状态同步给 /api/room：连着且 120 秒内有数据才算真在收，
+        // 避免握手成功但服务端静默时 UI 仍显示“已连接”。
+        if let Some(s) = dm.as_ref() {
+            let up = s.is_connected();
+            let mut app = core.lock().unwrap();
+            if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == room_id) {
+                r.dm_connected = up;
+            }
+        }
 
-        let play = match bili::play_url(&client, real_id) {
+        // 画质偏好只认用户显式设置过的值：默认串是官方那行 avc10000,hevc10000，
+        // 照它回落会改变所有人的选流行为（原生逻辑是“qn 最高就行”）。
+        let wanted = {
+            let app = core.lock().unwrap();
+            app.cfg
+                .overridden("optionalRecordingQuality")
+                .and_then(|v| v.as_str())
+                .map(bili::parse_allowed_qn)
+                .unwrap_or_default()
+        };
+
+        let play = match bili::play_url_with(&client, real_id, &wanted) {
             Ok(Some(p)) => p,
             Ok(None) => {
                 std::thread::sleep(RECONNECT_DELAY);
@@ -195,16 +308,37 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             }
         };
 
+        {
+            // 选流结果写日志：画质配置不生效时，第一时间能看出选到的是哪档
+            let mut app = core.lock().unwrap();
+            app.log(
+                "Info",
+                format!(
+                    "房间 {} 选中 {} qn={}（{}）{}",
+                    room_id,
+                    play.codec,
+                    play.qn,
+                    play.protocol,
+                    if wanted.is_empty() {
+                        "".to_string()
+                    } else {
+                        format!("，已按配置匹配 {} 档偏好", wanted.len())
+                    }
+                ),
+            );
+        }
+
         // 2) 取当前主播名/标题，以及分段阈值
-        let (anchor, title, area, limits, file_tpl, raw_mode) = {
+        let (anchor, title, area, limits, file_tpl, raw_mode, cover, save_cover) = {
             let app = core.lock().unwrap();
-            let (a, t, ar) = match app.rooms.iter().find(|r| r.room_id == room_id) {
+            let (a, t, ar, cv) = match app.rooms.iter().find(|r| r.room_id == room_id) {
                 Some(r) => (
                     r.anchor_name.clone().unwrap_or_else(|| room_id.to_string()),
                     r.live_title.clone().unwrap_or_default(),
                     r.area.clone(),
+                    r.cover.clone(),
                 ),
-                None => (room_id.to_string(), String::new(), String::new()),
+                None => (room_id.to_string(), String::new(), String::new(), String::new()),
             };
             // recordMode: 0 标准、1 原始数据（官方只有这两个值）
             let raw = app.cfg.i64_opt("recordMode") == 1;
@@ -216,7 +350,7 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_default()
                 .to_string();
-            (a, t, ar, app.cutting, tpl, raw)
+            (a, t, ar, app.cutting, tpl, raw, cv, app.cfg.bool_opt("saveStreamCover"))
         };
 
         // 3) 录制。分段全部发生在 record_session 内部——连接不断，只换文件
@@ -284,6 +418,25 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 format!("房间 {} 第 {} 段开始写入 {}", room_id, seg_idx, p.display()),
             );
             drop(app);
+
+            // 封面：每开一段存一张（时机同官方 RecordFileOpening）。
+            // 丢线程里下，别让一张图拖慢开录。
+            if save_cover && !cover.is_empty() {
+                let cl = crate::bili::client();
+                let url = cover.clone();
+                let video = p.clone();
+                let core_cv = core_open.clone();
+                std::thread::spawn(move || match save_cover_file(&cl, &url, &video) {
+                    Some(t) => {
+                        let mut app = core_cv.lock().unwrap();
+                        app.log("Info", format!("房间 {} 封面已保存: {}", room_id, t.display()));
+                    }
+                    None => {
+                        let mut app = core_cv.lock().unwrap();
+                        app.log("Warn", format!("房间 {} 封面下载失败: {}", room_id, url));
+                    }
+                });
+            }
 
             // 每一段配一个同名 xml（C# 的行为：分段即换弹幕文件）
             if let Some(sink) = dm_sink.as_ref() {
@@ -397,9 +550,18 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             );
         }
 
+        // 看门狗：拉流空闲超过 timingWatchdogTimeout（毫秒）就当断流。
+        // 靠的是 client 的读空闲超时——流持续吐字节就不会被砍，挂住不吐才会到时返回错误。
+        // 单独建一个 client 是为了不把普通 API 请求也套上这个（更短的）超时。
+        let stream_client = {
+            let app = core.lock().unwrap();
+            let ms = app.cfg.i64_opt("timingWatchdogTimeout").clamp(1000, 600_000) as u64;
+            bili::client_with_idle_timeout(Duration::from_millis(ms))
+        };
+
         let res = if is_hls {
             crate::hls::record_hls(
-                &client,
+                &stream_client,
                 &play.url,
                 limits,
                 &stop,
@@ -408,12 +570,28 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 &mut seg_hook,
             )
         } else {
+            // 标题切段：配置是 global 的 cuttingByTitle，默认关
+            let cut_by_title = {
+                let app = core.lock().unwrap();
+                app.cfg.bool_opt("cuttingByTitle")
+            };
+            let core_title = core.clone();
+            let title_of = move || {
+                let app = core_title.lock().unwrap();
+                app.rooms
+                    .iter()
+                    .find(|r| r.room_id == room_id)
+                    .and_then(|r| r.live_title.clone())
+                    .unwrap_or_default()
+            };
             crate::session::record_session(
-                &client,
+                &stream_client,
                 &play.url,
                 limits,
                 &stop,
                 raw_mode,
+                cut_by_title,
+                title_of,
                 &mut next_path_fn,
                 &mut progress_fn,
                 &mut seg_hook,
@@ -688,4 +866,92 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod title_filter_tests {
+    use super::*;
+
+    fn filters(patterns: &[&str]) -> Vec<regex::Regex> {
+        patterns.iter().map(|p| regex::Regex::new(p).unwrap()).collect()
+    }
+
+    #[test]
+    fn no_rules_never_blocks() {
+        assert!(!title_blocked(&[], Some("随便什么标题")));
+    }
+
+    #[test]
+    fn empty_title_is_allowed() {
+        assert!(!title_blocked(&filters(&["广告"]), None));
+        assert!(!title_blocked(&filters(&["广告"]), Some("")));
+    }
+
+    #[test]
+    fn any_pattern_hit_blocks() {
+        let f = filters(&["广告", "抽奖"]);
+        assert!(title_blocked(&f, Some("今晚抽奖送显卡")));
+        assert!(!title_blocked(&f, Some("今晚打排位")));
+    }
+
+    #[test]
+    fn regex_syntax_works_not_just_substring() {
+        let f = filters(&[r"^【广告】", r"\d{3,}连"]);
+        assert!(title_blocked(&f, Some("【广告】代练上分")));
+        assert!(!title_blocked(&f, Some("聊聊天【广告】")));
+        assert!(title_blocked(&f, Some("冲个123连")));
+    }
+
+    #[test]
+    fn bad_pattern_is_dropped_at_compile_time() {
+        // 非法正则不该让整个进程崩，也不该拦住所有标题
+        let f: Vec<regex::Regex> = vec!["(["] 
+            .iter()
+            .filter_map(|p| regex::Regex::new(p).ok())
+            .collect();
+        assert!(f.is_empty());
+        assert!(!title_blocked(&f, Some("任何标题")));
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    #[test]
+    fn cover_ext_handles_query_and_odd_suffix() {
+        assert_eq!(cover_ext("https://i0.hdslb.com/bfs/live/a.jpg"), ".jpg");
+        assert_eq!(cover_ext("https://x/y.png?x-oss-process=1"), ".png");
+        assert_eq!(cover_ext("https://x/y.webp#frag"), ".webp");
+        assert_eq!(cover_ext("https://x/y"), ".jpg");
+        assert_eq!(cover_ext("https://x/y.verylongext"), ".jpg");
+    }
+
+    #[test]
+    fn save_cover_writes_beside_video() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let body: &[u8] = b"\xFF\xD8\xFFfakejpeg";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: image/jpeg\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(body);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("rscv_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("a.flv");
+        let url = format!("http://{}/cover.jpg", addr);
+        let got = save_cover_file(&crate::bili::client(), &url, &video).expect("应当下载成功");
+        assert_eq!(got.file_name().unwrap(), "a.cover.jpg");
+        assert_eq!(std::fs::read(&got).unwrap(), b"\xFF\xD8\xFFfakejpeg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

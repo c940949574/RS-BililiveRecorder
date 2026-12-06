@@ -136,13 +136,17 @@ struct CachedTag {
 /// - `next_path`：每开一个新文件调用一次，调用后立刻会 create，所以同名避让能正常工作
 /// - `on_progress`：节流后的进度回调，参数是（本段已写字节、本会话累计字节）
 /// - `on_segment`：某一段写完关闭时立刻回调，webhook 靠它做到"文件一关就通知"
-pub fn record_session<F, G, H>(
+pub fn record_session<F, G, H, I>(
     client: &reqwest::blocking::Client,
     url: &str,
     limits: Limits,
     stop: &AtomicBool,
     // 原始数据模式：tag 一个字节都不改（时间戳、PreviousTagSize 全保留）
     raw: bool,
+    // 直播标题一变就收尾当前段、开新段（对应官方 cuttingByTitle）
+    cut_by_title: bool,
+    // 取当前直播标题。只在段开头和检查点调用，不是每帧——每帧调会白抢锁
+    title_of: I,
     mut next_path: F,
     mut on_progress: G,
     mut on_segment: H,
@@ -151,6 +155,7 @@ where
     F: FnMut() -> PathBuf,
     G: FnMut(u64, u64),
     H: FnMut(&SegmentInfo),
+    I: Fn() -> String,
 {
     let resp = client
         .get(url)
@@ -181,6 +186,10 @@ where
     let mut seg_bytes: u64 = 0;
     let mut seg_tags: u64 = 0;
     let mut first_segment = true;
+    // 本段开始时的标题快照。标题改了才切段，段内不改就一直是同一份
+    let mut seg_title: Option<String> = None;
+    // 标题检查节流：每帧去抢一次 App 锁不值得，2 秒一次足够跟上改标题的手速
+    let mut last_title_check = Instant::now();
 
     let mut segments: Vec<SegmentInfo> = Vec::new();
     let mut total_bytes: u64 = 0;
@@ -225,11 +234,22 @@ where
 
         // 该不该在这里切？判断的是"到当前为止"的累计，所以切点 tag 会落进新文件。
         // 必须先判断再写，否则切点那个关键帧会留在旧文件尾部，新文件第一帧就不是关键帧。
-        if file.is_some()
-            && !limits.is_none()
-            && h.tag_type == TAG_VIDEO
-            && is_video_keyframe(&body)
-            && limits.exceeded(seg_started.elapsed().as_secs_f64(), seg_bytes)
+        // 切段只发生在关键帧上：非关键帧切出去，新文件解不出画面。
+        let mut split_now = false;
+        if file.is_some() && h.tag_type == TAG_VIDEO && is_video_keyframe(&body) {
+            if !limits.is_none() && limits.exceeded(seg_started.elapsed().as_secs_f64(), seg_bytes) {
+                split_now = true;
+            } else if cut_by_title
+                && seg_title.is_some()
+                && last_title_check.elapsed() >= Duration::from_secs(2)
+            {
+                last_title_check = Instant::now();
+                let cur = title_of();
+                split_now = seg_title.as_deref() != Some(cur.as_str());
+            }
+        }
+
+        if split_now
         {
             if let Some(mut f) = file.take() {
                 let _ = f.flush();
@@ -269,6 +289,10 @@ where
             seg_started = Instant::now();
             ts_fix.reset();
             first_segment = false;
+            // 新段以这一刻的标题为基准，之后再变才切
+            if cut_by_title {
+                seg_title = Some(title_of());
+            }
         }
 
         // 时间戳：先修跳变，再平移到段内 0 起点。

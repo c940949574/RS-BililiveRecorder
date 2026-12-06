@@ -125,6 +125,14 @@ pub enum Event {
     },
 }
 
+/// 取原始 JSON 里该放进 `raw` 属性的那段。
+/// 弹幕放 `info` 数组，SC / 礼物 / 上舰放 `data` 对象——和官方 BasicDanmakuWriter 的分法一致。
+fn raw_payload(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let part = v.get("info").or_else(|| v.get("data"))?;
+    serde_json::to_string(part).ok()
+}
+
 /// 按 `cmd` 分发。认不出来的返回 None（B 站消息类型几十种，绝大部分不需要落盘）。
 pub fn parse_event(json: &str) -> Option<Event> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -233,6 +241,8 @@ pub struct WriteOpts {
     pub gift: bool,
     pub guard: bool,
     pub flush_interval: u32,
+    /// 给每个元素加 `raw` 属性，塞进原始 JSON（对应官方 recordDanmakuRaw）
+    pub raw: bool,
 }
 
 impl Default for WriteOpts {
@@ -242,6 +252,7 @@ impl Default for WriteOpts {
             gift: true,
             guard: true,
             flush_interval: 20,
+            raw: false,
         }
     }
 }
@@ -314,6 +325,15 @@ impl DmWriter {
             return false;
         };
         let ts = self.ts();
+        // 原始数据：官方把「弹幕的 info 数组 / 其他事件的 data 对象」塞进 raw 属性。
+        // 只在开关打开时多解析一次，平时不付这个成本。
+        let raw_attr = if self.opts.raw {
+            raw_payload(json)
+                .map(|s| format!(" raw=\"{}\"", attr(&s)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut wrote = false;
         let mut line = String::with_capacity(256);
         match ev {
@@ -329,7 +349,7 @@ impl DmWriter {
             } => {
                 let _ = guard; // C# 版把它写进 p 的第 8 位，这里保持 0，与旧文件兼容
                 line.push_str(&format!(
-                    "  <d p=\"{ts:.3},{mode},{size},{color},{st},0,{uid},0\" user=\"{}\">{}</d>\r\n",
+                    "  <d p=\"{ts:.3},{mode},{size},{color},{st},0,{uid},0\" user=\"{}\"{raw_attr}>{}</d>\r\n",
                     attr(&uname),
                     esc(&text)
                 ));
@@ -345,7 +365,7 @@ impl DmWriter {
             } => {
                 if self.opts.super_chat {
                     line.push_str(&format!(
-                        "  <sc ts=\"{ts:.3}\" user=\"{}\" uid=\"{uid}\" price=\"{price}\" time=\"{keep}\">{}</sc>\r\n",
+                        "  <sc ts=\"{ts:.3}\" user=\"{}\" uid=\"{uid}\" price=\"{price}\" time=\"{keep}\"{raw_attr}>{}</sc>\r\n",
                         attr(&uname),
                         esc(&text)
                     ));
@@ -361,7 +381,7 @@ impl DmWriter {
             } => {
                 if self.opts.gift {
                     line.push_str(&format!(
-                        "  <gift ts=\"{ts:.3}\" user=\"{}\" uid=\"{uid}\" giftname=\"{}\" giftcount=\"{count}\" />\r\n",
+                        "  <gift ts=\"{ts:.3}\" user=\"{}\" uid=\"{uid}\" giftname=\"{}\" giftcount=\"{count}\"{raw_attr} />\r\n",
                         attr(&uname),
                         attr(&gift_name)
                     ));
@@ -377,7 +397,7 @@ impl DmWriter {
             } => {
                 if self.opts.guard {
                     line.push_str(&format!(
-                        "  <guard ts=\"{ts:.3}\" user=\"{}\" uid=\"{uid}\" level=\"{level}\" count=\"{count}\" />\r\n",
+                        "  <guard ts=\"{ts:.3}\" user=\"{}\" uid=\"{uid}\" level=\"{level}\" count=\"{count}\"{raw_attr} />\r\n",
                         attr(&uname)
                     ));
                     self.count_guard += 1;
@@ -414,6 +434,8 @@ pub struct DmCfg {
     pub gift: bool,
     pub guard: bool,
     pub flush: u32,
+    /// 在 XML 里附带原始 JSON
+    pub raw: bool,
     pub cookie: String,
 }
 
@@ -426,6 +448,7 @@ impl Default for DmCfg {
             gift: false,
             guard: true,
             flush: 20,
+            raw: false,
             cookie: String::new(),
         }
     }
@@ -438,8 +461,17 @@ impl DmCfg {
             gift: self.gift,
             guard: self.guard,
             flush_interval: self.flush.max(1),
+            raw: self.raw,
         }
     }
+}
+
+/// 当前时间的 Unix 毫秒，用来判断弹幕连接是否还活着。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// 一次录制会话里所有共享状态。用 Arc 包起来，录制线程和弹幕线程各持一份。
@@ -453,6 +485,10 @@ struct DmInner {
     errors: AtomicU64,
     last_error: Mutex<String>,
     opts: WriteOpts,
+    /// 当前 WebSocket 是否连着
+    conn_up: AtomicBool,
+    /// 最近一次收到任何包的时间（Unix 毫秒），用来识别“连上但一个字节都不推”的死连接
+    last_activity_ms: AtomicU64,
 }
 
 /// 轻量句柄：能 clone，给录制侧换段用，不持有线程。
@@ -534,6 +570,8 @@ impl DmSession {
             errors: AtomicU64::new(0),
             last_error: Mutex::new(String::new()),
             opts: cfg.write_opts(),
+            conn_up: AtomicBool::new(false),
+            last_activity_ms: AtomicU64::new(0),
         });
 
         let shared = inner.clone();
@@ -552,6 +590,8 @@ impl DmSession {
                 ) {
                     Ok(c) => {
                         shared.connects.fetch_add(1, Ordering::Relaxed);
+                        shared.conn_up.store(true, Ordering::Relaxed);
+                        shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
                         c
                     }
                     Err(e) => {
@@ -576,6 +616,7 @@ impl DmSession {
                         Ok(_) => {}
                         Err(e) => {
                             shared.errors.fetch_add(1, Ordering::Relaxed);
+                            shared.conn_up.store(false, Ordering::Relaxed);
                             if let Ok(mut s) = shared.last_error.lock() {
                                 *s = e;
                             }
@@ -585,6 +626,7 @@ impl DmSession {
                     if batch.is_empty() {
                         continue;
                     }
+                    shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
                     shared.msgs.fetch_add(batch.len() as u64, Ordering::Relaxed);
                     // 批量写，减少抢锁次数；文件还没开就先丢掉
                     if let Ok(mut g) = shared.writer.lock() {
@@ -596,6 +638,7 @@ impl DmSession {
                     }
                 }
                 conn.close();
+                shared.conn_up.store(false, Ordering::Relaxed);
                 if !shared.stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_secs(3));
                 }
@@ -610,6 +653,17 @@ impl DmSession {
 
     pub fn sink(&self) -> DmSink {
         self.sink.clone()
+    }
+
+    /// 弹幕此刻算不算“在正常工作”：
+    /// 连接还在，并且 120 秒内收到过东西。光连上不算——新 comet 节点
+    /// 会握手成功但一个字节都不推，只看连接状态会一直显示正常。
+    pub fn is_connected(&self) -> bool {
+        if !self.sink.0.conn_up.load(Ordering::Relaxed) {
+            return false;
+        }
+        let last = self.sink.0.last_activity_ms.load(Ordering::Relaxed);
+        last > 0 && now_ms().saturating_sub(last) < 120_000
     }
 
     /// 会话结束：停线程、结束当前文件。
@@ -722,5 +776,58 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         // 2026-12-07 = 1970 起第 20794 天
         assert_eq!(civil_from_days(20794), (2026, 12, 7));
+    }
+}
+
+#[cfg(test)]
+mod raw_attr_tests {
+    use super::*;
+
+    fn tmp_path(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rsdm_{}_{}", tag, std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("t.xml")
+    }
+
+    #[test]
+    fn raw_payload_takes_info_for_danmaku_and_data_for_gift() {
+        let dm = r#"{"cmd":"DANMU_MSG","info":[[0,1],"hi",[123,"A"]],"other":1}"#;
+        let got = raw_payload(dm).unwrap();
+        assert!(got.starts_with('['), "弹幕应取 info 数组: {got}");
+        assert!(got.contains("123"));
+
+        let gift = r#"{"cmd":"SEND_GIFT","data":{"uid":7,"giftName":"辣条"}}"#;
+        let got = raw_payload(gift).unwrap();
+        assert!(got.starts_with('{'), "礼物应取 data 对象: {got}");
+        assert!(got.contains("辣条"));
+    }
+
+    #[test]
+    fn raw_off_produces_no_attribute() {
+        let p = tmp_path("off");
+        let mut o = WriteOpts::default();
+        o.raw = false;
+        let mut w = DmWriter::create(&p, &RoomMeta::default(), o).unwrap();
+        w.on_json(r#"{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1,0,0,"x",0,0],"?",[9,"甲"]]}"#);
+        w.finish();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("raw="), "开关关着不该出现 raw 属性");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn raw_on_embeds_original_json_escaped() {
+        let p = tmp_path("on");
+        let mut o = WriteOpts::default();
+        o.raw = true;
+        let mut w = DmWriter::create(&p, &RoomMeta::default(), o).unwrap();
+        // 带双引号的内容，验证属性内的引号被转义
+        w.on_json(r#"{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1,0,0,"x",0,0],"说\"你好\"",[9,"甲"]]}"#);
+        w.finish();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains(" raw=\""), "应有 raw 属性: {text}");
+        assert!(!text.contains(r#"raw="{"#), "属性里的引号必须转义，否则 XML 断掉");
+        assert!(text.contains("&quot;"), "引号应转成 &quot;");
+        let _ = std::fs::remove_file(&p);
     }
 }

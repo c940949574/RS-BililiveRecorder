@@ -151,6 +151,8 @@ pub(crate) struct RoomState {
     pub uid: i64,
     pub live_status: i64,
     pub area: String,
+    /// 直播间封面 URL（saveStreamCover 用）
+    pub cover: String,
     /// 录制会话
     pub rec_started: Option<Instant>,
     pub current_file: Option<PathBuf>,
@@ -159,6 +161,11 @@ pub(crate) struct RoomState {
     pub last_mbps: f64,
     /// 让录制线程停下来的开关
     pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// 上一次轮询时标题是否被 titleFilterPatterns 命中
+    /// （只用来避免每 5 秒重复刷同一条日志）
+    pub title_blocked: bool,
+    /// 弹幕连接此刻是否真的在收数据（给 /api/room 的 danmakuConnected 用）
+    pub dm_connected: bool,
     /// 房间级配置覆盖（API 形态的 optionalXxx），当前只有 GUI 读写，录制暂未消费
     pub cfg: serde_json::Map<String, serde_json::Value>,
 }
@@ -175,12 +182,15 @@ impl RoomState {
             uid: 0,
             live_status: 0,
             area: String::new(),
+            cover: String::new(),
             rec_started: None,
             current_file: None,
             file_size: 0,
             total_bytes: 0,
             last_mbps: 0.0,
             stop: None,
+            title_blocked: false,
+            dm_connected: false,
             cfg: serde_json::Map::new(),
         }
     }
@@ -287,7 +297,7 @@ impl App {
                     area_name_child: if r.area.is_empty() { None } else { Some(r.area.clone()) },
                     recording: r.recording,
                     streaming: r.live_status == 1,
-                    danmaku_connected: false,
+                    danmaku_connected: r.dm_connected,
                     auto_record_for_this_session: r.auto_record,
                     recording_stats: stats,
                     io_stats: io,
@@ -465,7 +475,7 @@ fn main() {
                 app.log(
                     "Info",
                     format!(
-                        "弹幕录制已开启（{}，SC={} 礼物={} 上舰={}，{} 条刷盘一次）",
+                        "弹幕录制已开启（{}，SC={} 礼物={} 上舰={}，{} 条刷盘一次，原始 JSON={}）",
                         if with_cookie {
                             "带 cookie，可显示真实昵称"
                         } else {
@@ -474,9 +484,13 @@ fn main() {
                         app.dm_cfg.super_chat,
                         app.dm_cfg.gift,
                         app.dm_cfg.guard,
-                        app.dm_cfg.flush
+                        app.dm_cfg.flush,
+                        if app.dm_cfg.raw { "开" } else { "关" }
                     ),
                 );
+            }
+            if store.bool_opt("saveStreamCover") {
+                app.log("Info", "开录时会同时保存直播间封面（同名 .cover.jpg）");
             }
 
             app.cfg = store;
@@ -547,6 +561,7 @@ fn dm_cfg_from(store: &crate::config_api::ConfigStore) -> crate::dmlog::DmCfg {
         gift: store.bool_opt("recordDanmakuGift"),
         guard: store.bool_opt("recordDanmakuGuard"),
         flush: store.i64_opt("recordDanmakuFlushInterval").clamp(1, 10000) as u32,
+        raw: store.bool_opt("recordDanmakuRaw"),
         cookie: store.str_opt("cookie"),
     }
 }
@@ -1284,13 +1299,22 @@ fn cli_bili(ids: &[i64]) {
 /// 不写配置、不碰录制进程，纯诊断 / 验证。
 fn cli_danmaku(room: i64, secs: f64, out: Option<PathBuf>) {
     let c = bili::client();
+    // cookie 走环境变量：探针要能验证登录态下的真实昵称/uid，
+    // 又不该把凭据塞进命令行参数（会进历史记录）。
+    let cookie = std::env::var("RS_DANMAKU_COOKIE").unwrap_or_default();
+    if cookie.trim().is_empty() {
+        println!("提示: 未设置 RS_DANMAKU_COOKIE，昵称会打码、uid 为 0");
+    } else {
+        println!("已带 cookie 连接（{} 字符）", cookie.trim().chars().count());
+    }
     println!("房间 {room} 取弹幕服务器...");
-    let mut conn = match danmaku::DanmakuConn::connect(
+    let mut conn = match danmaku::DanmakuConn::connect_with_cookie(
         &c,
         danmaku::DEFAULT_API_HOST,
         room,
         "",
         bili::UA,
+        &cookie,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -1348,10 +1372,11 @@ fn cli_danmaku(room: i64, secs: f64, out: Option<PathBuf>) {
                 .and_then(|v| v.get("cmd").and_then(|x| x.as_str()))
                 .map(|s| s.split(':').next().unwrap_or(s).to_string())
                 .unwrap_or_else(|| "?".to_string());
-            cmds.push(cmd);
-            if samples.len() + sample_out.len() < 3 {
-                sample_out.push(json.chars().take(320).collect());
+            if samples.len() + sample_out.len() < 3 && cmd == "DANMU_MSG" {
+                // 聊天类消息完整打出来：uid 来源字段要能看清原始结构
+                sample_out.push(json.to_string());
             }
+            cmds.push(cmd);
         });
         samples.extend(sample_out);
         if let Err(e) = r {

@@ -121,22 +121,34 @@ pub fn fetch_server_info(
         .and_then(|x| x.as_array())
         .ok_or("getConf 没有 host_server_list")?;
 
-    // 优先挑 wss_port，没有就用 443；顺序沿用服务端给的
-    for h in hosts {
+    // 优先挑 wss_port，没有就用 443。
+    // 老 getConf 现在会先返回一批 *-comet.chat.bilibili.com（新版集群），
+    // 实测这些节点对我们的老 token 不推任何数据（连上即静默），
+    // 而列表里的 broadcastlv.chat.bilibili.com 是老集群，老 token 认它。
+    // 所以有老集群就先走老集群，没有再按服务端顺序取第一个。
+    let pick = hosts
+        .iter()
+        .find(|h| {
+            h.get("host")
+                .and_then(|x| x.as_str())
+                .map(|s| s.contains("broadcastlv"))
+                .unwrap_or(false)
+        })
+        .or_else(|| hosts.first());
+    if let Some(h) = pick {
         let host = h.get("host").and_then(|x| x.as_str()).unwrap_or("");
-        if host.is_empty() {
-            continue;
+        if !host.is_empty() {
+            let port = h
+                .get("wss_port")
+                .and_then(|x| x.as_u64())
+                .filter(|p| *p > 0)
+                .unwrap_or(443) as u16;
+            return Ok(ServerInfo {
+                host: host.to_string(),
+                port,
+                token,
+            });
         }
-        let port = h
-            .get("wss_port")
-            .and_then(|x| x.as_u64())
-            .filter(|p| *p > 0)
-            .unwrap_or(443) as u16;
-        return Ok(ServerInfo {
-            host: host.to_string(),
-            port,
-            token,
-        });
     }
     Err("host_server_list 为空".into())
 }
