@@ -114,6 +114,25 @@ impl<R: Read> FlvReader<R> {
         self.inner.read_exact(&mut prev)?;
         Ok((h, body))
     }
+
+    /// 原始版本的读法：把 11 字节 tag header + body + PreviousTagSize 一起交出来。
+    /// 「原始数据」模式用它，写盘时直接 write_all，一个字节都不重写。
+    pub fn read_tag_bytes(&mut self) -> io::Result<(TagHeader, Vec<u8>, Vec<u8>)> {
+        let mut hb = [0u8; TAG_HEADER_LEN];
+        self.inner.read_exact(&mut hb)?;
+        let h = TagHeader::parse(&hb);
+        let mut body = vec![0u8; h.data_size as usize];
+        if !body.is_empty() {
+            self.inner.read_exact(&mut body)?;
+        }
+        let mut prev = [0u8; 4];
+        self.inner.read_exact(&mut prev)?;
+        let mut raw = Vec::with_capacity(TAG_HEADER_LEN + body.len() + 4);
+        raw.extend_from_slice(&hb);
+        raw.extend_from_slice(&body);
+        raw.extend_from_slice(&prev);
+        Ok((h, body, raw))
+    }
 }
 
 #[cfg(test)]
@@ -141,5 +160,35 @@ mod tests {
         assert!(!is_avc_sequence_header(&[0x17, 0x01, 0x00]));
         assert!(is_aac_sequence_header(&[0xAF, 0x00]));
         assert!(!is_aac_sequence_header(&[0xAF, 0x01]));
+    }
+
+    /// 「原始数据」模式的底线：读出来再拼回去，必须和输入的每一个字节相同
+    #[test]
+    fn raw_roundtrip_is_byte_identical() {
+        // 造一段带 FLV 头和 3 个 tag 的流，时间戳故意用大值，验证不会被改
+        let mut src = Vec::new();
+        src.extend_from_slice(b"FLV");
+        src.push(1); // version
+        src.push(0x05); // 有音视频
+        src.extend_from_slice(&9u32.to_be_bytes());
+        src.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut tag = |ty: u8, body: &[u8], ts: u32| {
+            write_tag(&mut src, ty, body, ts).unwrap();
+        };
+        tag(TAG_SCRIPT, b"onMetaData", 0);
+        tag(TAG_VIDEO, &[0x17, 0x00, 0x00, 0x00, 0x01], 149_530_632);
+        tag(TAG_AUDIO, &[0xAF, 0x01, 0xAA, 0xBB], 149_530_640);
+
+        let mut reader = FlvReader::new(&src[..]).unwrap();
+        let mut rebuilt = reader.header.clone();
+        loop {
+            match reader.read_tag_bytes() {
+                Ok((_h, _body, raw)) => rebuilt.extend_from_slice(&raw),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(rebuilt, src);
     }
 }

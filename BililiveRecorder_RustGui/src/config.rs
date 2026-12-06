@@ -60,7 +60,7 @@ pub const FIELDS: &[Field] = &[
         group: "录制",
         label: "录制模式",
         kind: Kind::Enum(RECORD_MODE),
-        hint: "标准模式会修复时间戳、花屏和分段；原始数据直接保存裸流，不做处理",
+        hint: "标准模式会修时间戳、跳变；原始数据模式把收到的 tag 一个字节不改地写盘，时间戳保留直播原值",
     },
     Field {
         key: "optionalCuttingMode",
@@ -206,7 +206,7 @@ pub const FIELDS: &[Field] = &[
         group: "文件与命名",
         label: "文件名模板",
         kind: Kind::Multiline,
-        hint: "决定房间文件夹和录像文件怎么命名，支持 {{ roomId }}、{{ name }}、{{ title }} 等变量",
+        hint: "支持 {{ roomId }}、{{ name }}、{{ title }}、{{ year }}…{{ second }}、{{ \"now\" | format_date: \"yyyyMMdd-HHmmss\" }}，用 / 分目录。留空则用「主播名_时间_标题」",
     },
     // ---------- 通知与集成 ----------
     Field {
@@ -349,7 +349,6 @@ pub const FIELDS: &[Field] = &[
 /// 免得用户改了半天空转。
 pub const UNSUPPORTED: &[(&str, &str)] = &[
     // 录制
-    ("optionalRecordMode", "Rust 核心只做标准模式，原始数据模式暂不支持"),
     ("optionalCuttingByTitle", "Rust 核心暂不支持按标题切段"),
     ("optionalRecordingQuality", "Rust 核心固定请求原画（qn=10000）"),
     ("optionalSaveStreamCover", "Rust 核心暂不保存封面"),
@@ -357,8 +356,6 @@ pub const UNSUPPORTED: &[(&str, &str)] = &[
     ("optionalFlvProcessorDisableSplitOnH264AnnexB", "同上"),
     ("optionalFlvWriteMetadata", "Rust 核心原样转发流里的 metadata，此项无效"),
     ("optionalTitleFilterPatterns", "Rust 核心暂不按标题过滤"),
-    // 文件与命名
-    ("optionalFileNameRecordTemplate", "Rust 核心固定用「主播名_时间_标题」，模板暂不生效"),
     // 弹幕
     ("optionalRecordDanmakuRaw", "Rust 核心不保存原始弹幕"),
     ("optionalDanmakuTransport", "Rust 核心固定走 WSS"),

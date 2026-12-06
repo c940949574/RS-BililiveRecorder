@@ -196,7 +196,7 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         };
 
         // 2) 取当前主播名/标题，以及分段阈值
-        let (anchor, title, area, limits) = {
+        let (anchor, title, area, limits, file_tpl, raw_mode) = {
             let app = core.lock().unwrap();
             let (a, t, ar) = match app.rooms.iter().find(|r| r.room_id == room_id) {
                 Some(r) => (
@@ -206,7 +206,17 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 ),
                 None => (room_id.to_string(), String::new(), String::new()),
             };
-            (a, t, ar, app.cutting)
+            // recordMode: 0 标准、1 原始数据（官方只有这两个值）
+            let raw = app.cfg.i64_opt("recordMode") == 1;
+            // 模板只认「用户显式设置」的值：默认表里那行是官方的，照它走会把现有目录结构改掉
+            let tpl = app
+                .cfg
+                .overridden("optionalFileNameRecordTemplate")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_default()
+                .to_string();
+            (a, t, ar, app.cutting, tpl, raw)
         };
 
         // 3) 录制。分段全部发生在 record_session 内部——连接不断，只换文件
@@ -216,6 +226,7 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         let anchor_c = anchor.clone();
         let title_c = title.clone();
         let area_c = area.clone();
+        let tpl_c = file_tpl.clone();
         let dm_sink = dm.as_ref().map(|s| s.sink());
         let core_prog = core.clone();
         let mut last_upd = Instant::now();
@@ -258,7 +269,7 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
 
         let mut next_path_fn = || {
             seg_idx += 1;
-            let p = build_path(&wd, &anchor_c, room_id, &title_c, ext);
+            let p = build_path(&wd, &anchor_c, room_id, &title_c, ext, &tpl_c, &area_c);
             let mut app = core_open.lock().unwrap();
             if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == room_id) {
                 r.recording = true;
@@ -375,7 +386,13 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                     play.protocol,
                     play.format,
                     play.codec,
-                    if is_hls { "HLS" } else { "FLV" }
+                    if is_hls {
+                        "HLS"
+                    } else if raw_mode {
+                        "FLV·原始数据"
+                    } else {
+                        "FLV"
+                    }
                 ),
             );
         }
@@ -396,6 +413,7 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 &play.url,
                 limits,
                 &stop,
+                raw_mode,
                 &mut next_path_fn,
                 &mut progress_fn,
                 &mut seg_hook,
@@ -565,28 +583,59 @@ fn rel_of(base: &Path, p: &Path) -> String {
         .unwrap_or_else(|_| p.to_string_lossy().to_string())
 }
 
-fn build_path(workdir: &Path, anchor: &str, room_id: i64, title: &str, ext: &str) -> PathBuf {
+fn build_path(
+    workdir: &Path,
+    anchor: &str,
+    room_id: i64,
+    title: &str,
+    ext: &str,
+    template: &str,
+    area: &str,
+) -> PathBuf {
+    let stamp = local_stamp();
+
+    // 配了模板就按模板走；没配（或模板坏了）仍用老的固定命名，
+    // 这样升级不会让现有目录结构突然多一层。
+    if !template.trim().is_empty() {
+        let vars = crate::tpl::Vars::new(room_id, anchor, title, "", area, &stamp);
+        if let Ok(r) = crate::tpl::render(template, &vars) {
+            if let Ok(segs) = crate::tpl::to_segments(&r.text) {
+                let mut p = workdir.to_path_buf();
+                for s in &segs {
+                    p.push(s);
+                }
+                // 扩展名由实际录制格式决定，模板里写什么都不作数
+                p.set_extension(ext);
+                return dedupe(p, ext);
+            }
+        }
+        // 模板有问题不能把录制也弄停：落回默认命名
+    }
+
     let dir_name = format!("{}-{}", sanitize(anchor, 40), room_id);
     let file_name = format!(
         "{}_{}_{}.{}",
         sanitize(anchor, 40),
-        local_stamp(),
+        stamp,
         sanitize(title, 50),
         ext
     );
-    let mut path = workdir.join(dir_name).join(file_name);
-    // 断流重连可能落在同一秒，不能把上一段覆盖掉
-    if path.exists() {
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        for i in 2..1000 {
-            let cand = path.with_file_name(format!("{}_{}.{}", stem, i, ext));
-            if !cand.exists() {
-                path = cand;
-                break;
-            }
+    dedupe(workdir.join(dir_name).join(file_name), ext)
+}
+
+/// 断流重连可能落在同一秒，不能把上一段覆盖掉：撞名就往后加 _2 .. _999
+fn dedupe(path: PathBuf, ext: &str) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for i in 2..1000 {
+        let cand = path.with_file_name(format!("{}_{}.{}", stem, i, ext));
+        if !cand.exists() {
+            return cand;
         }
     }
     path

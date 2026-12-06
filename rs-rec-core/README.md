@@ -16,11 +16,13 @@ rs-rec-core.exe run --bind 7670 --config-override config.json D:\录播姬
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
-| FLV 录制 | ✅ | 原样落盘，不转码 |
-| HLS(fMP4) 录制 | ✅ | 分片直拼 + `tfdt` 平移，不转码；master playlist 自动剥一层 |
+| FLV 录制 | ✅ | 标准模式下重写 tag header（时间戳段内归零） |
+| 原始数据模式 | ✅ | `RecordMode=1`，tag 逐字节落盘，时间戳保留直播原值（见下） |
+| HLS(fMP4) 录制 | ✅ | 分片并行预取 + 按序直拼 + `tfdt` 平移，不转码；master playlist 自动剥一层 |
 | 同连接分段 | ✅ | 一条连接内换文件，段间零丢失 |
-| 时间戳跳变修复 | ✅ | 应对赛事/拼接流的时间戳回跳 |
-| 弹幕录制 | ✅ | 与视频同名 `.xml`，格式对齐官方 `BasicDanmakuWriter` |
+| 时间戳跳变修复 | ✅ | 应对赛事/拼接流的时间戳回跳（原始模式不做） |
+| 文件名模板 | ✅ | Fluid 子集，官方默认模板可原样渲染；留空用「主播名_时间_标题」 |
+| 弹幕录制 | ✅ | 与视频同名 `.xml`，格式对齐官方 `BasicDanmakuWriter`；开关改完即时生效 |
 | Webhook V1 / V2 | ✅ | 文件级 + 六种生命周期事件 |
 | 录制后处理 | ⚠️ | 外部命令钩子，**不跑 JS**（见下） |
 | 配置 API | ✅ | `/api/config/*`、`/api/room/*` 全实现，改动即时生效并落盘 |
@@ -43,7 +45,22 @@ rs-rec-core.exe run --bind 7670 --config-override config.json D:\录播姬
 
 **分段**：`CuttingMode`（0 关 / 1 按时长 / 2 按标题）、`CuttingNumber`（分钟）。
 
+**录制模式**：`RecordMode`（0 标准 / 1 原始数据）。标准模式会重写 tag header、把时间戳归到段内 0 起点、顺带修跳变；
+原始模式把读到的 tag（11 字节头 + body + `PreviousTagSize`）原样写盘，时间戳保留直播原值，一个字节都不改。
+代价是流本身时间戳崩了也照写，播放器可能花屏——这正是"原始"的含义。HLS 路径目前不支持原始模式。
+
+**文件名模板**：`FileNameRecordTemplate`，Fluid 子集。官方默认那行可以直接用：
+
+```
+{{ roomId }}-{{ name | unescape }}/录制-{{ roomId }}-{{ "now" | time_zone: "Asia/Shanghai" | format_date: "yyyyMMdd-HHmmss-fff" }}-{{ title | unescape }}.flv
+```
+
+支持 `roomId` `shortId` `name` `title` `areaParent` `areaChild` `year` `month` `day` `hour` `minute` `second` `timestamp`，
+过滤器 `unescape` `truncate: N` `default: "x"` `format_date: "yyyyMMdd-HHmmss-fff"` `time_zone`（只有 +8）。
+`/` 分目录、`..` 会被拒绝、非法字符换 `_`。**留空则沿用「主播名-房间号/主播名_时间_标题」**，升级不会改变你现有目录结构。
+
 **弹幕**：`RecordDanmaku`（默认 false）、`RecordDanmakuSuperChat`、`RecordDanmakuGift`、`RecordDanmakuGuard`、`RecordDanmakuFlushInterval`。
+这几个键改完立刻生效，不用重启核心。
 没有 cookie 时昵称会被 B 站打码成 `L***`、uid=0，要完整信息得在 GUI 填 `SESSDATA` + `buvid3`。
 
 **Webhook**：`WebHookUrls`（V1，每个文件一次）、`WebHookUrlsV2`（六种事件），换行分隔多地址。
@@ -73,6 +90,14 @@ rs-rec-core.exe run --bind 7670 --config-override config.json D:\录播姬
 实测（单路 HLS，60 秒）：**轮询 119 次、CPU 0.312 秒、72 片、失败 0、漏片 0**。
 
 **B 站 fMP4 的对外地址常常是 master playlist**，里面没有 `EXT-X-MAP`，不先剥一层会被误判成"取不到 init 段"直接失败。
+
+**HLS 分片必须并行下载、串行写盘**。一片下完再下下一片，4K 流单轮 8 片就是 8 个 RTT 串起来，很容易追不上直播进度。
+现在每轮先并发拉齐（`std::thread::scope` + 共享连接池），再按 `seq` 顺序写文件 —— 下载可乱序，写盘不能乱，否则 moof/mdat 顺序错，播放器直接不认。
+
+实测（6 号厅 4K，40 秒）：**53 片 / 失败 0 / 漏片 0 / 拉 m3u8 7.7s / 下分片 9.0s / 12.6 MB**，轮询 72 次即追平，没有积压。
+
+**`/api/misc/generateFileName` 的响应形状是官方的三点**（`status` / `relativePath` / `errorMessage`）。
+早期回成 `{ok, message}`，GUI 的"用示例数据测试"按钮因此永远判失败 —— 看着像模板坏了，其实是接口契约不对。
 
 ## 构建
 

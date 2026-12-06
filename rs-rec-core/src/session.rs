@@ -141,6 +141,8 @@ pub fn record_session<F, G, H>(
     url: &str,
     limits: Limits,
     stop: &AtomicBool,
+    // 原始数据模式：tag 一个字节都不改（时间戳、PreviousTagSize 全保留）
+    raw: bool,
     mut next_path: F,
     mut on_progress: G,
     mut on_segment: H,
@@ -193,7 +195,12 @@ where
             break;
         }
 
-        let (h, body) = match reader.read_tag() {
+        let fetched = if raw {
+            reader.read_tag_bytes().map(|(h, b, r)| (h, b, Some(r)))
+        } else {
+            reader.read_tag().map(|(h, b)| (h, b, None))
+        };
+        let (h, body, raw_bytes) = match fetched {
             Ok(v) => v,
             // 流断在半截、或者对端关闭，都算连接结束；已写内容保留
             Err(_) => {
@@ -264,11 +271,12 @@ where
             first_segment = false;
         }
 
-        // 时间戳：先修跳变，再平移到段内 0 起点
+        // 时间戳：先修跳变，再平移到段内 0 起点。
+        // 原始模式下这两件事都不做——时间戳保持线上原值，这是"原始"的核心含义。
         if seg_base_ts.is_none() && h.tag_type != TAG_SCRIPT {
             seg_base_ts = Some(h.timestamp);
         }
-        let rel_ts = ts_fix.fix(h.tag_type, h.timestamp);
+        let rel_ts = if raw { h.timestamp } else { ts_fix.fix(h.tag_type, h.timestamp) };
         if h.tag_type != TAG_SCRIPT {
             if seg_tags == 0 {
                 seg_first_ts = rel_ts;
@@ -277,7 +285,12 @@ where
         }
 
         if let Some(f) = file.as_mut() {
-            write_tag(f, h.tag_type, &body, rel_ts).map_err(|e| format!("写盘失败: {e}"))?;
+            match &raw_bytes {
+                // 原始模式：11 字节 tag header + body + PreviousTagSize 原样落盘
+                Some(rb) => f.write_all(rb).map_err(|e| format!("写盘失败: {e}"))?,
+                None => write_tag(f, h.tag_type, &body, rel_ts)
+                    .map_err(|e| format!("写盘失败: {e}"))?,
+            }
         }
         seg_bytes += (body.len() + 15) as u64;
         seg_tags += 1;

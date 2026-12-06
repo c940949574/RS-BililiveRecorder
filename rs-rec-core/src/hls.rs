@@ -458,6 +458,43 @@ where
         idle_rounds = 0;
 
         let fails_before = n_fail;
+
+        // 先把本轮要的片并行下下来，再按 seq 顺序落盘。
+        // 原来一片下完再下下一片，4K 流单轮 8 片就是 8 个 RTT 串起来，很容易追不上直播进度；
+        // 下载可以乱序，写盘必须有序（moof/mdat 顺序决定播放），所以分成两段。
+        let mut fetched: std::collections::HashMap<u64, Vec<u8>> =
+            std::collections::HashMap::with_capacity(pending.len());
+        let _t_pre = Instant::now();
+        std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(pending.len());
+            for seg in &pending {
+                let url = join_url(&parts.dir, &parts.query, &seg.uri);
+                let c = client.clone();
+                handles.push(sc.spawn(move || {
+                    let mut got: Option<Vec<u8>> = None;
+                    for _ in 0..SEG_RETRIES {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match fetch(&c, &url) {
+                            Ok(b) if !b.is_empty() => {
+                                got = Some(b);
+                                break;
+                            }
+                            _ => std::thread::sleep(Duration::from_millis(250)),
+                        }
+                    }
+                    (seg.seq, got)
+                }));
+            }
+            for h in handles {
+                if let Ok((seq, Some(b))) = h.join() {
+                    fetched.insert(seq, b);
+                }
+            }
+        });
+        t_seg += _t_pre.elapsed();
+
         for seg in pending {
             if stop.load(Ordering::Relaxed) {
                 // 只跳出这一层，外层循环末尾会统一收尾
@@ -503,25 +540,8 @@ where
                 tfdt_base.clear();
             }
 
-            // 下载分片
-            let url = join_url(&parts.dir, &parts.query, &seg.uri);
-            let mut data: Option<Vec<u8>> = None;
-            let _t2 = Instant::now();
-            for _ in 0..SEG_RETRIES {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                match fetch(client, &url) {
-                    Ok(b) if !b.is_empty() => {
-                        data = Some(b);
-                        break;
-                    }
-                    _ => std::thread::sleep(Duration::from_millis(250)),
-                }
-            }
-            t_seg += _t2.elapsed();
-            let Some(mut data) = data else {
-                // 这一片拿不到，跳过（不让整段卡死）
+            // 用预取结果；没下到的这一片跳过（不让整段卡死）
+            let Some(mut data) = fetched.remove(&seg.seq) else {
                 n_fail += 1;
                 last_seq = Some(seg.seq);
                 continue;

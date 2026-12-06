@@ -28,6 +28,7 @@ mod postproc;
 mod recorder;
 mod session;
 mod sha1;
+mod tpl;
 mod webhook;
 mod ws;
 
@@ -458,14 +459,7 @@ fn main() {
             app.cutting = cutting;
 
             // 弹幕：默认不录（与 C# 的 /api/config/default 一致），要在 GUI 里勾
-            app.dm_cfg = crate::dmlog::DmCfg {
-                enabled: store.bool_opt("recordDanmaku"),
-                super_chat: store.bool_opt("recordDanmakuSuperChat"),
-                gift: store.bool_opt("recordDanmakuGift"),
-                guard: store.bool_opt("recordDanmakuGuard"),
-                flush: store.i64_opt("recordDanmakuFlushInterval").clamp(1, 10000) as u32,
-                cookie: store.str_opt("cookie"),
-            };
+            app.dm_cfg = dm_cfg_from(&store);
             if app.dm_cfg.enabled {
                 let with_cookie = !app.dm_cfg.cookie.trim().is_empty();
                 app.log(
@@ -543,6 +537,18 @@ fn main() {
 
     recorder::spawn(state.clone());
     serve(state, port);
+}
+
+/// 从全局配置拼出弹幕录制参数（启动时和保存配置时共用，避免两处漂移）
+fn dm_cfg_from(store: &crate::config_api::ConfigStore) -> crate::dmlog::DmCfg {
+    crate::dmlog::DmCfg {
+        enabled: store.bool_opt("recordDanmaku"),
+        super_chat: store.bool_opt("recordDanmakuSuperChat"),
+        gift: store.bool_opt("recordDanmakuGift"),
+        guard: store.bool_opt("recordDanmakuGuard"),
+        flush: store.i64_opt("recordDanmakuFlushInterval").clamp(1, 10000) as u32,
+        cookie: store.str_opt("cookie"),
+    }
 }
 
 fn describe_limits(l: &crate::session::Limits) -> String {
@@ -894,13 +900,31 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             app.cfg.patch(&patch);
             // 分段策略要立刻生效，别等重启
             app.cutting = app.cfg.cutting_limits();
+            // 弹幕同理：GUI 里刚勾上的开关、刚填的 cookie，下一轮录制就该用上
+            let dm = dm_cfg_from(&app.cfg);
+            app.dm_cfg = dm;
             let desc = describe_limits(&app.cutting);
+            let dm_desc = if app.dm_cfg.enabled {
+                format!(
+                    "弹幕开启（SC={} 礼物={} 上舰={}，{}）",
+                    app.dm_cfg.super_chat,
+                    app.dm_cfg.gift,
+                    app.dm_cfg.guard,
+                    if app.dm_cfg.cookie.trim().is_empty() {
+                        "无 cookie，昵称会打码"
+                    } else {
+                        "带 cookie"
+                    }
+                )
+            } else {
+                "弹幕关闭".to_string()
+            };
             let path = app.config_path.clone();
             let save = app.cfg.save_to(&path);
             app.log(
                 "Info",
                 match &save {
-                    Ok(()) => format!("全局配置已保存，分段策略：{}", desc),
+                    Ok(()) => format!("全局配置已保存，分段策略：{}，{}", desc, dm_desc),
                     Err(e) => format!("全局配置已生效，但写回磁盘失败：{}", e),
                 },
             );
@@ -910,16 +934,67 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
         ("GET", ["api", "config", "default"]) => (200, json(&crate::config_api::defaults())),
 
         ("POST", ["api", "misc", "generateFileName"]) => {
-            #[derive(Deserialize)]
-            struct Req {
-                #[serde(default)]
-                template: String,
+            // 官方响应形状是 { status, relativePath, errorMessage }。
+            // 之前这里回的是 { ok, message }，GUI 的「用示例数据测试」按钮因此永远判失败。
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Ctx {
+                #[serde(rename = "roomId")]
+                room_id: i64,
+                name: String,
+                title: String,
+                #[serde(rename = "areaParent")]
+                area_parent: String,
+                #[serde(rename = "areaChild")]
+                area_child: String,
+                #[serde(rename = "sessionTimestamp")]
+                session_timestamp: String,
             }
-            let tpl = serde_json::from_slice::<Req>(body).map(|r| r.template).unwrap_or_default();
-            (200, json(&serde_json::json!({
-                "ok": true,
-                "message": render_template(&tpl)
-            })))
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Req {
+                template: String,
+                context: Ctx,
+            }
+            let req: Req = serde_json::from_slice(body).unwrap_or_default();
+
+            let tpl_text = if req.template.trim().is_empty() {
+                crate::tpl::DEFAULT_TEMPLATE.to_string()
+            } else {
+                req.template.trim().to_string()
+            };
+            let ts = if req.context.session_timestamp.trim().is_empty() {
+                crate::tpl::now_stamp()
+            } else {
+                req.context.session_timestamp.clone()
+            };
+            let pick = |v: &str, d: &str| if v.trim().is_empty() { d.to_string() } else { v.to_string() };
+            let vars = crate::tpl::Vars::new(
+                if req.context.room_id > 0 { req.context.room_id } else { 4493658 },
+                &pick(&req.context.name, "测试主播"),
+                &pick(&req.context.title, "测试直播标题"),
+                &pick(&req.context.area_parent, "虚拟主播"),
+                &pick(&req.context.area_child, "日常"),
+                &ts,
+            );
+            match crate::tpl::render(&tpl_text, &vars).and_then(|r| crate::tpl::to_segments(&r.text)) {
+                Ok(segs) => (
+                    200,
+                    json(&serde_json::json!({
+                        "status": 0,
+                        "relativePath": segs.join("/"),
+                        "errorMessage": ""
+                    })),
+                ),
+                Err(e) => (
+                    200,
+                    json(&serde_json::json!({
+                        "status": 1,
+                        "relativePath": "",
+                        "errorMessage": e
+                    })),
+                ),
+            }
         }
 
         ("OPTIONS", _) => (204, String::new()),
@@ -930,21 +1005,6 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
 
 fn json<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
-}
-
-/// 只做 %Y%m%d-%H%M%S 这类占位的粗略替换，够 GUI 的"测试模板"用
-fn render_template(tpl: &str) -> String {
-    if tpl.is_empty() {
-        return String::new();
-    }
-    let mut out = tpl.to_string();
-    out = out.replace("{roomid}", "4493658");
-    out = out.replace("{name}", "测试主播");
-    out = out.replace("{title}", "测试标题");
-    out = out.replace("{year}", "2026");
-    out = out.replace("{month}", "12");
-    out = out.replace("{day}", "07");
-    out
 }
 
 // ---------------------------------------------------------------------------
