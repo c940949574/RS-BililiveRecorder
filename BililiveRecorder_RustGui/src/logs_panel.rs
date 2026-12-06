@@ -1,6 +1,5 @@
 //! 日志面板：核心日志与界面日志合并展示，可按级别过滤。
 use crate::api;
-use crate::theme::Theme;
 use crate::util::*;
 use crate::App;
 use eframe::egui;

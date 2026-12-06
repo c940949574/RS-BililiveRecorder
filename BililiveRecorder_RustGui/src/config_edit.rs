@@ -1,7 +1,7 @@
 //! 配置字段编辑控件：布尔、数字、枚举、字符串。
 use crate::config::{self, Kind};
 use crate::theme::Theme;
-use crate::{FieldState, TEMPLATE_FIELD};
+use crate::FieldState;
 use eframe::egui;
 use serde_json::{json, Value};
 

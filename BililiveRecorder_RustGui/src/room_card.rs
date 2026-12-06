@@ -5,7 +5,6 @@ use crate::series::Series;
 use crate::util::{fmt_finite, now_secs, DEFAULT_PORT};
 use crate::port_of;
 use std::time::{Duration, Instant};
-use crate::theme::Theme;
 use crate::widgets::*;
 use crate::App;
 use eframe::egui;

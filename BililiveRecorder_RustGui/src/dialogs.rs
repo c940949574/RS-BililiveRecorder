@@ -1,8 +1,6 @@
 //! 弹窗：单房间设置、删除确认、批量关闭自动录制。
 use crate::config;
 use crate::config_edit::render_field_row;
-use crate::theme::Theme;
-use crate::widgets::*;
 use crate::App;
 use eframe::egui;
 use serde_json::Value;
@@ -135,6 +133,36 @@ impl App {
                 self.pending_delete = None;
             } else if !open {
                 self.pending_delete = None;
+            }
+        }
+
+        if self.confirm_auto_on {
+            let mut open = true;
+            let mut cancel = false;
+            let mut confirm = false;
+            egui::Window::new("开启自动录制")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("把所有房间的「开播自动录制」打开？之后这些房间一开播就会自动录制。");
+                    ui.horizontal(|ui| {
+                        if ui.button("全部开启").clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if cancel {
+                open = false;
+            }
+            if confirm {
+                self.batch("auto_on");
+                self.confirm_auto_on = false;
+            } else if !open {
+                self.confirm_auto_on = false;
             }
         }
 

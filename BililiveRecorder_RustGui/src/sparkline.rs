@@ -1,7 +1,6 @@
 //! 手绘码率折线：Y 轴刻度、时间刻度、渐变尾迹。
 use crate::plot_math::*;
 use crate::series::Series;
-use crate::theme::Theme;
 use crate::util::*;
 use crate::App;
 use eframe::egui;

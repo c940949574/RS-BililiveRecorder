@@ -26,7 +26,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CoreState {
     /// 尚未检查
     Pending,
@@ -83,11 +83,31 @@ impl Launcher {
     /// 距离进入当前状态经过的毫秒数
     pub fn elapsed_ms(&self) -> u128 { self.since.map(|t| t.elapsed().as_millis()).unwrap_or(0) }
 
+    /// 没连上核心时，每隔这么久重探一次（先探 API，再决定要不要重新拉起 CLI）
+    pub const RETRY_EVERY: Duration = Duration::from_secs(5);
+
+    /// 这几种状态值得再试一次：找不到 CLI（用户后来补进去了）、启动失败（端口被占/进程挂掉）、
+    /// 关了自动启动（核心可能是用户手动起的）。
+    /// Pending 由启动流程处理，Starting 有自己的 45 秒超时，Ready 每 5 秒单独探活，都不走这里。
+    pub fn retry_wanted(state: &CoreState, elapsed_ms: u128) -> bool {
+        matches!(state, CoreState::NotFound(_) | CoreState::Failed(_) | CoreState::Disabled)
+            && elapsed_ms >= Self::RETRY_EVERY.as_millis()
+    }
+
+    /// 当前状态是否到了该重探的时间
+    pub fn retry_due(&self) -> bool { Self::retry_wanted(&self.state, self.elapsed_ms()) }
+
     fn set_state(&mut self, s: CoreState) { self.state = s; self.since = Some(Instant::now()); }
 
     /// 检查 API；不可用时自动拉起 CLI。
     pub fn bootstrap(&mut self, auto_launch: bool, cli: Option<PathBuf>, bind_port: u16,
                       config_file: &Path, work_dir: &Path, log_file: &Path) -> Result<u16, String> {
+        // 崩溃/被杀的旧进程先收尸，否则下面的 child.is_some() 会把重试永远挡在「启动中」
+        if let Some(c) = self.child.as_mut() {
+            if c.try_wait().ok().flatten().is_some() {
+                self.child = None;
+            }
+        }
         if self.child.is_some() {
             self.set_state(CoreState::Starting);
             return Ok(0);
@@ -103,8 +123,11 @@ impl Launcher {
         let cli = match cli {
             Some(p) => p,
             None => {
-                let msg = "未找到录制核心 CLI。请把 CLI 放到程序同目录的 cli 文件夹（BililiveRecorder.Cli.exe）".to_string();
-                self.set_state(CoreState::NotFound(msg));
+                let exe_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                self.set_state(CoreState::NotFound(cli_missing_hint(&exe_dir)));
                 return Ok(0);
             }
         };
@@ -165,8 +188,17 @@ impl Launcher {
                 false
             }
             CoreState::Ready => {
+                // 自己拉起的核心：进程没了就记成失败，交给「5 秒重探」重新拉起，
+                // 否则会一直停在「已就绪」的红字状态等用户手点
+                if let Some(c) = self.child.as_mut() {
+                    if c.try_wait().ok().flatten().is_some() {
+                        self.child = None;
+                        self.set_state(CoreState::Failed("录制核心已退出，正在自动重启".into()));
+                        return true;
+                    }
+                    return false;
+                }
                 // 之前连接的是外部已启动的 CLI，若它退出了，回到待检查状态以便重新拉起。每 5 秒确认一次。
-                if self.child.is_some() { return false; }
                 let due = self.last_ready_check.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(true);
                 if !due { return false; }
                 self.last_ready_check = Some(Instant::now());
@@ -201,7 +233,9 @@ impl Launcher {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // 主动收工时把计时清掉：这是用户要求停的，不该被「5 秒重探」当成待重试
         self.state = CoreState::Disabled;
+        self.since = None;
     }
 
     /// 通过 API 停止所有正在录制的房间，最多等 5 秒。
@@ -277,7 +311,11 @@ pub fn free_port() -> u16 {
         .unwrap_or(2356)
 }
 
-/// 在 exe 同目录查找 CLI：环境变量 > exe 同级 > exe/cli/（最多下探 3 层）
+/// 在 exe 同目录查找 CLI：
+/// 1) 环境变量 `BLR_CLI_PATH`
+/// 2) exe 同级的 BililiveRecorder.Cli.exe
+/// 3) exe/cli/ 下最多 3 层（官方 zip 解压出来是 cli\xxx\...）
+/// 4) exe 上一级的 cli/ 下最多 2 层（有人把 exe 放进子文件夹）
 pub fn find_cli(exe_dir: &Path) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) { "BililiveRecorder.Cli.exe" } else { "BililiveRecorder.Cli" };
     if let Ok(p) = std::env::var("BLR_CLI_PATH") {
@@ -286,11 +324,37 @@ pub fn find_cli(exe_dir: &Path) -> Option<PathBuf> {
     }
     let direct = exe_dir.join(exe_name);
     if direct.is_file() { return Some(direct); }
-    let cli_dir = exe_dir.join("cli");
-    if cli_dir.is_dir() {
-        if let Some(p) = search(&cli_dir, exe_name, 3) { return Some(p); }
+    if let Some(p) = search_in(&exe_dir.join("cli"), exe_name, 3) { return Some(p); }
+    if let Some(parent) = exe_dir.parent() {
+        if let Some(p) = search_in(&parent.join("cli"), exe_name, 2) { return Some(p); }
     }
     None
+}
+
+/// 找不到 CLI 时给用户看的话：一行说清怎么办（详细查找路径写进 gui.log 太长，顶栏放不下）
+pub fn cli_missing_hint(exe_dir: &Path) -> String {
+    let exe_name = if cfg!(windows) { "BililiveRecorder.Cli.exe" } else { "BililiveRecorder.Cli" };
+    let _ = exe_dir;
+    format!("未找到录制核心 CLI：把 {} 连同同目录 dll 放进 cli 文件夹", exe_name)
+}
+
+/// 找不到 CLI 时实际查过的位置，拼成一行写日志用
+pub fn cli_search_paths(exe_dir: &Path) -> String {
+    let exe_name = if cfg!(windows) { "BililiveRecorder.Cli.exe" } else { "BililiveRecorder.Cli" };
+    let mut paths = vec![
+        "环境变量 BLR_CLI_PATH".to_string(),
+        exe_dir.join(exe_name).display().to_string(),
+        exe_dir.join("cli").display().to_string(),
+    ];
+    if let Some(parent) = exe_dir.parent() {
+        paths.push(parent.join("cli").display().to_string());
+    }
+    paths.join("、")
+}
+
+fn search_in(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    if !dir.is_dir() { return None; }
+    search(dir, name, depth)
 }
 
 fn search(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
@@ -505,8 +569,7 @@ pub fn open_with_default(path: &Path) -> Result<(), String> {
 }
 
 /// 用系统默认浏览器打开链接（不做本地路径存在性检查）
-pub fn open_url(url: &str) -> Result<(), String> {
-    let mut cmd;
+pub fn open_url(url: &str) -> Result<(), String> {    let mut cmd;
     #[cfg(windows)]
     {
         cmd = Command::new("rundll32");
@@ -521,3 +584,29 @@ pub fn open_url(url: &str) -> Result<(), String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd.status().map(|_| ()).map_err(|e| format!("打开链接失败：{e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_only_for_disconnected_states() {
+        // 三种「没连上」的状态，满 5 秒就该重探
+        for s in [CoreState::NotFound("x".into()), CoreState::Failed("x".into()), CoreState::Disabled] {
+            assert!(Launcher::retry_wanted(&s, 5_000), "{:?} 满 5 秒应重试", s);
+            assert!(!Launcher::retry_wanted(&s, 4_999), "{:?} 不到 5 秒不该重试", s);
+        }
+        // 这三种有自己的流程，不能被重探打扰
+        for s in [CoreState::Pending, CoreState::Starting, CoreState::Ready] {
+            assert!(!Launcher::retry_wanted(&s, 600_000), "{:?} 不该走定时重探", s);
+        }
+    }
+
+    #[test]
+    fn fresh_launcher_is_not_retry_due() {
+        let l = Launcher::new("http://localhost:2356".into(), None);
+        assert_eq!(l.state, CoreState::Pending);
+        assert!(!l.retry_due());
+    }
+}
+

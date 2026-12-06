@@ -164,12 +164,12 @@ mod tests {
     /// 真实设备 + 真实文件，验证「解出声音并灌进缓冲」这条链路。
     /// 跑之前把输出流暂停，免得测试期间出声。
     #[test]
-    #[ignore]
+    #[ignore = "真实声卡 + ffmpeg：需要 RS_TEST_FFMPEG（素材可自动生成）"]
     fn audio_pipeline_gets_samples() {
         let ff = std::env::var("RS_TEST_FFMPEG").map(PathBuf::from).ok()
-            .filter(|p| p.is_file()).expect("设置 RS_TEST_FFMPEG 指向 ffmpeg.exe");
-        let clip = std::env::var("RS_TEST_CLIP_A").map(PathBuf::from).ok()
-            .filter(|p| p.is_file()).expect("设置 RS_TEST_CLIP_A 指向一段真实 flv");
+            .filter(|p| p.is_file())
+            .expect("设置 RS_TEST_FFMPEG 指向 ffmpeg.exe");
+        let clip = clip_with_audio(&ff);
 
         let mut a = Audio::new(ff).expect("当前机器没有可用的输出设备");
         if let Some(s) = &a._stream {
@@ -184,5 +184,27 @@ mod tests {
         assert!(n >= cap / 2, "缓冲区样本太少：{n}，上限 {cap}");
         assert!(nonzero, "解出来的全是静音，检查 ffmpeg 的音频参数");
         a.stop();
+    }
+
+    /// 带音轨的测试素材：优先 `RS_TEST_CLIP_A`，没设置就用 ffmpeg 造一段
+    /// （testsrc2 画面 + 440Hz 正弦音）。原来缺素材时是 `expect` 直接 panic，
+    /// 现在自己生成，谁 clone 下来只要有 ffmpeg 就能跑。
+    fn clip_with_audio(ff: &Path) -> PathBuf {
+        if let Some(p) = std::env::var("RS_TEST_CLIP_A").ok().map(PathBuf::from).filter(|p| p.is_file()) {
+            return p;
+        }
+        let dir = std::env::temp_dir().join("rs_test_fixtures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("fixture_audio.flv");
+        if out.is_file() { return out; }
+        let st = std::process::Command::new(ff)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+            .args(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=6"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-b:a", "96k", "-shortest", "-y"])
+            .arg(&out)
+            .status();
+        assert!(st.map(|s| s.success()).unwrap_or(false), "生成音频测试素材失败");
+        out
     }
 }

@@ -1,5 +1,5 @@
 //! 设置面板：全局设置与录制参数。
-use crate::config::{self, Kind};
+use crate::config;
 use crate::launcher;
 use crate::config_edit::render_field_row;
 use crate::{ImportKind, TEMPLATE_FIELD};
@@ -64,6 +64,10 @@ impl App {
                                         }
                                     }
                                 });
+
+                                ui.separator();
+                                ui.label("界面缩放");
+                                self.render_zoom_row(ui);
 
                                 ui.separator();
                                 ui.label("录制核心");
