@@ -48,8 +48,9 @@ jobs:
 
       - name: Smoke — 子命令能跑起来
         # 不碰外网：probe 指向一个必然拒绝的端口，正常应当以退出码 1 结束。
-        # 注意 GitHub Actions 的 pwsh 默认把原生命令的非零退出码当异常抛出去，
-        # 这一步要看的恰恰是「退出码等于 1」，所以先关掉那层映射，别让它抢在前面失败。
+        # 两个坑：① Actions 的 pwsh 默认把原生命令非零退出码当异常抛，先关掉；
+        # ② runner 会在脚本末尾自动追加 `exit $LASTEXITCODE`，所以必须自己 exit 0，
+        #    否则「断言通过但进程退出码还是 1」照样把这一步判红。
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
@@ -58,6 +59,7 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 1) { throw "probe 未按预期以 1 退出（实际 $code）" }
           Write-Host "OK: probe 以 1 退出，符合预期"
+          exit 0
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
