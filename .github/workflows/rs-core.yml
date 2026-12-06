@@ -1,0 +1,75 @@
+name: rs-rec-core
+
+on:
+  push:
+    branches: [rust-gui, main]
+    paths:
+      - 'rs-rec-core/**'
+      - '.github/workflows/rs-core.yml'
+  pull_request:
+    paths:
+      - 'rs-rec-core/**'
+      - '.github/workflows/rs-core.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: rs-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: build & test (windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rs-rec-core
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rs-rec-core -> target
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Clippy
+        # 只做提示，不阻断：核心里有几处 allow(dead_code) 的调试入口留给现场排查
+        run: cargo clippy --release --locked --all-targets
+
+      - name: Smoke — 子命令能跑起来
+        # 不碰外网：probe 指向一个必然拒绝的端口，正常应当以退出码 1 结束
+        run: |
+          .\target\release\rs-rec-core.exe probe http://127.0.0.1:1 2>&1 | Out-Null
+          if ($LASTEXITCODE -ne 1) { Write-Error "probe 未按预期以 1 退出（实际 $LASTEXITCODE）"; exit 1 }
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: rs-rec-core-windows
+          path: rs-rec-core/target/release/rs-rec-core.exe
+          if-no-files-found: error
+
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rs-rec-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      # 只报告差异，不阻断：历史代码没有统一过格式
+      - run: cargo fmt --all -- --check
+        continue-on-error: true

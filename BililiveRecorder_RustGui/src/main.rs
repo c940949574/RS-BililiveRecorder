@@ -40,6 +40,8 @@ use widgets::load_auto_icon;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod state;
@@ -91,8 +93,17 @@ struct App {
     log_level: String,
     /// 自动录制按钮的彩色图标（首帧加载后缓存）
     auto_icon: Option<egui::TextureHandle>,
-    /// 内嵌播放器（同一时间只放一个房间）
-    player: Option<player::Player>,
+    /// 播放器（同一时间只放一个房间）。包 Arc<Mutex> 是为了在独立窗口的
+    /// viewport 回调里也能拿到它——回调要求 'static + Send + Sync。
+    player: Option<Arc<Mutex<player::Player>>>,
+    /// 播放窗口被点 X：闭包与主窗口共享这一个标志，主窗口下一帧据此收尾。
+    /// 不能用 ctx.memory 传——两个 viewport 的 memory 视图对不上，实测主窗口读不到。
+    pub(crate) player_close: Arc<AtomicBool>,
+    /// RS_AUTO_PLAY 的自动播放是否已经用过；只自动开一次，用户关掉后不再补开
+    pub(crate) auto_play_done: bool,
+    /// 当前播放窗口的创建时刻。刚建窗的头几百毫秒里 winit 偶尔会带一个
+    /// close_requested 上来，照单全收就会出现"刚打开就自己关掉"。
+    pub(crate) player_born: Instant,
     /// 每个房间上次轮询时的总写入字节与时间，用来算真实写盘速度
     disk_seen: HashMap<String, (i64, Instant)>,
     /// 首帧的像素密度（系统 DPI），界面缩放以它为基准乘上去；0 = 还没取到
@@ -136,6 +147,9 @@ impl App {
             confirm_auto_on: false,
             auto_icon: None,
             player: None,
+            player_close: Arc::new(AtomicBool::new(false)),
+            auto_play_done: false,
+            player_born: Instant::now(),
             disk_seen: HashMap::new(),
             zoom_base: 0.0,
             zoom_restore: true,
@@ -225,13 +239,7 @@ impl eframe::App for App {
 
         if self.show_settings { self.render_settings(ctx); }
         if self.show_logs { self.render_logs(ctx); }
-        if let Some(p) = &mut self.player {
-            p.tick(ctx);
-            if !p.ui(ctx) {
-                p.stop();
-                self.player = None;
-            }
-        }
+        self.render_player_viewport(ctx);
         if self.room_dialog.is_some() { self.render_room_dialog(ctx); }
         self.render_confirm_dialogs(ctx);
 
@@ -240,10 +248,15 @@ impl eframe::App for App {
         });
 
         // 有房间在录制就按 ~60fps 连续刷新：X 轴随时间滑动，折线才是顺的；
+        // 播放器有自己的窗口、自己按 60fps 刷新，主窗口只需低频维持 viewport 声明（20fps），
         // 全空闲时降到 4fps，别白烧 CPU
         let any_rec = self.rooms.iter().any(|r| r.recording);
         ctx.request_repaint_after(if any_rec {
             Duration::from_millis(16)
+        } else if self.player.is_some() {
+            // 播放窗口自己按 60fps 跑；主窗口只是维持 viewport 声明，4fps 足够，
+            // 画那些房间卡片和折线图纯属白烧 CPU
+            Duration::from_millis(250)
         } else {
             Duration::from_millis(250)
         });
@@ -254,9 +267,79 @@ impl eframe::App for App {
 
 
 impl App {
+    /// 播放器跑在真正的独立 OS 窗口里（egui deferred viewport）：可以拖到另一块屏、
+    /// 单独最小化，不吃主窗口的位置。每帧都要声明一次，不声明 egui 就把它关掉。
+    fn render_player_viewport(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.player.clone() else { return };
+        let alpha = self.cfg.player_overlay_alpha;
 
+        // 关窗收尾。egui 对子 viewport 的语义是「你自己下一帧别再 show 它」
+        // （input.rs 原话：it is up to the user to hide this viewport the next frame），
+        // 所以这里把播放器停掉、置 None，egui 随后把 viewport 从表里摘掉，窗口才真的没。
+        let once_id = egui::Id::new("rs_player_viewport_once");
+        if self.player_close.load(Ordering::Relaxed) {
+            ctx.memory_mut(|m| m.data.remove_temp::<bool>(once_id));
+            if let Ok(mut g) = p.lock() {
+                g.stop();
+            }
+            self.player = None;
+            // 让主窗口立刻刷一帧，别等下一次 250ms 的空闲心跳
+            ctx.request_repaint();
+            return;
+        }
 
+        let title = match p.lock() {
+            Ok(g) => format!("{} · 播放", g.title),
+            Err(_) => return,
+        };
 
+        // 尺寸只在第一次声明时给：deferred viewport 的 builder 每帧都会应用，
+        // 每帧带 inner_size 等于每秒 60 次把窗口摁回 760×520，既拉不动窗也白白重排
+        let first = ctx.memory(|m| m.data.get_temp::<bool>(once_id)).is_none();
+        if first {
+            ctx.memory_mut(|m| m.data.insert_temp(once_id, true));
+        }
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_app_id("rs_player");
+        if first {
+            builder = builder
+                .with_inner_size([760.0, 520.0])
+                .with_min_inner_size([180.0, 200.0])
+                .with_resizable(true);
+        }
+
+        let p_cb = p.clone();
+        let close_flag = self.player_close.clone();
+        let born = self.player_born;
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("rs_player_viewport"),
+            builder,
+            move |vctx, _class| {
+                // tick 和渲染都放在播放窗口自己的 ctx 里跑：
+                // 这样 request_repaint 只叫醒播放窗口，主窗口该 4fps 就 4fps
+                // 刚建窗的前 600ms 不认关闭请求：winit 偶尔会在窗口刚出现时
+                // 带一个 close_requested 上来，照单全收就变成"刚打开就自己关掉"。
+                let close_req = vctx.input(|i| i.viewport().close_requested())
+                    && born.elapsed() > Duration::from_millis(600);
+                let alive = match p_cb.lock() {
+                    Ok(mut g) => {
+                        g.tick(&vctx);
+                        g.ui_viewport(&vctx, alpha)
+                    }
+                    Err(_) => false,
+                };
+                if !alive || close_req {
+                    // 只叫一次主窗口。以前这里每帧都发 ViewportCommand::Close，
+                    // 而 egui 对子 viewport 的 Close 就是"再置一次 close_requested"，
+                    // 于是自己喂自己、一秒空转两万多次，主窗口被活活饿死。
+                    if !close_flag.swap(true, Ordering::Relaxed) {
+                        vctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
+            },
+        );
+    }
 }
 
 
@@ -390,6 +473,9 @@ fn main() -> eframe::Result<()> {
         viewport,
         // 关窗后正常返回，让 App 的 Drop 收尾能跑到
         run_and_return: true,
+        // 主窗口和播放窗口是两个独立 OS 窗口，各自等垂直同步会互相卡住
+        // （表现为播放一顿一顿、拖动发涩）；关掉后两边按自己的节奏出帧
+        vsync: false,
         ..Default::default()
     };
     eframe::run_native(

@@ -1,0 +1,477 @@
+//! B 站直播弹幕：服务器发现、协议解包、连接维持。
+//!
+//! 协议（与 C# 版逐字节对齐）：
+//! ```text
+//! 0        4      6      8       12       16
+//! +--------+------+------+-------+--------+---------+
+//! | 总长度 | 头长 | 版本 | 动作  | 固定1  |  body   |
+//! | u32BE  | u16  | u16  | u32BE | u32BE  |         |
+//! +--------+------+------+-------+--------+---------+
+//! 动作：2=心跳 7=认证 5=消息
+//! 版本：0/1=明文 JSON  2=zlib 压缩（body 内仍是同样的包头）  3=brotli
+//! ```
+//!
+//! **关键决定**：认证包里我们声明 `protover = 2`，服务端就只发 zlib。
+//! C# 声明 3 所以它必须解 brotli；我们离线装不到 brotli crate，
+//! 声明 2 直接绕开，代价只是少收一些高压缩率的分包，弹幕内容完全一致。
+
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+use flate2::read::{DeflateDecoder, ZlibDecoder};
+
+use crate::ws::Ws;
+
+pub const DEFAULT_API_HOST: &str = "https://api.live.bilibili.com";
+
+#[derive(Debug, Clone)]
+pub struct ServerInfo {
+    pub host: String,
+    pub port: u16,
+    pub token: String,
+}
+
+/// 本地生成 buvid3（与 C# 的 `Buvid.GenerateLocalId()` 同格式）：
+/// `8-4-4-4-12` 位大写十六进制 + 5 位毫秒尾数 + `infoc`。
+/// 服务端会把这个字符串当作访客标识，空字符串会被直接踢掉。
+pub fn gen_buvid3() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const CHARS: &[u8] = b"0123456789ABCDEF";
+
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0xDEAD_BEEF);
+    let mut x = seed ^ 0xA5A5_5A5A_1234_5678;
+    let mut next = move || {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+
+    let mut s = String::with_capacity(46);
+    for (i, n) in [8usize, 4, 4, 4, 12].iter().enumerate() {
+        if i > 0 {
+            s.push('-');
+        }
+        for _ in 0..*n {
+            let r = next();
+            s.push(CHARS[(r >> 33) as usize & 0x0F] as char);
+        }
+    }
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    s.push_str(&format!("{:05}", ms % 100000));
+    s.push_str("infoc");
+    s
+}
+
+/// 问接口要弹幕服务器地址与 token。
+///
+/// **为什么要用老接口**：新接口 `/xlive/web-room/v1/index/getDanmuInfo`
+/// 强制 wbi 签名（w_rid + wts），匿名请求一律 `code=-352`，实测连
+/// 服务器下发的真 buvid3 都救不回来。老接口 `/room/v1/Danmu/getConf`
+/// 至今仍然 `code=0`，不需要签名、不需要 cookie，返回的 host_server_list
+/// 与 token 完全够用。先走老接口，失败再退回新接口（万一哪天老接口下线）。
+pub fn fetch_server_info(
+    c: &reqwest::blocking::Client,
+    api_host: &str,
+    room_id: i64,
+    cookie: &str,
+) -> Result<ServerInfo, String> {
+    let legacy = format!(
+        "{api_host}/room/v1/Danmu/getConf?room_id={room_id}&platform=pc&room_type=0"
+    );
+    let mut req = c
+        .get(&legacy)
+        .header("Referer", format!("https://live.bilibili.com/{room_id}"))
+        .header("Origin", "https://live.bilibili.com");
+    if !cookie.trim().is_empty() {
+        req = req.header("Cookie", cookie.trim());
+    }
+    let resp = req.send().map_err(|e| format!("请求 getConf 失败: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().map_err(|e| format!("读 getConf 响应失败: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("getConf HTTP {status}: {}", truncate(&text, 200)));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("getConf 返回的不是 JSON: {e}"))?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    if code != 0 {
+        return Err(format!(
+            "getConf 返回 code={code} message={}",
+            v.get("message").and_then(|x| x.as_str()).unwrap_or("")
+        ));
+    }
+    let data = v.get("data").ok_or("getConf 没有 data")?;
+    let token = data
+        .get("token")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // 老接口叫 host_server_list，新接口叫 host_list，两个都认
+    let hosts = data
+        .get("host_server_list")
+        .or_else(|| data.get("host_list"))
+        .and_then(|x| x.as_array())
+        .ok_or("getConf 没有 host_server_list")?;
+
+    // 优先挑 wss_port，没有就用 443；顺序沿用服务端给的
+    for h in hosts {
+        let host = h.get("host").and_then(|x| x.as_str()).unwrap_or("");
+        if host.is_empty() {
+            continue;
+        }
+        let port = h
+            .get("wss_port")
+            .and_then(|x| x.as_u64())
+            .filter(|p| *p > 0)
+            .unwrap_or(443) as u16;
+        return Ok(ServerInfo {
+            host: host.to_string(),
+            port,
+            token,
+        });
+    }
+    Err("host_server_list 为空".into())
+}
+
+/// 拼一个协议包。
+pub fn build_packet(action: u32, version: u16, body: &[u8]) -> Vec<u8> {
+    let total = 16 + body.len();
+    let mut p = Vec::with_capacity(total);
+    p.extend_from_slice(&(total as u32).to_be_bytes());
+    p.extend_from_slice(&16u16.to_be_bytes());
+    p.extend_from_slice(&version.to_be_bytes());
+    p.extend_from_slice(&action.to_be_bytes());
+    p.extend_from_slice(&1u32.to_be_bytes());
+    p.extend_from_slice(body);
+    p
+}
+
+/// 一个解出来的包：动作 + 明文 body（已解压）。
+#[derive(Debug, Clone)]
+pub struct Packet {
+    pub action: u32,
+    pub body: Vec<u8>,
+}
+
+/// 把缓冲区里能解出来的包全部取走。
+/// 解压失败不致命（记一条，跳过这个包），因为直播流偶发半包。
+pub fn drain_packets(buf: &mut Vec<u8>, broken: &mut u64) -> Vec<Packet> {
+    let mut out = Vec::new();
+    loop {
+        if buf.len() < 16 {
+            break;
+        }
+        let total = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let hlen = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+        let ver = u16::from_be_bytes([buf[6], buf[7]]);
+        let action = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+
+        // 长度异常（0 / 头比包大 / 超过 16MB）说明流已经错位，丢掉整段
+        if total < 16 || hlen < 16 || hlen > total || total > 16 * 1024 * 1024 {
+            *broken += 1;
+            buf.clear();
+            break;
+        }
+        if buf.len() < total {
+            break;
+        }
+        let body = buf[hlen..total].to_vec();
+        buf.drain(..total);
+
+        match (ver, action) {
+            (2, 5) => {
+                // zlib 压缩，解出来的是若干完整包
+                let mut inner = Vec::new();
+                match ZlibDecoder::new(&body[..]).read_to_end(&mut inner) {
+                    Ok(_) => {}
+                    Err(_) => {
+                        // 少数流是裸 deflate（无 2 字节 zlib 头），退一步再试
+                        inner.clear();
+                        if body.len() > 2 {
+                            match DeflateDecoder::new(&body[2..]).read_to_end(&mut inner) {
+                                Ok(_) => {}
+                                Err(_) => {
+                                    *broken += 1;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            *broken += 1;
+                            continue;
+                        }
+                    }
+                }
+                let mut nested = drain_packets(&mut inner, broken);
+                out.append(&mut nested);
+            }
+            (3, 5) => {
+                // brotli：我们声明 protover=2，正常收不到；万一收到就跳过
+                *broken += 1;
+            }
+            (_, 5) => out.push(Packet { action, body }),
+            (_, 8) => {
+                // 服务端要求重新认证
+                out.push(Packet { action, body });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ConnStats {
+    pub msgs: u64,
+    pub bytes: u64,
+    pub broken: u64,
+    pub pings: u64,
+}
+
+pub struct DanmakuConn {
+    ws: Ws,
+    pub room_id: i64,
+    pub host: String,
+    pub port: u16,
+    pub stats: ConnStats,
+    buf: Vec<u8>,
+    last_ping: Instant,
+    last_recv: Instant,
+}
+
+/// 从 cookie 串里取某个键的值（`k=v; k2=v2`）。
+fn cookie_get(cookie: &str, key: &str) -> Option<String> {
+    for part in cookie.split(';') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix(key) {
+            if let Some(v) = rest.strip_prefix('=') {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 登录态下的 uid（`DedeUserID`）。0 表示匿名。
+pub fn uid_from_cookie(cookie: &str) -> i64 {
+    cookie_get(cookie, "DedeUserID")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+impl DanmakuConn {
+    pub fn connect(
+        c: &reqwest::blocking::Client,
+        api_host: &str,
+        room_id: i64,
+        buvid: &str,
+        ua: &str,
+    ) -> Result<DanmakuConn, String> {
+        Self::connect_with_cookie(c, api_host, room_id, buvid, ua, "")
+    }
+
+    /// 带 cookie 连接：有登录态时服务端才会返回真实昵称和 uid。
+    pub fn connect_with_cookie(
+        c: &reqwest::blocking::Client,
+        api_host: &str,
+        room_id: i64,
+        buvid: &str,
+        ua: &str,
+        cookie: &str,
+    ) -> Result<DanmakuConn, String> {
+        let info = fetch_server_info(c, api_host, room_id, cookie)?;
+        let mut ws = Ws::connect_wss(
+            &info.host,
+            info.port,
+            "/sub",
+            ua,
+            "https://live.bilibili.com",
+        )
+        .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?;
+        let protover: u16 = std::env::var("RS_DM_PROTOVER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+
+        // buvid 优先用 cookie 里的，其次用调用方给的，最后本地生成
+        let buvid_eff = cookie_get(cookie, "buvid3")
+            .unwrap_or_else(|| if buvid.is_empty() { gen_buvid3() } else { buvid.to_string() });
+        let uid = uid_from_cookie(cookie);
+
+        let auth = serde_json::json!({
+            "uid": uid,
+            "roomid": room_id,
+            "protover": protover,  // 2=只要 zlib；3=brotli（靠环境变量切换，排查用）
+            "buvid": buvid_eff,
+            "platform": "web",
+            "type": 2,
+            "key": info.token,
+        });
+        ws.send_binary(&build_packet(7, 1, auth.to_string().as_bytes()))
+            .map_err(|e| format!("发认证包失败: {e}"))?;
+        ws.send_binary(&build_packet(2, 1, b""))
+            .map_err(|e| format!("发心跳失败: {e}"))?;
+
+        Ok(DanmakuConn {
+            ws,
+            room_id,
+            host: info.host.clone(),
+            port: info.port,
+            stats: ConnStats::default(),
+            buf: Vec::new(),
+            last_ping: Instant::now(),
+            last_recv: Instant::now(),
+        })
+    }
+
+    pub fn ws_host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn ws_port(&self) -> u16 {
+        self.port
+    }
+
+    /// 收一轮，`on_json` 收到每条明文 JSON。
+    /// 返回本轮的包数；超时返回 Ok(0)。
+    pub fn pump(
+        &mut self,
+        timeout: Duration,
+        on_json: &mut dyn FnMut(&str),
+    ) -> Result<usize, String> {
+        // 30 秒一次心跳
+        if self.last_ping.elapsed() >= Duration::from_secs(30) {
+            self.ws
+                .send_binary(&build_packet(2, 1, b""))
+                .map_err(|e| format!("发心跳失败: {e}"))?;
+            self.last_ping = Instant::now();
+            self.stats.pings += 1;
+        }
+
+        let mut n = 0usize;
+        match self.ws.read_message(timeout)? {
+            None => {}
+            Some(data) => {
+                self.last_recv = Instant::now();
+                self.stats.bytes += data.len() as u64;
+                self.buf.extend_from_slice(&data);
+                let packets = drain_packets(&mut self.buf, &mut self.stats.broken);
+                for p in packets {
+                    match p.action {
+                        5 => {
+                            self.stats.msgs += 1;
+                            n += 1;
+                            if let Ok(s) = std::str::from_utf8(&p.body) {
+                                on_json(s);
+                            }
+                        }
+                        // action 8 是认证回执：body 形如 {"code":0}
+                        // 成功就该继续收，只有 code 非 0 才算失败。
+                        8 => {
+                            let s = String::from_utf8_lossy(&p.body).to_string();
+                            let ok = serde_json::from_str::<serde_json::Value>(&s)
+                                .ok()
+                                .and_then(|v| v.get("code").and_then(|c| c.as_i64()))
+                                .map(|c| c == 0)
+                                .unwrap_or(true);
+                            if !ok {
+                                return Err(format!("认证被拒: {}", truncate(&s, 120)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        self.last_recv.elapsed()
+    }
+
+    pub fn close(&mut self) {
+        self.ws.close();
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    let mut out: String = s.chars().take(n).collect();
+    if s.chars().count() > n {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_layout_is_big_endian() {
+        let p = build_packet(7, 1, b"{}");
+        assert_eq!(&p[0..4], &[0, 0, 0, 18]);
+        assert_eq!(&p[4..6], &[0, 16]);
+        assert_eq!(&p[6..8], &[0, 1]);
+        assert_eq!(&p[8..12], &[0, 0, 0, 7]);
+        assert_eq!(&p[12..16], &[0, 0, 0, 1]);
+        assert_eq!(&p[16..], b"{}");
+    }
+
+    #[test]
+    fn drain_plain_packet() {
+        let mut buf = build_packet(5, 0, b"{\"cmd\":\"DANMU_MSG\"}");
+        let mut broken = 0;
+        let ps = drain_packets(&mut buf, &mut broken);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].action, 5);
+        assert_eq!(ps[0].body, b"{\"cmd\":\"DANMU_MSG\"}");
+        assert!(buf.is_empty());
+        assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn drain_zlib_packet() {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        let inner = build_packet(5, 0, b"{\"cmd\":\"A\"}");
+        let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&inner).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut outer = Vec::new();
+        let total = 16 + compressed.len();
+        outer.extend_from_slice(&(total as u32).to_be_bytes());
+        outer.extend_from_slice(&16u16.to_be_bytes());
+        outer.extend_from_slice(&2u16.to_be_bytes()); // version 2 = zlib
+        outer.extend_from_slice(&5u32.to_be_bytes());
+        outer.extend_from_slice(&1u32.to_be_bytes());
+        outer.extend_from_slice(&compressed);
+
+        let mut broken = 0;
+        let ps = drain_packets(&mut outer, &mut broken);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].body, b"{\"cmd\":\"A\"}");
+        assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn drain_handles_half_packet() {
+        let full = build_packet(5, 0, b"{\"cmd\":\"X\"}");
+        let mut buf = full[..10].to_vec();
+        let mut broken = 0;
+        let ps = drain_packets(&mut buf, &mut broken);
+        assert!(ps.is_empty());
+        assert_eq!(buf.len(), 10, "半包必须原样留着等后续字节");
+    }
+}

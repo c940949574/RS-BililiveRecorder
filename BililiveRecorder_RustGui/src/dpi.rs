@@ -9,15 +9,24 @@
 //!   高缩放下字是糊的，也拿不到真实倍数。
 //! - 声明 Per-Monitor V2 之后，`GetDpiForMonitor(EFFECTIVE)` 才是
 //!   用户设置的真实缩放（144 = 150%，192 = 200%）。
+//! - **默认不再用 Per-Monitor V2**，改用系统级感知（`-2`）。原因：混合缩放
+//!   （例如主屏 200%、副屏 100%）下，winit 在 `WM_DPICHANGED` 里会按
+//!   「逻辑尺寸不变」重算窗口大小并 `SetWindowPos`，跨屏时窗口必然猛缩/猛涨；
+//!   窗口压在屏交界线上时判定还会反复，尺寸成倍来回跳。
+//!   系统级感知下 Windows 只做位图拉伸，窗口尺寸与布局全程不动，代价是低缩放
+//!   副屏上界面略虚。设 `RS_PER_MONITOR_DPI=1` 可切回每屏清晰渲染。
 //! - 注意 `GetDeviceCaps(LOGPIXELSX)` / `GetDpiForSystem()` 只反映
 //!   **主显示器**的缩放，副屏单独设过缩放时不会体现，判断「这块屏多少」
-//!   要用 `GetDpiForMonitor`。
+//!   要用 `GetDpiForMonitor`（系统级感知下这个值也不再变化）。
 
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
 
     const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    /// 系统级感知：所有屏按主屏密度渲染，跨屏交给 Windows 位图缩放。
+    /// 代价是低缩放副屏上界面略虚，好处是换屏时窗口尺寸寸步不动、绝不抽。
+    const DPI_AWARENESS_CONTEXT_SYSTEM_AWARE: isize = -2;
     const MDT_EFFECTIVE_DPI: i32 = 0;
     const LOGPIXELSX: i32 = 88;
     const SPI_GETWORKAREA: u32 = 0x0030;
@@ -84,16 +93,36 @@ mod imp {
 
     /// 让进程按 Per-Monitor V2 做 DPI 感知；老系统逐级回退。
     pub fn enable_awareness() {
+        // 默认走系统级：混合缩放（200% 主屏 + 100% 副屏）下，Per-Monitor V2 会让
+        // winit 在 WM_DPICHANGED 里按「逻辑尺寸不变」重算窗口大小，跨屏必抽；
+        // 窗口压在屏交界线上时还会反复判定，尺寸成倍来回跳。
+        // 设 RS_PER_MONITOR_DPI=1 可切回每屏清晰渲染（代价：跨屏会重排窗口）。
+        let per_monitor = std::env::var_os("RS_PER_MONITOR_DPI").is_some();
         unsafe {
-            let a = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let b = if a == 0 { SetProcessDpiAwareness(2) } else { 0 };
+            let ctx = if per_monitor {
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            } else {
+                DPI_AWARENESS_CONTEXT_SYSTEM_AWARE
+            };
+            let a = SetProcessDpiAwarenessContext(ctx);
+            // PROCESS_DPI_AWARE：2=每屏 1=系统
+            let b = if a == 0 {
+                SetProcessDpiAwareness(if per_monitor { 2 } else { 1 })
+            } else {
+                0
+            };
             let c = if a == 0 && b != 0 { SetProcessDPIAware() } else { 0 };
             if std::env::var_os("RS_DPI_DEBUG").is_some() {
                 let mut aware = -1i32;
                 let hr = GetProcessDpiAwareness(GetCurrentProcess(), &mut aware);
                 eprintln!(
-                    "DPI 感知：设置 pmlv2={a} shcore={b} legacy={c}；当前级别={aware}（hr={hr}，0=不感知 1=系统 2=每屏）\
+                    "DPI 感知：模式={} 设置 pmlv2={a} shcore={b} legacy={c}；当前级别={aware}（hr={hr}，0=不感知 1=系统 2=每屏）\
                      主屏 dpi={} 系统 dpi={}",
+                    if per_monitor {
+                        "每屏（清晰，跨屏会重排）"
+                    } else {
+                        "系统级（跨屏不动，副屏略虚）"
+                    },
                     dpi_of_primary(),
                     GetDpiForSystem()
                 );

@@ -1,0 +1,18 @@
+[package]
+name = "rs-rec-core"
+version = "1.0.0"
+edition = "2021"
+description = "BililiveRecorder 录制核心（Rust）"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+native-tls = "0.2"
+base64 = "0.22"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

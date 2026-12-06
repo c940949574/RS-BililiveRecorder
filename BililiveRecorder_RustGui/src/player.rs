@@ -38,7 +38,12 @@ impl Quality {
     }
 }
 
-const FPS: f64 = 15.0;
+/// 探测不出源帧率时的兜底：按 60 取，宁可重复帧也不能让 60fps 直播掉帧。
+/// 真正的瓶颈是 rawvideo rgba 的管道带宽，1080p60 约 500MB/s，量力而行。
+const DEFAULT_FPS: f64 = 60.0;
+/// 输出帧率的合理区间，挡住 1000/1 这种怪值
+const MIN_FPS: f64 = 1.0;
+const MAX_FPS: f64 = 120.0;
 const SCAN_EVERY: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -95,6 +100,56 @@ pub fn probe_duration(ffmpeg: &Path, file: &Path) -> Option<f64> {
     let out = cmd.output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     text.trim().trim_end_matches(',').parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// 探一个文件/流里视频轨的真实帧率。
+/// 优先 avg_frame_rate（直播流更准），拿不到再退回 r_frame_rate；
+/// 两个都读不到就返回 None，由调用方兜底 —— 绝不能因为探测失败把 60fps 源限成 30。
+fn probe_stream_fps(ffmpeg: &Path, file: &Path) -> Option<f64> {
+    let probe = ffprobe_path(ffmpeg)?;
+    let mut cmd = Command::new(probe);
+    cmd.args([
+        "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+        "-of", "default=nw=1",
+    ])
+    .arg(file)
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut avg = None;
+    let mut r = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("avg_frame_rate=") {
+            avg = parse_ratio(v);
+        } else if let Some(v) = line.strip_prefix("r_frame_rate=") {
+            r = parse_ratio(v);
+        }
+    }
+    avg.or(r)
+}
+
+fn parse_ratio(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let (num, den) = match s.split_once('/') {
+        Some((n, d)) => (n.parse::<f64>().ok()?, d.parse::<f64>().ok()?),
+        None => (s.parse::<f64>().ok()?, 1.0),
+    };
+    if den <= 0.0 || num <= 0.0 {
+        return None;
+    }
+    let v = num / den;
+    if (MIN_FPS..=MAX_FPS).contains(&v) {
+        Some(v)
+    } else {
+        None
+    }
 }
 
 /// 文件是否还在被写入（30 秒内有改动）
@@ -185,6 +240,16 @@ pub struct Player {
     follow_live: bool,
     /// 当前文件已录制总长（秒），进度条用；拿不到就是 0
     dur: f64,
+    /// 上一次推算总时长时对应的文件大小；正在录制切片会不断变长，靠它判断还在不在写
+    dur_ref_size: u64,
+    /// 上一次给 dur 累加真实时间的时刻
+    dur_tick: Instant,
+    /// 这一片是否还在被写入（每 2 秒 stat 一次更新）
+    dur_live: bool,
+    /// 这一片的时长是否已经用 ffprobe 校准过（写完才校准一次）
+    dur_calibrated: bool,
+    /// 当前这一片的真实帧率：ffmpeg 按它输出，played 也按它推进
+    fps: f64,
     /// 画面是否按源比例显示；关掉就跟着窗口比例铺满（会拉伸）
     pub keep_aspect: bool,
     /// 下一次起播直接交给 -sseof（拿不到时长时用）
@@ -233,6 +298,11 @@ impl Player {
             quality,
             follow_live: !cfg!(test),
             dur: 0.0,
+            dur_ref_size: 0,
+            dur_tick: Instant::now(),
+            dur_live: false,
+            dur_calibrated: false,
+            fps: DEFAULT_FPS,
             keep_aspect: true,
             tail_once: false,
             frame_w: 640,
@@ -345,6 +415,12 @@ impl Player {
         self.tail_once = false;
         let total = probe_duration(&self.ffmpeg, &file).unwrap_or(0.0);
         self.dur = total;
+        // 帧率跟着源走：50fps 的直播就按 50 输出，30fps 的别硬灌成 60（白烧 CPU 还制造重复帧）
+        self.fps = probe_stream_fps(&self.ffmpeg, &file).unwrap_or(DEFAULT_FPS);
+        // 记下"这个时长对应多大的文件"，后面文件变长时用它判断还在不在写
+        self.dur_ref_size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        self.dur_tick = Instant::now();
+        self.dur_calibrated = false;
         if self.follow_live {
             self.follow_live = false;
             match live_start_if(&self.ffmpeg, &file, is_writing(&file)) {
@@ -360,15 +436,16 @@ impl Player {
         let (vf, fw, fh) = match (self.quality.target_height(), sw, sh) {
             (Some(h), w, sh) if w > 0 && sh > 0 => {
                 let w2 = ((w * h / sh) / 2) * 2;
-                (format!("scale={w2}:{h},fps={FPS}"), w2, h)
+                (format!("scale={w2}:{h},fps={}", self.fps), w2, h)
             }
             (None, w, sh) if w > 0 && sh > 0 => {
-                (format!("scale={w}:{sh},fps={FPS}"), w, sh)
+                (format!("scale={w}:{sh},fps={}", self.fps), w, sh)
             }
             // 拿不到源分辨率：退回固定 16:9 补边，至少能播
             _ => (
                 format!(
-                    "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,fps={FPS}"
+                    "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,fps={}",
+                    self.fps
                 ),
                 640,
                 360,
@@ -497,7 +574,7 @@ impl Player {
         match latest {
             Some(buf) => {
                 self.frames += 1;
-                self.played += 1.0 / FPS;
+                self.played += 1.0 / self.fps;
                 self.pending = Some(buf);
                 true
             }
@@ -517,6 +594,7 @@ impl Player {
         if self.last_scan.elapsed() >= SCAN_EVERY {
             self.last_scan = Instant::now();
             self.refresh_files();
+            self.poll_writing();
             if self.state == State::Waiting {
                 if self.idx + 1 < self.files.len() {
                     // 切片刚落盘就能接上
@@ -539,8 +617,73 @@ impl Player {
         }
     }
 
+    /// 正在录的切片会一直变长。现实世界的直播跟墙上时钟 1:1 走，
+    /// 所以不需要任何码率换算：只要这一片还在写，就按真实流逝时间持续往上加。
+    /// 每 1 秒结算一次（不是每 2 秒加 2 秒），进度条是平滑爬的；
+    /// 文件不再变大（这一片写完了）时，跑一次 ffprobe 拿到精确总长做校准。
+    fn tick_duration(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.dur_tick).as_secs_f64();
+        // 每帧只到这儿：一次时间比较（纳秒级），不满 1 秒直接走人
+        if dt < 1.0 {
+            return;
+        }
+        self.dur_tick = now;
+        if !self.dur_live {
+            return;
+        }
+        // 窗口最小化/掉帧久了会攒出很大的 dt，那就一次补上，但别信太离谱的值
+        if dt.is_finite() && dt < 120.0 {
+            self.dur += dt;
+        }
+    }
+
+    /// 每 2 秒查一次文件还在不在变大（stat 一次，微秒级）
+    fn poll_writing(&mut self) {
+        let Some(f) = self.files.get(self.idx).cloned() else { return };
+        let Ok(meta) = std::fs::metadata(&f) else { return };
+        let size = meta.len();
+        if size > self.dur_ref_size {
+            self.dur_ref_size = size;
+            self.dur_live = true;
+            self.dur_calibrated = false;
+        } else if self.dur_live {
+            // 刚刚停止写入：用 ffprobe 的真实总长校准一次，之后不再动
+            self.dur_live = false;
+            if !self.dur_calibrated {
+                if let Some(d) = probe_duration(&self.ffmpeg, &f) {
+                    if d > 0.0 {
+                        self.dur = d;
+                    }
+                }
+                self.dur_calibrated = true;
+            }
+        }
+        self.dur_log();
+    }
+
+    /// 调试用：设 RS_DUR_DEBUG=1 时把时长状态追加到 %TEMP%\rs_dur.log
+    fn dur_log(&self) {
+        if std::env::var_os("RS_DUR_DEBUG").is_none() {
+            return;
+        }
+        use std::io::Write;
+        let path = std::env::temp_dir().join("rs_dur.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(
+                f,
+                "played={:.1} dur={:.1} size={} {}",
+                self.played,
+                self.dur,
+                self.dur_ref_size,
+                if self.dur_calibrated { "calibrated" } else { "live" }
+            );
+        }
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.pump();
+        self.tick_duration();
         if let Some(buf) = self.pending.take() {
             let (w, h) = (self.frame_w, self.frame_h);
             if w > 0 && h > 0 && buf.len() == w * h * 4 {
@@ -556,150 +699,51 @@ impl Player {
         self.poll_state();
 
         if self.state == State::Playing {
-            ctx.request_repaint_after(Duration::from_millis(66));
+            // 按帧驱动：有新帧就该尽快出。间隔跟着源帧率走，30fps 的片不用 16ms 空转
+            let ms = (1000.0 / self.fps).clamp(4.0, 100.0);
+            ctx.request_repaint_after(Duration::from_millis(ms.round() as u64));
         }
     }
 
     /// 画窗口，返回 false 表示用户关掉了
-    pub fn ui(&mut self, ctx: &egui::Context) -> bool {
+    pub fn ui(&mut self, ctx: &egui::Context, overlay_alpha: f32) -> bool {
         let mut open = true;
-        let tex_id = self.tex.as_ref().map(|t| t.id());
-        let mut toggle = false;
-        let mut new_vol = None;
-        let mut new_quality = None;
-        let mut seek_to = None;
-        let mut jump_live = false;
-
-        egui::Window::new(format!("{} · 播放", self.title))
+        let mut act = Acts::default();
+        let title = format!("{} · 播放", self.title);
+        egui::Window::new(title)
             .id(egui::Id::new("rs_player_window"))
             .default_size([700.0, 480.0])
             // 别把最小宽度设大：竖屏源要无黑边就得能把窗口拉到很窄
             .min_size([160.0, 180.0])
             .resizable(true)
             .open(&mut open)
-            .show(ctx, |ui| {
-                // 底部栏用 panel 占住，剩下的区域才给画面；这样窗口缩到很矮也不会重叠
-                egui::TopBottomPanel::bottom("rs_player_bar")
-                    .show_separator_line(false)
-                    .frame(egui::Frame::NONE)
-                    .show_inside(ui, |ui| {
-                ui.add_space(4.0);
-                // 进度条自己画：主题把控件底色压得很暗，用 egui 自带 Slider 只剩一个圆点，
-                // 看不出"条"。这里画轨道 + 已播填充 + 圆手柄，拖动时只更新预览，松手才 seek。
-                let dur = self.dur.max(self.played + 1.0).max(1.0);
-                let bar_w = (ui.available_width() - 10.0).max(120.0);
-                let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(bar_w, 18.0),
-                    egui::Sense::click_and_drag(),
-                );
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let mut shown = self.played.clamp(0.0, dur);
-                if let Some(p) = resp.interact_pointer_pos() {
-                    if resp.dragged() || resp.clicked() {
-                        let f = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
-                        shown = f * dur;
-                        if resp.drag_stopped() || resp.clicked() {
-                            seek_to = Some(shown);
-                        }
-                    }
-                }
-                let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
-                let painter = ui.painter();
-                // selection.bg_fill 在主题里就是背景色，用它等于没画，改用上扬色
-                let accent = ui.visuals().selection.stroke.color;
-                painter.rect_filled(track, 3.0, egui::Color32::from_gray(58));
-                let frac = (shown / dur).clamp(0.0, 1.0) as f32;
-                if frac > 0.001 {
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(
-                            track.min,
-                            egui::vec2(track.width() * frac, track.height()),
-                        ),
-                        3.0,
-                        accent,
-                    );
-                }
-                let knob = if resp.hovered() || resp.dragged() { 7.0 } else { 5.5 };
-                painter.circle_filled(
-                    egui::pos2(track.left() + track.width() * frac, track.center().y),
-                    knob,
-                    egui::Color32::from_gray(235),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    let label = if self.state == State::Paused { "▶ 继续" } else { "⏸ 暂停" };
-                    if ui.button(label).clicked() { toggle = true; }
-                    if ui.button("⏭ 回到最新").on_hover_text("跳到最后一个切片的实时位置").clicked() {
-                        jump_live = true;
-                    }
-                    let total = if self.dur > 0.0 {
-                        format!("{:.0} / {:.0} 秒", self.played, self.dur)
-                    } else {
-                        format!("{:.0} 秒", self.played)
-                    };
-                    ui.label(total);
-                    ui.label(format!("{}/{}", self.idx + 1, self.files.len().max(1)))
-                        .on_hover_text("第几个切片 / 共几个");
-                    if self.audio.is_some() {
-                        let mut v = self.volume;
-                        // 只给这个滑块换一套亮一点的控件色，主题里的底色太暗，轨道看不见
-                        ui.scope(|ui| {
-                            let vis = ui.visuals_mut();
-                            vis.widgets.inactive.bg_fill = egui::Color32::from_gray(72);
-                            vis.widgets.hovered.bg_fill = egui::Color32::from_gray(100);
-                            vis.widgets.active.bg_fill = egui::Color32::from_gray(126);
-                            vis.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(210);
-                            vis.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
-                            if ui.add(
-                                egui::Slider::new(&mut v, 0.0..=1.0)
-                                    .show_value(false)
-                                    .text("音量"),
-                            ).changed() {
-                                new_vol = Some(v);
-                            }
-                        });
-                    }
-                    let mut q = self.quality;
-                    ui.checkbox(&mut self.keep_aspect, "保持比例")
-                        .on_hover_text("不勾就跟着窗口比例铺满，勾上按源比例居中（可能留黑边）");
-                    egui::ComboBox::from_id_salt("rs_quality")
-                        .width(104.0)
-                        .selected_text(q.label())
-                        .show_ui(ui, |ui| {
-                            for opt in [Quality::P360, Quality::P720, Quality::Source] {
-                                if ui.selectable_label(q == opt, opt.label()).clicked() {
-                                    q = opt;
-                                }
-                            }
-                        });
-                    if q != self.quality {
-                        new_quality = Some(q);
-                    }
-                    match self.state {
-                        State::Waiting => {
-                            if self.files.is_empty() {
-                                ui.label(format!("{} 里还没有这个房间的录制文件，正在等待…", self.dir.display()));
-                            } else if self.current_is_writing() {
-                                ui.label("已追上录制进度，等下一个切片…");
-                            } else {
-                                ui.label("播放完毕");
-                            }
-                        }
-                        State::Failed => {
-                            if let Some(e) = &self.error {
-                                ui.colored_label(egui::Color32::from_rgb(230, 90, 90), e);
-                            }
-                        }
-                        _ => {}
-                    }
-                });
-                    });
+            .show(ctx, |ui| self.draw(ui, overlay_alpha, &mut act));
 
-                // 画面吃满底部栏剩下的空间，纹理按源比例画在框里
-                let rest = ui.available_size();
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2((rest.x - 4.0).max(80.0), rest.y.max(60.0)),
-                    egui::Sense::hover(),
-                );
+        self.apply_actions(act);
+        if self.handle_keys(ctx) {
+            open = false;
+        }
+        open
+    }
+
+    /// 独立 OS 窗口（viewport）入口：没有 Window 外框，画面直接铺满整窗。
+    /// 返回 false 表示窗口要关（Esc 或点了关闭按钮）。
+    pub fn ui_viewport(&mut self, ctx: &egui::Context, overlay_alpha: f32) -> bool {
+        let mut act = Acts::default();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::from_gray(18)))
+            .show(ctx, |ui| self.draw(ui, overlay_alpha, &mut act));
+        self.apply_actions(act);
+        !self.handle_keys(ctx)
+    }
+
+    /// 画面 + 底部浮层：窗口模式和独立窗口模式共用这一套
+    fn draw(&mut self, ui: &mut egui::Ui, overlay_alpha: f32, act: &mut Acts) {
+        let ctx = ui.ctx().clone();
+        let tex_id = self.tex.as_ref().map(|t| t.id());
+                // 画面吃满整个窗口：控制条改成浮在画面底部的半透明层，不再挤压画面高度
+                let full = ui.available_rect_before_wrap();
+                let (rect, _) = ui.allocate_exact_size(full.size(), egui::Sense::hover());
                 {
                     let painter = ui.painter();
                     painter.rect_filled(rect, 4.0, egui::Color32::from_gray(18));
@@ -725,37 +769,238 @@ impl Player {
                             egui::Color32::GRAY,
                         );
                     }
+                    // 状态提示贴右上角：不占底栏的位置，底栏才能在窄窗口里保持一行
+                    let hint = match self.state {
+                        State::Waiting => Some(if self.files.is_empty() {
+                            format!("{} 里还没有这个房间的录制文件，正在等待…", self.dir.display())
+                        } else if self.current_is_writing() {
+                            "已追上录制进度，等下一个切片…".to_string()
+                        } else {
+                            "播放完毕".to_string()
+                        }),
+                        State::Failed => self.error.clone(),
+                        _ => None,
+                    };
+                    if let Some(h) = hint {
+                        let p = painter.with_clip_rect(rect.shrink(6.0));
+                        p.text(
+                            egui::pos2(rect.right() - 8.0, rect.top() + 8.0),
+                            egui::Align2::RIGHT_TOP,
+                            h,
+                            egui::FontId::proportional(12.0),
+                            egui::Color32::from_gray(175),
+                        );
+                    }
                 }
-            });
 
-        // 播放窗开着时的键盘操作：空格暂停/继续、← → 各 10 秒、Esc 关窗
-        if !ctx.wants_keyboard_input() {
-            let none = egui::Modifiers::default();
-            let (space, left, right, esc) = ctx.input_mut(|i| {
-                let space = i.consume_key(none, egui::Key::Space);
-                let left = i.consume_key(none, egui::Key::ArrowLeft);
-                let right = i.consume_key(none, egui::Key::ArrowRight);
-                let esc = i.consume_key(none, egui::Key::Escape);
-                (space, left, right, esc)
-            });
-            if esc { open = false; }
-            if space { self.toggle_pause(); }
-            if left { let t = (self.played - 10.0).max(0.0); self.seek(t); }
-            if right { self.seek(self.played + 10.0); }
+                // 只在鼠标靠近底部时弹出（不再一进窗口就冒出来）；离开后保持 1.2 秒再淡出，
+                // 免得鼠标从画面中间扫过时控制条乱闪
+                let compact = rect.height() < 220.0 || rect.width() < 420.0;
+                let bar_h = if compact { 50.0 } else { 66.0 };
+                let hot = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - (bar_h + 70.0)),
+                    rect.max,
+                );
+                let hovered = ctx.pointer_hover_pos().map_or(false, |p| hot.contains(p));
+                let hold_id = egui::Id::new("rs_player_bar_hold");
+                let now = ctx.input(|i| i.time);
+                if hovered {
+                    ctx.memory_mut(|m| m.data.insert_temp(hold_id, now));
+                }
+                let last = ctx.memory(|m| m.data.get_temp::<f64>(hold_id)).unwrap_or(0.0);
+                let keep = now - last < 1.2;
+                let bar_vis = ctx.animate_bool_with_time(
+                    egui::Id::new("rs_player_bar_vis"),
+                    hovered || keep,
+                    0.22,
+                );
+                if !hovered && (keep || bar_vis > 0.002) {
+                    // 保持期靠定时帧续命；保持期结束后淡出动画还没走完也要继续要帧，
+                    // 否则没有输入事件时 egui 不会重绘，浮层会卡在半透明状态不消失
+                    let wait = if keep { 120 } else { 40 };
+                    ctx.request_repaint_after(std::time::Duration::from_millis(wait));
+                }
+                if bar_vis > 0.002 {
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(rect.left(), rect.bottom() - bar_h),
+                        rect.max,
+                    );
+                    let a = (overlay_alpha.clamp(0.0, 1.0) * 255.0 * bar_vis) as u8;
+                    ui.painter().rect_filled(bar, 0.0, egui::Color32::from_black_alpha(a));
+                    ui.painter().line_segment(
+                        [egui::pos2(bar.left(), bar.top()), egui::pos2(bar.right(), bar.top())],
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_black_alpha((a as u32 * 3 / 4) as u8)),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(bar.shrink2(egui::vec2(10.0, 5.0))),
+                        |ui| {
+                            ui.multiply_opacity(bar_vis);
+                            ui.set_clip_rect(bar);
+                            // 浮层压在画面上，固定一套暗底高对比控件色，免得浅色主题下按钮糊成一片
+                            {
+                                let v = ui.visuals_mut();
+                                v.override_text_color = Some(egui::Color32::from_gray(232));
+                                v.widgets.inactive.bg_fill = egui::Color32::from_gray(62);
+                                v.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(228);
+                                v.widgets.hovered.bg_fill = egui::Color32::from_gray(92);
+                                v.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+                                v.widgets.active.bg_fill = egui::Color32::from_gray(114);
+                                v.widgets.active.fg_stroke.color = egui::Color32::WHITE;
+                            }
+                // 进度条自己画：主题把控件底色压得很暗，用 egui 自带 Slider 只剩一个圆点，
+                // 看不出"条"。这里画轨道 + 已播填充 + 圆手柄，拖动时只更新预览，松手才 seek。
+                let dur = self.dur.max(self.played + 1.0).max(1.0);
+                let bar_w = (ui.available_width() - 10.0).max(120.0);
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(bar_w, 18.0),
+                    egui::Sense::click_and_drag(),
+                );
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let mut shown = self.played.clamp(0.0, dur);
+                if let Some(p) = resp.interact_pointer_pos() {
+                    if resp.dragged() || resp.clicked() {
+                        let f = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+                        shown = f * dur;
+                        if resp.drag_stopped() || resp.clicked() {
+                            act.seek_to = Some(shown);
+                        }
+                    }
+                }
+                let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+                let painter = ui.painter();
+                // selection.bg_fill 在主题里就是背景色，用它等于没画，改用上扬色
+                let accent = ui.visuals().selection.stroke.color;
+                painter.rect_filled(track, 3.0, egui::Color32::from_gray(58));
+                let frac = (shown / dur).clamp(0.0, 1.0) as f32;
+                if frac > 0.001 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            track.min,
+                            egui::vec2(track.width() * frac, track.height()),
+                        ),
+                        3.0,
+                        accent,
+                    );
+                }
+                let knob = if resp.hovered() || resp.dragged() { 7.0 } else { 5.5 };
+                painter.circle_filled(
+                    egui::pos2(track.left() + track.width() * frac, track.center().y),
+                    knob,
+                    egui::Color32::from_gray(235),
+                );
+                if compact {
+                    // 又矮又窄时只留最要紧的三样：暂停、时间、回到最新
+                    ui.horizontal(|ui| {
+                        let label = if self.state == State::Paused { "▶" } else { "⏸" };
+                        if ui.button(label).clicked() { act.toggle = true; }
+                        let total = if self.dur > 0.0 {
+                            format!("{:.0} / {:.0} 秒", self.played, self.dur)
+                        } else {
+                            format!("{:.0} 秒", self.played)
+                        };
+                        ui.label(total);
+                        if ui.button("⏭").on_hover_text("回到最新").clicked() {
+                            act.jump_live = true;
+                        }
+                    });
+                } else {
+                ui.horizontal_wrapped(|ui| {
+                    let label = if self.state == State::Paused { "▶ 继续" } else { "⏸ 暂停" };
+                    if ui.button(label).clicked() { act.toggle = true; }
+                    if ui.button("⏭ 回到最新").on_hover_text("跳到最后一个切片的实时位置").clicked() {
+                        act.jump_live = true;
+                    }
+                    let total = if self.dur > 0.0 {
+                        format!("{:.0} / {:.0} 秒", self.played, self.dur)
+                    } else {
+                        format!("{:.0} 秒", self.played)
+                    };
+                    ui.label(total);
+                    ui.label(format!("{}/{}", self.idx + 1, self.files.len().max(1)))
+                        .on_hover_text("第几个切片 / 共几个");
+                    if self.audio.is_some() {
+                        let mut v = self.volume;
+                        // 只给这个滑块换一套亮一点的控件色，主题里的底色太暗，轨道看不见
+                        ui.scope(|ui| {
+                            let vis = ui.visuals_mut();
+                            vis.widgets.inactive.bg_fill = egui::Color32::from_gray(72);
+                            vis.widgets.hovered.bg_fill = egui::Color32::from_gray(100);
+                            vis.widgets.active.bg_fill = egui::Color32::from_gray(126);
+                            vis.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(210);
+                            vis.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+                            if ui.add(
+                                egui::Slider::new(&mut v, 0.0..=1.0)
+                                    .show_value(false)
+                                    .text("音量"),
+                            ).changed() {
+                                act.new_vol = Some(v);
+                            }
+                        });
+                    }
+                    let mut q = self.quality;
+                    ui.checkbox(&mut self.keep_aspect, "保持比例")
+                        .on_hover_text("不勾就跟着窗口比例铺满，勾上按源比例居中（可能留黑边）");
+                    egui::ComboBox::from_id_salt("rs_quality")
+                        .width(104.0)
+                        .selected_text(q.label())
+                        .show_ui(ui, |ui| {
+                            for opt in [Quality::P360, Quality::P720, Quality::Source] {
+                                if ui.selectable_label(q == opt, opt.label()).clicked() {
+                                    q = opt;
+                                }
+                            }
+                        });
+                    if q != self.quality {
+                        act.new_quality = Some(q);
+                    }
+                });
+                }
+                },
+            );
+            }
+    }
+
+    /// 播放窗开着时的键盘操作：空格暂停/继续、← → 各 10 秒、Esc 关窗。返回 true 表示要关窗
+    fn handle_keys(&mut self, ctx: &egui::Context) -> bool {
+        if ctx.wants_keyboard_input() {
+            return false;
         }
+        let none = egui::Modifiers::default();
+        let (space, left, right, esc) = ctx.input_mut(|i| {
+            let space = i.consume_key(none, egui::Key::Space);
+            let left = i.consume_key(none, egui::Key::ArrowLeft);
+            let right = i.consume_key(none, egui::Key::ArrowRight);
+            let esc = i.consume_key(none, egui::Key::Escape);
+            (space, left, right, esc)
+        });
+        if space { self.toggle_pause(); }
+        if left { let t = (self.played - 10.0).max(0.0); self.seek(t); }
+        if right { self.seek(self.played + 10.0); }
+        esc
+    }
 
-        if toggle { self.toggle_pause(); }
-        if let Some(v) = new_vol { self.set_volume(v); }
-        if let Some(t) = seek_to { self.seek(t); }
-        if jump_live { self.jump_to_live(); }
-        if let Some(q) = new_quality {
+    fn apply_actions(&mut self, act: Acts) {
+        if act.toggle { self.toggle_pause(); }
+        if let Some(v) = act.new_vol { self.set_volume(v); }
+        if let Some(t) = act.seek_to { self.seek(t); }
+        if act.jump_live { self.jump_to_live(); }
+        if let Some(q) = act.new_quality {
             self.quality = q;
             // 换档原地重开当前文件，接着刚才的位置播，不从 0 开始
             let at = self.played;
             self.spawn(at);
         }
-        open
     }
+}
+
+/// 一帧里收集到的用户操作，渲染完再统一执行（避免渲染时改状态）
+#[derive(Default)]
+struct Acts {
+    toggle: bool,
+    new_vol: Option<f32>,
+    new_quality: Option<Quality>,
+    seek_to: Option<f64>,
+    jump_live: bool,
 }
 
 impl Drop for Player {
@@ -774,7 +1019,8 @@ fn fit(max_w: f32, max_h: f32, src_w: f32, src_h: f32) -> (f32, f32) {
 mod tests {
     use super::*;
 
-    /// 播放窗口的布局要能在任意尺寸下画出来不 panic（底部栏用 panel 占位，不能和画面重叠）
+    /// 播放窗口的布局要能在任意尺寸下画出来不 panic。
+    /// 画面吃满整个窗口，控制条是底部浮层：矮窗口（900×200）走精简版分支，高窗口走完整版。
     #[test]
     fn player_ui_renders_without_panic() {
         let (tx, rx) = sync_channel(1);
@@ -801,6 +1047,11 @@ mod tests {
             quality: Quality::Source,
             follow_live: false,
             dur: 60.0,
+            dur_ref_size: 0,
+            dur_tick: Instant::now(),
+            dur_live: false,
+            dur_calibrated: false,
+            fps: DEFAULT_FPS,
             keep_aspect: true,
             tail_once: false,
             frame_w: 1080,
@@ -813,8 +1064,8 @@ mod tests {
                 ..Default::default()
             };
             // 跑两帧，第二帧才是稳定布局
-            let _ = ctx.run(input.clone(), |ctx| { p.ui(ctx); });
-            let _ = ctx.run(input, |ctx| { p.ui(ctx); });
+            let _ = ctx.run(input.clone(), |ctx| { p.ui(ctx, 0.70); });
+            let _ = ctx.run(input, |ctx| { p.ui(ctx, 0.70); });
         }
     }
 

@@ -3,7 +3,7 @@
 
 # RS 录播姬
 
-哔哩哔哩直播录制工具的 Rust 桌面版 · 录制核心使用官方 BililiveRecorder.Cli
+哔哩哔哩直播录制工具的 Rust 桌面版 · 桌面层与录制核心均为 Rust 实现
 
 [下载](#下载) · [功能](#功能) · [从源码构建](#从源码构建) · [配置示例](#配置示例) · [关于上游](#关于上游与许可)
 
@@ -15,9 +15,11 @@
 
 RS 录播姬是 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveRecorder) 的衍生发行版，和上游的关系很明确：
 
-- **录制内核不改**：直接调用官方 `BililiveRecorder.Cli.exe`，录制、分片、修复、配置格式与官方版完全一致；
-- **界面重写**：桌面层用 Rust + egui 实现，单 exe 启动，界面层不依赖 .NET 运行时（CLI 为自包含发布）；
+- **录制核心自研**：核心换成 [`rs-rec-core`](rs-rec-core/README.md)（Rust，单文件约 2.2 MB），对外 HTTP API 与官方 `BililiveRecorder.Cli` 完全一致，GUI 不需要改；配置、分段、文件名模板、弹幕 XML、Webhook 格式都跟官方对齐；
+- **界面重写**：桌面层用 Rust + egui 实现，单 exe 启动，两层都不依赖 .NET 运行时；
 - **配置互通**：能直接导入旧版 WPF 的 `config.json` 和 `gui-settings.json`，也可只导入房间、保留现有设置，导入前自动备份。
+
+> 核心的内存占用从约 128 MB 降到 13~18 MB；弹幕、Webhook 已在 Rust 侧实现并实测通过。唯一的能力差异是官方 `UserScript` 的 JS 不执行（内核没有 JS 运行时），改用外部命令钩子 `PostProcessCommand`，细节见 [`rs-rec-core/README.md`](rs-rec-core/README.md)。
 
 ## 功能
 

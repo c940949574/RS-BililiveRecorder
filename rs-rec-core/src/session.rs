@@ -1,0 +1,329 @@
+//! 一次"会话"的录制：从一条 HTTP 连接里连续读 FLV tag，
+//! 到分段点就在关键帧处换输出文件，**不断开流**。
+//!
+//! 与旧的 `download_to_file` 的区别：
+//! - 旧：写满时长就关连接、重新要地址、重新开文件 —— 段与段之间会丢画面
+//! - 新：连接一直不断，只换文件句柄 —— 段间零丢失，且切片从关键帧开始
+
+use crate::bili::StopReason;
+use crate::flv::{
+    is_aac_sequence_header, is_avc_sequence_header, is_video_keyframe, write_tag, FlvReader,
+    TAG_AUDIO, TAG_SCRIPT, TAG_VIDEO,
+};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// 时间戳跳变阈值（毫秒）。与 C# `UpdateTimestampJumpRule` 的 JUMP_THRESHOLD 一致。
+const JUMP_THRESHOLD: i64 = 500;
+/// 视频一帧按 33ms 推进、音频一帧按 22ms 推进（同 C# 的 fallback 值）
+const VIDEO_FRAME_MS: i64 = 33;
+const AUDIO_FRAME_MS: i64 = 22;
+
+/// 时间戳修复器。
+///
+/// B 站部分直播间（赛事、多路拼接）的 FLV 时间戳会突然跳几十万毫秒，
+/// 或者回退，直接写进文件会让 ffprobe 报出 76 小时的时长，播放器也没法 seek。
+///
+/// 策略同 C#：原始时间戳与上一帧差超过 ±500ms 就认为跳变了，
+/// 重算偏移量，把当前帧拉回"上一帧推算出的目标时间"，之后继续按帧时长推进。
+struct TsFixer {
+    offset: i64,
+    last_original: Option<i64>,
+    target: i64,
+    /// 已经写出去的最大时间戳。流时间戳来回抖时偏移量会把若干帧压成同一个值，
+    /// 必须保证严格递增，否则 muxer 会报 non monotonically increasing dts。
+    last_out: i64,
+}
+
+impl TsFixer {
+    fn new() -> Self {
+        Self { offset: 0, last_original: None, target: 0, last_out: -1 }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// 返回"段内从 0 起算、单调递增、无明显跳变"的时间戳
+    fn fix(&mut self, tag_type: u8, original: u32) -> u32 {
+        // script tag 的时间戳恒为 0，也不参与状态推进
+        if tag_type == TAG_SCRIPT {
+            return 0;
+        }
+        let curr = original as i64;
+        match self.last_original {
+            None => {
+                // 每段第一个音视频 tag 平移到 0
+                self.offset = curr;
+                self.last_original = Some(curr);
+                self.target = 0;
+                self.last_out = 0;
+                0
+            }
+            Some(prev) => {
+                let diff = curr - prev;
+                if diff < -JUMP_THRESHOLD || diff > JUMP_THRESHOLD {
+                    // 跳变：把当前帧接到 target 上
+                    self.offset = curr - self.target;
+                }
+                self.last_original = Some(curr);
+                let raw = (curr - self.offset).max(0);
+                // 严格递增兜底：只在撞车时补 1ms，正常帧不受影响，不会造成漂移累积
+                let out = if raw <= self.last_out { self.last_out + 1 } else { raw };
+                self.last_out = out;
+                self.target = out + if tag_type == TAG_VIDEO { VIDEO_FRAME_MS } else { AUDIO_FRAME_MS };
+                out as u32
+            }
+        }
+    }
+}
+
+/// 分段阈值，全为 None 表示不切
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Limits {
+    pub max_secs: Option<f64>,
+    pub max_bytes: Option<u64>,
+}
+
+impl Limits {
+    pub fn is_none(&self) -> bool {
+        self.max_secs.is_none() && self.max_bytes.is_none()
+    }
+
+    fn exceeded(&self, seg_elapsed_secs: f64, seg_bytes: u64) -> bool {
+        self.max_secs.map(|s| seg_elapsed_secs >= s).unwrap_or(false)
+            || self.max_bytes.map(|b| seg_bytes >= b).unwrap_or(false)
+    }
+
+    /// 给 HLS 模块复用同一套阈值判断
+    pub fn over(&self, seg_elapsed_secs: f64, seg_bytes: u64) -> bool {
+        self.exceeded(seg_elapsed_secs, seg_bytes)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SegmentInfo {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub tags: u64,
+    /// 段内首尾时间戳（秒），用来判断这一段到底覆盖了多长
+    pub first_ts: f64,
+    pub last_ts: f64,
+    /// 这一段在**原始流**里的起始时间戳（毫秒）。
+    /// 段 n 的 base + last_ts 与段 n+1 的 base 只应差一帧，差得多就是丢了数据。
+    pub base_ts: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionOut {
+    /// 这段会话用的引擎："flv" 或 "hls"
+    pub engine: &'static str,
+    pub segments: Vec<SegmentInfo>,
+    pub total_bytes: u64,
+    pub reason: StopReason,
+}
+
+/// 缓存下来、每切一段都要在新文件头上重发的东西
+struct CachedTag {
+    tag_type: u8,
+    body: Vec<u8>,
+}
+
+/// 连上流以后一直录，直到 stop 置位 / 连接断开 / 写盘出错。
+///
+/// - `next_path`：每开一个新文件调用一次，调用后立刻会 create，所以同名避让能正常工作
+/// - `on_progress`：节流后的进度回调，参数是（本段已写字节、本会话累计字节）
+/// - `on_segment`：某一段写完关闭时立刻回调，webhook 靠它做到"文件一关就通知"
+pub fn record_session<F, G, H>(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    limits: Limits,
+    stop: &AtomicBool,
+    mut next_path: F,
+    mut on_progress: G,
+    mut on_segment: H,
+) -> Result<SessionOut, String>
+where
+    F: FnMut() -> PathBuf,
+    G: FnMut(u64, u64),
+    H: FnMut(&SegmentInfo),
+{
+    let resp = client
+        .get(url)
+        .header("Referer", "https://live.bilibili.com/")
+        .header("Origin", "https://live.bilibili.com")
+        .send()
+        .map_err(|e| format!("连流失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("流地址返回 HTTP {}", resp.status()));
+    }
+
+    let mut reader = FlvReader::new(resp).map_err(|e| format!("读 FLV 头失败: {e}"))?;
+    let flv_header = reader.header.clone();
+
+    let mut meta: Option<CachedTag> = None;
+    let mut avc_seq: Option<CachedTag> = None;
+    let mut aac_seq: Option<CachedTag> = None;
+
+    let mut file: Option<std::fs::File> = None;
+    let mut cur_path = PathBuf::new();
+    let mut seg_base_ts: Option<u32> = None;
+    // 每段开文件的时刻。切分按墙钟算，不信流时间戳——
+    // B 站某些直播间（赛事、多路拼接）时间戳会跳，拿它当依据会在头一秒就"超时"。
+    let mut seg_started = Instant::now();
+    let mut ts_fix = TsFixer::new();
+    let mut seg_first_ts: u32 = 0;
+    let mut seg_last_ts: u32 = 0;
+    let mut seg_bytes: u64 = 0;
+    let mut seg_tags: u64 = 0;
+    let mut first_segment = true;
+
+    let mut segments: Vec<SegmentInfo> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut last_report = Instant::now();
+
+    let reason;
+
+    loop {
+        // 点了停止就立刻收尾，不必等流自己断
+        if stop.load(Ordering::Relaxed) {
+            reason = StopReason::Stopped;
+            break;
+        }
+
+        let (h, body) = match reader.read_tag() {
+            Ok(v) => v,
+            // 流断在半截、或者对端关闭，都算连接结束；已写内容保留
+            Err(_) => {
+                reason = StopReason::StreamEnd;
+                break;
+            }
+        };
+
+        // 先记下重发需要的三个特殊 tag
+        match h.tag_type {
+            TAG_SCRIPT if meta.is_none() => {
+                meta = Some(CachedTag { tag_type: h.tag_type, body: body.clone() })
+            }
+            TAG_VIDEO if is_avc_sequence_header(&body) => {
+                avc_seq = Some(CachedTag { tag_type: h.tag_type, body: body.clone() })
+            }
+            TAG_AUDIO if is_aac_sequence_header(&body) => {
+                aac_seq = Some(CachedTag { tag_type: h.tag_type, body: body.clone() })
+            }
+            _ => {}
+        }
+
+        // 该不该在这里切？判断的是"到当前为止"的累计，所以切点 tag 会落进新文件。
+        // 必须先判断再写，否则切点那个关键帧会留在旧文件尾部，新文件第一帧就不是关键帧。
+        if file.is_some()
+            && !limits.is_none()
+            && h.tag_type == TAG_VIDEO
+            && is_video_keyframe(&body)
+            && limits.exceeded(seg_started.elapsed().as_secs_f64(), seg_bytes)
+        {
+            if let Some(mut f) = file.take() {
+                let _ = f.flush();
+            }
+            let closed = SegmentInfo {
+                path: cur_path.clone(),
+                bytes: seg_bytes,
+                tags: seg_tags,
+                first_ts: seg_first_ts as f64 / 1000.0,
+                last_ts: seg_last_ts as f64 / 1000.0,
+                base_ts: seg_base_ts.unwrap_or(0),
+            };
+            segments.push(closed.clone());
+            on_segment(&closed);
+            seg_base_ts = None;
+            seg_bytes = 0;
+            seg_tags = 0;
+            on_progress(0, total_bytes);
+            // 下面 file.is_none() 会开新文件并把缓存头补发出去
+        }
+
+        // 首段：流开头天然是 header → metadata → 序列头 → 关键帧，直接顺序写
+        if file.is_none() {
+            let p = next_path();
+            let mut f = open_segment(&p, &flv_header)?;
+            // 非首段才补发缓存头，首段不能重发否则会写两遍
+            if !first_segment {
+                write_cached(&mut f, meta.as_ref()).map_err(|e| format!("写元数据失败: {e}"))?;
+                write_cached(&mut f, avc_seq.as_ref()).map_err(|e| format!("写 SPS/PPS 失败: {e}"))?;
+                write_cached(&mut f, aac_seq.as_ref()).map_err(|e| format!("写 AAC 头失败: {e}"))?;
+            }
+            file = Some(f);
+            cur_path = p;
+            seg_base_ts = None;
+            seg_bytes = 0;
+            seg_tags = 0;
+            seg_started = Instant::now();
+            ts_fix.reset();
+            first_segment = false;
+        }
+
+        // 时间戳：先修跳变，再平移到段内 0 起点
+        if seg_base_ts.is_none() && h.tag_type != TAG_SCRIPT {
+            seg_base_ts = Some(h.timestamp);
+        }
+        let rel_ts = ts_fix.fix(h.tag_type, h.timestamp);
+        if h.tag_type != TAG_SCRIPT {
+            if seg_tags == 0 {
+                seg_first_ts = rel_ts;
+            }
+            seg_last_ts = rel_ts;
+        }
+
+        if let Some(f) = file.as_mut() {
+            write_tag(f, h.tag_type, &body, rel_ts).map_err(|e| format!("写盘失败: {e}"))?;
+        }
+        seg_bytes += (body.len() + 15) as u64;
+        seg_tags += 1;
+        total_bytes += (body.len() + 15) as u64;
+
+        if last_report.elapsed() >= Duration::from_millis(500) {
+            last_report = Instant::now();
+            on_progress(seg_bytes, total_bytes);
+        }
+    }
+
+    // 收尾：把手上这一段落盘登记
+    if let Some(mut f) = file.take() {
+        let _ = f.flush();
+        if seg_tags > 0 {
+            let closed = SegmentInfo {
+                path: cur_path,
+                bytes: seg_bytes,
+                tags: seg_tags,
+                first_ts: seg_first_ts as f64 / 1000.0,
+                last_ts: seg_last_ts as f64 / 1000.0,
+                base_ts: seg_base_ts.unwrap_or(0),
+            };
+            segments.push(closed.clone());
+            on_segment(&closed);
+        }
+    }
+    on_progress(seg_bytes, total_bytes);
+
+    Ok(SessionOut { engine: "flv", segments, total_bytes, reason })
+}
+
+fn open_segment(path: &PathBuf, flv_header: &[u8]) -> Result<std::fs::File, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败: {e}"))?;
+    }
+    let mut f = std::fs::File::create(path).map_err(|e| format!("建文件失败: {e}"))?;
+    f.write_all(flv_header)
+        .map_err(|e| format!("写 FLV 头失败: {e}"))?;
+    Ok(f)
+}
+
+fn write_cached(f: &mut std::fs::File, t: Option<&CachedTag>) -> io::Result<()> {
+    if let Some(t) = t {
+        // 重发的元数据/序列头时间戳一律归 0
+        write_tag(f, t.tag_type, &t.body, 0)?;
+    }
+    Ok(())
+}

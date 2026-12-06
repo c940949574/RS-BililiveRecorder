@@ -1,0 +1,362 @@
+//! 手写 WebSocket 客户端（RFC 6455 的客户端一半）。
+//!
+//! 为什么自己写：离线缓存里没有 `tungstenite`，而这里只需要"连 wss、发二进制、
+//! 收二进制"三件事。B 站弹幕服务器是标准 WebSocket，没有扩展协商。
+//!
+//! 只做客户端该做的：发帧必须掩码、收帧不带掩码、Ping 自动回 Pong、
+//! 支持 7/16/64 位长度和分片（continuation）。
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+
+use crate::sha1::sha1;
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+pub struct Ws {
+    stream: native_tls::TlsStream<TcpStream>,
+    /// 握手时多读进来的字节（理论上为空，留着以防响应和首帧粘在一起）
+    buf: Vec<u8>,
+    pub host: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    closed: bool,
+}
+
+fn rand_key() -> [u8; 16] {
+    // 没有 rand crate，用时间 + 地址 + 递增计数拼出足够随机的种子。
+    // 只需要它不可预测到"服务器不拒绝"，密码学强度无关紧要。
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CTR: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678);
+    let mut x = t ^ CTR.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut out = [0u8; 16];
+    for chunk in out.chunks_mut(8) {
+        // xorshift64*
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
+    }
+    out
+}
+
+impl Ws {
+    /// 连 wss。`path` 形如 `/sub`。
+    pub fn connect_wss(host: &str, port: u16, path: &str, ua: &str, origin: &str) -> Result<Ws, String> {
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("解析 {host}:{port} 失败: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("{host}:{port} 没有可用地址"));
+        }
+        let mut last_err = String::new();
+        let mut tcp = None;
+        for a in &addrs {
+            match TcpStream::connect_timeout(a, Duration::from_secs(8)) {
+                Ok(s) => {
+                    tcp = Some(s);
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        let tcp = tcp.ok_or_else(|| format!("连接 {host}:{port} 失败: {last_err}"))?;
+        let _ = tcp.set_nodelay(true);
+
+        let connector = native_tls::TlsConnector::builder()
+            .build()
+            .map_err(|e| format!("构造 TLS 失败: {e}"))?;
+        let mut stream = connector
+            .connect(host, tcp)
+            .map_err(|e| format!("TLS 握手失败: {e}"))?;
+
+        let key = B64.encode(rand_key());
+        let mut expect = Vec::with_capacity(key.len() + WS_GUID.len());
+        expect.extend_from_slice(key.as_bytes());
+        expect.extend_from_slice(WS_GUID.as_bytes());
+        let accept = B64.encode(sha1(&expect));
+
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {host}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Origin: {origin}\r\n\
+             User-Agent: {ua}\r\n\
+             \r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("发送握手请求失败: {e}"))?;
+        stream.flush().ok();
+
+        // 逐字节读响应头，避免把后续帧吃掉
+        let mut head = Vec::with_capacity(512);
+        let mut b = [0u8; 1];
+        loop {
+            match stream.read(&mut b) {
+                Ok(0) => return Err("握手时连接被关闭".into()),
+                Ok(_) => {
+                    head.push(b[0]);
+                    if head.len() >= 4 && &head[head.len() - 4..] == b"\r\n\r\n" {
+                        break;
+                    }
+                    if head.len() > 8192 {
+                        return Err("握手响应头过长".into());
+                    }
+                }
+                Err(e) => return Err(format!("读握手响应失败: {e}")),
+            }
+        }
+        let head = String::from_utf8_lossy(&head).to_string();
+        let first = head.lines().next().unwrap_or("");
+        if !first.contains("101") {
+            return Err(format!("握手被拒: {first}"));
+        }
+        if !head.to_lowercase().contains(&accept.to_lowercase()) {
+            return Err("握手校验失败：Sec-WebSocket-Accept 不匹配".into());
+        }
+
+        Ok(Ws {
+            stream,
+            buf: Vec::new(),
+            host: host.to_string(),
+            rx_bytes: 0,
+            tx_bytes: 0,
+            closed: false,
+        })
+    }
+
+    fn fill(&mut self, timeout: Duration) -> Result<bool, String> {
+        // 一次尽量多读
+        let mut tmp = [0u8; 16 * 1024];
+        let _ = self.stream.get_ref().set_read_timeout(Some(timeout));
+        match self.stream.read(&mut tmp) {
+            Ok(0) => {
+                self.closed = true;
+                Ok(false)
+            }
+            Ok(n) => {
+                self.rx_bytes += n as u64;
+                self.buf.extend_from_slice(&tmp[..n]);
+                Ok(true)
+            }
+            Err(e) => match e.kind() {
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => Ok(true),
+                ErrorKind::Interrupted => Ok(true),
+                _ => Err(format!("读帧失败: {e}")),
+            },
+        }
+    }
+
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x80 | opcode); // FIN + opcode
+
+        let mask_bit = 0x80u8;
+        match payload.len() {
+            n if n < 126 => frame.push(mask_bit | n as u8),
+            n if n <= 0xFFFF => {
+                frame.push(mask_bit | 126);
+                frame.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                frame.push(mask_bit | 127);
+                frame.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+
+        let mask = rand_key();
+        // 掩码固定 4 字节。rand_key() 给的是 16 字节，只取前 4 个，
+        // 多塞一个字节服务端就会把帧结构判为非法并直接断开（踩过）。
+        frame.extend_from_slice(&mask[..4]);
+        let start = frame.len();
+        frame.extend_from_slice(payload);
+        for i in 0..payload.len() {
+            frame[start + i] ^= mask[i & 3];
+        }
+
+        self.tx_bytes += payload.len() as u64;
+        if std::env::var("RS_WS_DEBUG").is_ok() {
+            let head_len = frame.len() - payload.len();
+            eprintln!(
+                "[ws] 发送 opcode={opcode} body={} 帧头({})={:02x?}",
+                payload.len(),
+                head_len,
+                &frame[..head_len]
+            );
+        }
+        self.stream
+            .write_all(&frame)
+            .map_err(|e| format!("写帧失败: {e}"))?;
+        self.stream.flush().ok();
+        Ok(())
+    }
+
+    pub fn send_binary(&mut self, data: &[u8]) -> Result<(), String> {
+        self.send_frame(0x2, data)
+    }
+
+    /// 读一条完整消息。超时返回 Ok(None)，连接关闭返回 Err。
+    pub fn read_message(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        if self.closed {
+            return Err("连接已关闭".into());
+        }
+        let deadline = Instant::now() + timeout;
+        let mut msg: Vec<u8> = Vec::new();
+        let mut msg_open = false;
+
+        loop {
+            // 尝试从 buf 里解一个帧
+            if let Some((fin, opcode, payload)) = self.take_frame()? {
+                match opcode {
+                    0x0 => {
+                        // continuation
+                        msg.extend_from_slice(&payload);
+                        if fin {
+                            return Ok(Some(std::mem::take(&mut msg)));
+                        }
+                    }
+                    0x1 | 0x2 => {
+                        if fin && !msg_open {
+                            return Ok(Some(payload));
+                        }
+                        msg = payload;
+                        msg_open = !fin;
+                        if fin {
+                            return Ok(Some(std::mem::take(&mut msg)));
+                        }
+                    }
+                    0x8 => {
+                        self.closed = true;
+                        let _ = self.send_frame(0x8, &[]);
+                        return Err("服务端关闭连接".into());
+                    }
+                    0x9 => {
+                        // ping → pong
+                        let _ = self.send_frame(0xA, &payload);
+                    }
+                    0xA => { /* pong，忽略 */ }
+                    _ => { /* 未知 opcode，忽略 */ }
+                }
+                continue;
+            }
+
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let wait = if left > Duration::from_millis(300) {
+                Duration::from_millis(300)
+            } else {
+                left
+            };
+            if !self.fill(wait)? {
+                return Err("连接被对端关闭".into());
+            }
+            if Instant::now() >= deadline && self.buf.len() < 2 {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// 从缓冲区切一帧出来。数据不够返回 None（不消费）。
+    fn take_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
+        let b = &self.buf;
+        if b.len() < 2 {
+            return Ok(None);
+        }
+        let fin = b[0] & 0x80 != 0;
+        let opcode = b[0] & 0x0F;
+        let masked = b[1] & 0x80 != 0;
+        let len7 = (b[1] & 0x7F) as usize;
+
+        let mut off = 2usize;
+        let len: usize = match len7 {
+            126 => {
+                if b.len() < off + 2 {
+                    return Ok(None);
+                }
+                let v = u16::from_be_bytes([b[off], b[off + 1]]) as usize;
+                off += 2;
+                v
+            }
+            127 => {
+                if b.len() < off + 8 {
+                    return Ok(None);
+                }
+                let mut a = [0u8; 8];
+                a.copy_from_slice(&b[off..off + 8]);
+                off += 8;
+                u64::from_be_bytes(a) as usize
+            }
+            n => n,
+        };
+
+        let mask = if masked {
+            if b.len() < off + 4 {
+                return Ok(None);
+            }
+            let m = [b[off], b[off + 1], b[off + 2], b[off + 3]];
+            off += 4;
+            Some(m)
+        } else {
+            None
+        };
+
+        if b.len() < off + len {
+            return Ok(None);
+        }
+        let mut payload = b[off..off + len].to_vec();
+        if let Some(m) = mask {
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte ^= m[i & 3];
+            }
+        }
+        self.buf.drain(..off + len);
+        Ok(Some((fin, opcode, payload)))
+    }
+
+    pub fn close(&mut self) {
+        if !self.closed {
+            let _ = self.send_frame(0x8, &[]);
+            self.closed = true;
+        }
+        let _ = self.stream.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_accept_matches_rfc_example() {
+        // RFC 6455 第 1.3 节的官方例子
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let mut v = Vec::new();
+        v.extend_from_slice(key.as_bytes());
+        v.extend_from_slice(WS_GUID.as_bytes());
+        assert_eq!(B64.encode(sha1(&v)), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn rand_key_is_not_constant() {
+        let a = rand_key();
+        let b = rand_key();
+        assert_ne!(a, b);
+    }
+}

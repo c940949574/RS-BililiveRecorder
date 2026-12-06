@@ -164,6 +164,24 @@ impl App {
                                 ui.label("ffmpeg 所在位置（可填 ffmpeg.exe、ffplay.exe 或所在目录；留空用程序目录，需要 ffmpeg.exe 与 ffprobe.exe）");
                                 ui.text_edit_singleline(&mut self.cfg.player_path);
 
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("控制条不透明度");
+                                    let r = ui.add(
+                                        egui::Slider::new(&mut self.cfg.player_overlay_alpha, 0.30..=0.95)
+                                            .fixed_decimals(2),
+                                    );
+                                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                                        if let Err(e) = self.save_settings() {
+                                            self.gui_log(&format!("保存播放器设置失败：{e}"));
+                                        }
+                                    }
+                                });
+                                ui.label(weak_text(
+                                    &self.th,
+                                    "播放器里鼠标移上去才弹出的控制条；只作用于背景，文字始终清晰",
+                                ));
+
                                 ui.separator();
                                 if ui.button("保存并重连").clicked() {
                                     let old_wd = self.cfg.work_dir.clone();

@@ -267,11 +267,16 @@ impl App {
                 for k in keys {
                     if !self.rooms.iter().any(|r| r.key() == k) { self.series.remove(&k); }
                 }
-                // 调试用：设了 RS_AUTO_PLAY 就自动打开第一个在录房间的播放窗口，
-                // 方便无人值守地验证播放窗口布局，正常启动不受影响。
-                if self.player.is_none() && std::env::var_os("RS_AUTO_PLAY").is_some() {
+                // 调试用：设了 RS_AUTO_PLAY 就自动打开第一个在录房间的播放窗口。
+                // 只能开一次：用户点了 X 之后 player 变成 None，如果这里每轮都补开，
+                // 窗口会在 2 秒内又冒出来，看起来就是"点 X 关不掉"。
+                if !self.auto_play_done
+                    && self.player.is_none()
+                    && std::env::var_os("RS_AUTO_PLAY").is_some()
+                {
                     if let Some(r) = self.rooms.iter().find(|r| r.recording).cloned() {
                         self.play_current(&r);
+                        self.auto_play_done = true;
                     }
                 }
             }
@@ -340,8 +345,17 @@ impl App {
         let start = self.find_recording_file(room);
         let title = room.display_name().to_string();
         let ids = vec![room.room_id.to_string(), room.short_id.to_string()];
-        self.player = Some(player::Player::start(ffmpeg, self.record_root(), ids, title.clone(), start));
-        self.status = format!("内嵌播放：{title}（切片处自动接上）");
+        self.player = Some(std::sync::Arc::new(std::sync::Mutex::new(player::Player::start(
+            ffmpeg,
+            self.record_root(),
+            ids,
+            title.clone(),
+            start,
+        ))));
+        // 每开一个新播放器就换一块新牌子，别让上一场的"已关闭"把这场秒杀
+        self.player_close = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.player_born = Instant::now();
+        self.status = format!("播放窗口：{title}（切片处自动接上）");
     }
 
     /// 实际录制目录：核心报告的工作目录优先，其次界面设置里的保存目录
