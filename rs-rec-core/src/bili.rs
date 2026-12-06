@@ -600,6 +600,26 @@ mod watchdog_tests {
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
+                use std::io::{Read as _, Write as _};
+                // 必须先把请求头读干净再写响应：不读就直接写，hyper 在 CI 上
+                // 会判成 UnexpectedMessage 并立刻取消请求，测试就变成在测协议而不是看门狗。
+                let mut buf = [0u8; 512];
+                let mut head = Vec::new();
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            head.extend_from_slice(&buf[..n]);
+                            if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                            if head.len() > 8192 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
                 let body = [0u8; 32];
                 let mut wire = Vec::new();
                 wire.extend_from_slice(
