@@ -248,8 +248,8 @@ impl eframe::App for App {
         });
 
         // 有房间在录制就按 ~60fps 连续刷新：X 轴随时间滑动，折线才是顺的；
-        // 播放器有自己的窗口、自己按 60fps 刷新，主窗口只需低频维持 viewport 声明（20fps），
-        // 全空闲时降到 4fps，别白烧 CPU
+        // 播放器有自己的窗口、自己按 60fps 刷新，主窗口只需低频维持 viewport 声明（4fps），
+        // 全空闲时时间轴已经钉死不再滑动，1fps 就够——数据来了照样在一秒内画上
         let any_rec = self.rooms.iter().any(|r| r.recording);
         ctx.request_repaint_after(if any_rec {
             Duration::from_millis(16)
@@ -258,7 +258,7 @@ impl eframe::App for App {
             // 画那些房间卡片和折线图纯属白烧 CPU
             Duration::from_millis(250)
         } else {
-            Duration::from_millis(250)
+            Duration::from_millis(1000)
         });
     }
 }

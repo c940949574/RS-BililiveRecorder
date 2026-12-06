@@ -75,7 +75,9 @@ impl App {
                 ui.set_height(28.0);
                 let btns_w = 178.0;
                 let left_w = (ui.available_width() - btns_w).max(70.0);
-                let name_w = (left_w - 58.0).max(40.0);
+                // 录制中会多一个「弹幕」药丸，名字让出这块宽度，避免挤压
+                let pills_w = if room.recording { 106.0 } else { 58.0 };
+                let name_w = (left_w - pills_w).max(30.0);
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(left_w, 28.0),
@@ -91,6 +93,7 @@ impl App {
                         );
                         name.on_hover_text(format!("{} · 房间 {}", room.display_area(), room.room_id));
                         self.status_pill(ui, room);
+                        self.dm_pill(ui, room);
                     },
                 );
 
@@ -212,8 +215,12 @@ impl App {
             // 折线行：占满宽度，吃掉剩余高度（空闲也占位，画一条贴底红线）
             ui.add_space(4.0);
             let s = self.series.get(&key).cloned().unwrap_or_else(|| Series::new(self.cfg.max_points));
+            let recording = room.recording;
             let now = now_secs();
-            let (x0, x1) = (now - WINDOW_SECS, now);
+            // 只有正在录时右端才跟着墙钟走；闲置时钉在最后一个样本上。
+            // 原来恒等于 now，闲着也每帧左滑 —— 屏幕在动，其实一个字节都没来。
+            let x1 = if recording { now } else { s.last_time().map(|t| t.min(now)).unwrap_or(now) };
+            let (x0, x1) = (x1 - WINDOW_SECS, x1);
             // Y 轴自适应：按峰值取整齐刻度（4 等分），下限 2，不设上限
             let peak = s.stats().1;
             let raw = (peak * 1.15 / 4.0).max(0.25);
@@ -235,7 +242,6 @@ impl App {
                 step = 0.5;
             }
             let y_max = step * 4.0;
-            let recording = room.recording;
             let th = self.th.clone();
             let (ma_short, ma_long) = (self.cfg.ma_short, self.cfg.ma_long);
             let chart_h = ui.available_height().max(56.0);
@@ -276,15 +282,8 @@ impl App {
     }
 
     /// 状态胶囊：录制中 / 直播中 / 空闲
-    pub(crate) fn status_pill(&self, ui: &mut egui::Ui, room: &Room) {
-        let (text, color) = if room.recording {
-            ("● 录制中", self.th.up)
-        } else if room.streaming {
-            ("○ 直播中", self.th.warn)
-        } else {
-            ("空闲", self.th.muted)
-        };
-        // 和右侧按钮同一套圆角矩形：高 26、圆角 6、1px 描边，文字居中
+    /// 圆角小药丸：高 26、圆角 6、1px 描边，文字居中。状态和弹幕徽标共用。
+    fn pill(&self, ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         let text_color = self.th.text;
         let font = egui::FontId::proportional(9.5);
         let galley = ui
@@ -302,5 +301,29 @@ impl App {
         );
         let pos = rect.center() - galley.size() / 2.0;
         p.galley(pos, galley, text_color);
+    }
+
+    pub(crate) fn status_pill(&self, ui: &mut egui::Ui, room: &Room) {
+        let (text, color) = if room.recording {
+            ("● 录制中", self.th.up)
+        } else if room.streaming {
+            ("○ 直播中", self.th.warn)
+        } else {
+            ("空闲", self.th.muted)
+        };
+        self.pill(ui, text, color);
+    }
+
+    /// 弹幕连接状态：只在录制中出现。闲置房间不显示，省得一排灰点看不出重点。
+    pub(crate) fn dm_pill(&self, ui: &mut egui::Ui, room: &Room) {
+        if !room.recording {
+            return;
+        }
+        let (text, color) = if room.danmaku_connected {
+            ("弹幕 ●", self.th.ok)
+        } else {
+            ("弹幕 ○", self.th.muted)
+        };
+        self.pill(ui, text, color);
     }
 }

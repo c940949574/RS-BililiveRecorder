@@ -245,6 +245,17 @@ impl App {
                                 .unwrap_or(Value::Null);
                             render_field_row(ui, field, state, &default, th);
 
+                            // Rust 核心不读的项：直接标出来，免得改了半天空转
+                            if let Some(why) = config::unsupported_reason(field.key) {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(2.0);
+                                    ui.colored_label(
+                                        th.warn,
+                                        egui::RichText::new(format!("· Rust 核心不生效：{why}")).size(10.5),
+                                    );
+                                });
+                            }
+
                             if field.key == TEMPLATE_FIELD {
                                 ui.horizontal(|ui| {
                                     if ui.button("用示例数据测试").clicked() {

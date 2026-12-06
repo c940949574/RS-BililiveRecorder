@@ -330,9 +330,60 @@ pub const FIELDS: &[Field] = &[
         group: "脚本（高级）",
         label: "用户脚本",
         kind: Kind::Multiline,
-        hint: "核心会在开播/录完等事件里执行的 JS，写错了可能影响录制",
+        hint: "官方核心用 Jint 跑这段 JS；Rust 核心没有 JS 运行时，填了不会执行",
+    },
+    Field {
+        key: "optionalPostProcessCommand",
+        default_key: "postProcessCommand",
+        group: "脚本（高级）",
+        label: "录制后处理命令（Rust 核心）",
+        kind: Kind::Multiline,
+        hint: "每段录完 / 整轮结束各执行一次外部命令。占位符：{file} {filename} {dir} {roomId} {name} {title} {duration} {size} {event}。例：ffmpeg -y -i {file} -c copy {dir}\\{filename}.mp4",
     },
 ];
+
+/// Rust 核心**不读**的配置项：键 → 一句话说明。
+///
+/// 这些字段仍然能存能读（保证和官方 config.json 互通、GUI 不会报错），
+/// 但核心侧不会产生任何效果。设置界面会把它们标成灰色并附上原因，
+/// 免得用户改了半天空转。
+pub const UNSUPPORTED: &[(&str, &str)] = &[
+    // 录制
+    ("optionalRecordMode", "Rust 核心只做标准模式，原始数据模式暂不支持"),
+    ("optionalCuttingByTitle", "Rust 核心暂不支持按标题切段"),
+    ("optionalRecordingQuality", "Rust 核心固定请求原画（qn=10000）"),
+    ("optionalSaveStreamCover", "Rust 核心暂不保存封面"),
+    ("optionalFlvProcessorSplitOnScriptTag", "Rust 核心没有 FLV 修复器，此项无效"),
+    ("optionalFlvProcessorDisableSplitOnH264AnnexB", "同上"),
+    ("optionalFlvWriteMetadata", "Rust 核心原样转发流里的 metadata，此项无效"),
+    ("optionalTitleFilterPatterns", "Rust 核心暂不按标题过滤"),
+    // 文件与命名
+    ("optionalFileNameRecordTemplate", "Rust 核心固定用「主播名_时间_标题」，模板暂不生效"),
+    // 弹幕
+    ("optionalRecordDanmakuRaw", "Rust 核心不保存原始弹幕"),
+    ("optionalDanmakuTransport", "Rust 核心固定走 WSS"),
+    ("optionalDanmakuAuthenticateWithStreamerUid", "Rust 核心不支持"),
+    // 网络
+    ("optionalLiveApiHost", "Rust 核心的接口地址写死在代码里"),
+    ("optionalNetworkTransportUseSystemProxy", "Rust 核心不走系统代理"),
+    ("optionalNetworkTransportAllowedAddressFamily", "Rust 核心不做地址族限制"),
+    ("optionalNetworkTransportBindAddress", "Rust 核心不支持绑定地址"),
+    // 时序
+    ("optionalTimingCheckInterval", "Rust 核心固定 2 秒轮询开播状态"),
+    ("optionalTimingApiTimeout", "Rust 核心请求超时固定 10 秒"),
+    ("optionalTimingStreamRetry", "Rust 核心用 3→6→12→24 秒指数退避"),
+    ("optionalTimingStreamRetryNoQn", "Rust 核心不支持"),
+    ("optionalTimingStreamConnect", "Rust 核心不支持"),
+    ("optionalTimingDanmakuRetry", "Rust 核心固定 3 秒重连"),
+    ("optionalTimingWatchdogTimeout", "Rust 核心不做看门狗"),
+    // 脚本
+    ("optionalUserScript", "Rust 核心没有 JS 运行时，脚本不会执行；请改用「录制后处理命令」"),
+];
+
+/// 该字段在 Rust 核心下是否无效；返回原因
+pub fn unsupported_reason(key: &str) -> Option<&'static str> {
+    UNSUPPORTED.iter().find(|(k, _)| *k == key).map(|(_, why)| *why)
+}
 
 pub fn find(key: &str) -> Option<&'static Field> {
     FIELDS.iter().find(|f| f.key == key)

@@ -60,6 +60,12 @@ impl App {
                                                 .cloned()
                                                 .unwrap_or(Value::Null);
                                             render_field_row(ui, field, state, &default, &th);
+                                            if let Some(why) = config::unsupported_reason(field.key) {
+                                                ui.colored_label(
+                                                    th.warn,
+                                                    egui::RichText::new(format!("· Rust 核心不生效：{why}")).size(10.5),
+                                                );
+                                            }
                                         }
                                     });
                             }

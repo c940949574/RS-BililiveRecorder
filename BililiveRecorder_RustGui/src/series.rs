@@ -47,6 +47,11 @@ impl Series {
     pub fn len(&self) -> usize { self.data.len() }
     pub fn is_empty(&self) -> bool { self.data.is_empty() }
 
+    /// 最后一个采样点的时刻。闲置房间用它把时间轴右端钉住，不再跟墙钟滑。
+    pub fn last_time(&self) -> Option<f64> {
+        self.data.back().map(|s| s.time)
+    }
+
     pub fn points(&self) -> egui_plot::PlotPoints {
         egui_plot::PlotPoints::from(
             self.data.iter().map(|s| [s.time, s.mbps]).collect::<Vec<_>>()
