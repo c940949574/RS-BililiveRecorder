@@ -364,3 +364,55 @@ fn write_cached(f: &mut std::fs::File, t: Option<&CachedTag>) -> io::Result<()> 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_tag_is_shifted_to_zero() {
+        let mut f = TsFixer::new();
+        assert_eq!(f.fix(TAG_VIDEO, 123_456), 0, "每段第一帧必须落到 0");
+        assert_eq!(f.fix(TAG_VIDEO, 123_489), 33, "之后按真实帧间隔推进");
+        assert_eq!(f.fix(TAG_AUDIO, 123_511), 55, "音频共用同一偏移");
+    }
+
+    #[test]
+    fn backward_jump_is_reanchored_without_going_back() {
+        let mut f = TsFixer::new();
+        assert_eq!(f.fix(TAG_VIDEO, 100_000), 0);
+        assert_eq!(f.fix(TAG_VIDEO, 100_033), 33);
+        // 时间戳倒回 2000（赛事/拼接流常见）：输出不能倒退，要接到 target=66 上
+        assert_eq!(f.fix(TAG_VIDEO, 2_000), 66);
+        assert_eq!(f.fix(TAG_VIDEO, 2_033), 99, "接上之后继续按新偏移推进");
+    }
+
+    #[test]
+    fn identical_timestamps_stay_strictly_increasing() {
+        let mut f = TsFixer::new();
+        assert_eq!(f.fix(TAG_AUDIO, 0), 0);
+        assert_eq!(f.fix(TAG_AUDIO, 22), 22);
+        // 撞车只能补 1ms，否则 muxer 会报 non monotonically increasing dts
+        assert_eq!(f.fix(TAG_AUDIO, 22), 23);
+        assert_eq!(f.fix(TAG_AUDIO, 22), 24);
+    }
+
+    #[test]
+    fn script_tag_is_ignored_and_advances_nothing() {
+        let mut f = TsFixer::new();
+        assert_eq!(f.fix(TAG_SCRIPT, 0), 0);
+        assert_eq!(f.fix(TAG_SCRIPT, 999), 0);
+        // script 不该占掉「首帧」，第一条音视频仍然平移到自己 0
+        assert_eq!(f.fix(TAG_VIDEO, 50_000), 0);
+    }
+
+    #[test]
+    fn normal_stream_does_not_drift() {
+        let mut f = TsFixer::new();
+        let base = 1_000_000u32;
+        for i in 0..1000u32 {
+            let want = i * 33;
+            assert_eq!(f.fix(TAG_VIDEO, base + i * 33), want, "第 {i} 帧不该漂移");
+        }
+    }
+}
