@@ -222,6 +222,16 @@ impl DmWriter {
     }
 }
 
+/// 把一批 JSON 里的状态机消息派发给回调（普通弹幕不触发）。
+fn dispatch_live_events(batch: &[String], hook: &Option<DmLiveHook>) {
+    let Some(hk) = hook.as_ref() else { return };
+    for j in batch {
+        if let Some(ev) = crate::dmlog::parse_live_event(j) {
+            (hk.0)(&ev);
+        }
+    }
+}
+
 /// 弹幕线程往主日志打字的通道。
 ///
 /// 弹幕线程和录像循环是分开的：录像一旦开始就长时间不回到外层，
@@ -233,6 +243,19 @@ pub struct DmLogger(pub std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>);
 impl std::fmt::Debug for DmLogger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<logger>")
+    }
+}
+
+/// 直播状态变化的回调（LIVE / PREPARING / ROOM_CHANGE / ROOM_LOCK / CUT_OFF）。
+///
+/// 和 [`DmLogger`] 分开是因为这类事件要驱动状态（房间标题、是否在播），
+/// 光打一行日志做不到。
+#[derive(Clone)]
+pub struct DmLiveHook(pub std::sync::Arc<dyn Fn(&crate::dmlog::LiveEvent) + Send + Sync>);
+
+impl std::fmt::Debug for DmLiveHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<live-hook>")
     }
 }
 
@@ -257,6 +280,8 @@ pub struct DmCfg {
     pub transport: i64,
     /// 上报日志用（录像循环长跑，弹幕状态不能指望它来取）
     pub logger: Option<DmLogger>,
+    /// 直播状态变化（LIVE / PREPARING / ROOM_CHANGE / ROOM_LOCK / CUT_OFF）
+    pub on_live: Option<DmLiveHook>,
 }
 
 impl Default for DmCfg {
@@ -275,6 +300,7 @@ impl Default for DmCfg {
             family: "Any".into(),
             transport: 3,
             logger: None,
+            on_live: None,
         }
     }
 }
@@ -408,6 +434,8 @@ impl DmSession {
         let family_name = cfg.family.clone();
         // 弹幕线程自己上报，不等录像循环回来取
         let logger = cfg.logger.clone();
+        // 直播状态回调：LIVE / PREPARING / ROOM_CHANGE 这些不写 xml，但要驱动房间状态
+        let live_hook = cfg.on_live.clone();
         // danmakuTransport：0=Random 1=Tcp 2=Ws 3=Wss
         let mode = crate::danmaku::Mode::from_cfg_num(cfg.transport);
 
@@ -495,6 +523,9 @@ impl DmSession {
                     }
                     shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
                     shared.msgs.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    // 状态机消息先处理：弹幕文件还没开（或没开录弹幕）也要更新房间状态，
+                    // 这正是它比 HTTP 轮询快的那部分价值
+                    dispatch_live_events(&batch, &live_hook);
                     // 批量写，减少抢锁次数；文件还没开就先丢掉
                     if let Ok(mut g) = shared.writer.lock() {
                         if let Some(dw) = g.as_mut() {
@@ -565,5 +596,39 @@ mod cfg_tests {
         assert!(!d.auth_with_streamer_uid, "默认用观众身份鉴权");
         assert_eq!(d.family, "Any", "默认不限制地址族");
         assert_eq!(d.transport, 3, "danmakuTransport 默认 3=Wss");
+        assert!(d.on_live.is_none(), "默认不装状态回调");
+    }
+
+    /// 一批真实形态的消息里，只有状态机那几条该触发回调
+    #[test]
+    fn dispatches_only_state_events() {
+        let got: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = got.clone();
+        let hook = Some(DmLiveHook(std::sync::Arc::new(move |ev: &crate::dmlog::LiveEvent| {
+            g.lock().unwrap().push(format!("{ev:?}"));
+        })));
+
+        let batch = vec![
+            // 普通弹幕、礼物：不该触发
+            r#"{"cmd":"DANMU_MSG:4:0","info":[[1,1,25,16777215,1,0,0,"",0],"hi",[7,"A"]]}"#
+                .to_string(),
+            r#"{"cmd":"LIVE","roomid":1}"#.to_string(),
+            r#"{"cmd":"ROOM_CHANGE","data":{"title":"新标题","area_name":"手游"}}"#.to_string(),
+            r#"{"cmd":"SEND_GIFT","data":{"giftName":"辣条","num":1}}"#.to_string(),
+            r#"{"cmd":"PREPARING","roomid":1}"#.to_string(),
+        ];
+        dispatch_live_events(&batch, &hook);
+
+        let v = got.lock().unwrap().clone();
+        assert_eq!(v.len(), 3, "只该派发 LIVE / ROOM_CHANGE / PREPARING，实际 {v:?}");
+        assert!(v[0].contains("Start"), "{v:?}");
+        assert!(v[1].contains("RoomChange") && v[1].contains("新标题"), "{v:?}");
+        assert!(v[2].contains("End"), "{v:?}");
+    }
+
+    #[test]
+    fn no_hook_is_a_noop() {
+        dispatch_live_events(&[r#"{"cmd":"LIVE","roomid":1}"#.to_string()], &None);
     }
 }

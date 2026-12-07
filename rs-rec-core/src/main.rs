@@ -156,6 +156,9 @@ pub(crate) struct RoomState {
     pub dm_connected: bool,
     /// 房间级配置覆盖（API 形态的 optionalXxx），当前只有 GUI 读写，录制暂未消费
     pub cfg: serde_json::Map<String, serde_json::Value>,
+    /// 手动切片请求（GUI 的「切片」按钮）。录制线程用自己的副本等关键帧，
+    /// 置位后由引擎在一次切片里清零，不需要回收。
+    pub split_req: Arc<std::sync::atomic::AtomicBool>,
     /// 这一轮取流用的 CDN 域名（`/api/room/{id}/ioStats` 的 streamHost）
     pub stream_host: String,
 }
@@ -182,6 +185,7 @@ impl RoomState {
             title_blocked: false,
             dm_connected: false,
             cfg: serde_json::Map::new(),
+            split_req: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stream_host: String::new(),
         }
     }
@@ -512,6 +516,10 @@ fn main() {
             crate::bili::set_api_host(&store.str_opt("liveApiHost"));
             // 地址族限制同样要落到 HTTP 层，否则只拦弹幕、拉流照样能走另一个栈
             crate::bili::set_outbound_family(crate::ws::Family::from_cfg(&family_name(&store)));
+            // 绑定地址带 %zone 时没法传给 socket，这里明说，别让它像以前那样静默失效
+            if let Some(w) = crate::bili::NetCfg::from_store(&store).bind_warning() {
+                app.log("Warn", w);
+            }
             app.dm_cfg = dm_cfg_from(&store);
             if app.dm_cfg.enabled {
                 let with_cookie = !app.dm_cfg.cookie.trim().is_empty();
@@ -634,6 +642,7 @@ fn dm_cfg_from(store: &crate::config_api::ConfigStore) -> crate::dmlog::DmCfg {
         auth_with_streamer_uid: store.bool_opt("danmakuAuthenticateWithStreamerUid"),
         family: family_name(store),
         logger: None,
+        on_live: None,
         // 0=Random 1=Tcp 2=Ws 3=Wss，和 C# 的枚举一致，默认 3
         transport: store.i64_opt("danmakuTransport"),
     }
@@ -884,7 +893,8 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
     }
 }
 
-fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16, String) {    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16, String) {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
 
     match (method, segs.as_slice()) {
         // 字段名对齐 C# 核心（Nerdbank.GitVersioning 的那套）。
@@ -1098,7 +1108,11 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
 
         ("POST", ["api", "room", key, action]) => {
             let mut app = state.lock().unwrap();
+            let mut known = false;
+            // refresh 要发 HTTP，不能攥着 App 锁做，先记下房间号
+            let mut refresh_id: Option<(i64, i64)> = None;
             if let Some(room) = app.rooms.iter_mut().find(|r| r.room_id.to_string() == *key) {
+                known = true;
                 match *action {
                     "start" => room.auto_record = true,
                     "stop" => {
@@ -1109,10 +1123,60 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                         }
                         room.recording = false;
                     }
+                    // 切片：只置位，真正换文件由录制线程在下一个关键帧做。
+                    // 以前这里落到 `_ => {}`，GUI 点「切片」拿到 200 却什么都没发生
+                    "split" => {
+                        room.split_req.store(true, std::sync::atomic::Ordering::Relaxed);
+                        app.log(
+                            "Info",
+                            format!("房间 {} 收到切片请求，下一个关键帧换文件", key),
+                        );
+                    }
+                    "refresh" => refresh_id = Some((room.room_id, room.real_id)),
                     _ => {}
                 }
             }
-            app.log("Info", format!("房间 {} 执行 {}", key, action));
+            if !known {
+                app.log("Warn", format!("对不存在的房间 {} 执行了 {}", key, action));
+            }
+            // refresh：起后台线程拉一次房间信息，别把 HTTP 请求压在路由线程上
+            if let Some((rid, real_id)) = refresh_id {
+                let core = state.clone();
+                std::thread::spawn(move || {
+                    let c = crate::bili::client();
+                    let res = crate::bili::room_base_info(&c, &[real_id]);
+                    let mut app = core.lock().unwrap();
+                    match res {
+                        Ok(list) => match list.into_iter().next() {
+                            Some(b) => {
+                                if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == rid) {
+                                    r.uid = b.uid;
+                                    r.anchor_name = Some(b.uname.clone());
+                                    r.live_title = Some(b.title.clone());
+                                    r.area = b.area_name.clone();
+                                    r.live_status = b.live_status;
+                                    r.cover = b.cover.clone();
+                                    if b.live_status == 1 {
+                                        r.real_id = b.room_id;
+                                    }
+                                }
+                                app.log(
+                                    "Info",
+                                    format!(
+                                        "房间 {} 已刷新：{} · {}（{}）",
+                                        rid,
+                                        b.uname,
+                                        b.title,
+                                        if b.live_status == 1 { "在播" } else { "未开播" }
+                                    ),
+                                );
+                            }
+                            None => app.log("Warn", format!("房间 {} 刷新失败：接口没返回这个房间", rid)),
+                        },
+                        Err(e) => app.log("Warn", format!("房间 {} 刷新失败：{}", rid, e)),
+                    }
+                });
+            }
             // 启停会改 auto_record，跟着落盘
             let path = app.config_path.clone();
             let list = app
@@ -1155,6 +1219,9 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             // 反代地址同理：改完下一个请求就用新主机
             crate::bili::set_api_host(&app.cfg.str_opt("liveApiHost"));
             crate::bili::set_outbound_family(crate::ws::Family::from_cfg(&family_name(&app.cfg)));
+            if let Some(w) = crate::bili::NetCfg::from_store(&app.cfg).bind_warning() {
+                app.log("Warn", w);
+            }
             // 弹幕同理：GUI 里刚勾上的开关、刚填的 cookie，下一轮录制就该用上
             let dm = dm_cfg_from(&app.cfg);
             app.dm_cfg = dm;

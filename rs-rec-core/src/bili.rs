@@ -150,6 +150,10 @@ pub struct NetCfg {
     pub connect_timeout: Duration,
     pub use_system_proxy: bool,
     pub bind_address: Option<std::net::IpAddr>,
+    /// `fe80::1%18` 里 `%` 后面那段。C# 的 `IPAddress.TryParse` 会把它变成
+    /// `ScopeId`，而 `reqwest::local_address` 只收裸 `IpAddr`，传不到 socket 上。
+    /// 保留下来是为了能如实告警，而不是像以前那样整串解析失败、静默当成没填。
+    pub bind_zone: Option<String>,
 }
 
 impl Default for NetCfg {
@@ -159,8 +163,26 @@ impl Default for NetCfg {
             connect_timeout: Duration::from_millis(5_000),
             use_system_proxy: false,
             bind_address: None,
+            bind_zone: None,
         }
     }
+}
+
+/// 解析 `networkTransportBindAddress`：支持 `1.2.3.4`、`::1`、`fe80::1%18`、`fe80::1%Wi-Fi`。
+///
+/// 返回 `(地址, zone)`。zone 单独拿出来，因为绑定时用不上它——
+/// 但至少不能因为多了个 `%18` 就把整条配置当空值丢掉。
+pub fn parse_bind(s: &str) -> Option<(std::net::IpAddr, Option<String>)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((ip, zone)) = s.rsplit_once('%') {
+        let ip: std::net::IpAddr = ip.trim().parse().ok()?;
+        let zone = zone.trim();
+        return Some((ip, if zone.is_empty() { None } else { Some(zone.to_string()) }));
+    }
+    s.parse().ok().map(|ip| (ip, None))
 }
 
 impl NetCfg {
@@ -171,11 +193,13 @@ impl NetCfg {
             Duration::from_millis(if v <= 0 { def } else { (v as u64).clamp(500, 600_000) })
         };
         let bind = store.str_opt("networkTransportBindAddress");
+        let parsed = parse_bind(&bind);
         Self {
             api_timeout: ms("timingApiTimeout", 10_000),
             connect_timeout: ms("timingStreamConnect", 5_000),
             use_system_proxy: store.bool_opt("networkTransportUseSystemProxy"),
-            bind_address: bind.trim().parse().ok(),
+            bind_address: parsed.as_ref().map(|(ip, _)| *ip),
+            bind_zone: parsed.and_then(|(_, z)| z),
         }
     }
 
@@ -193,6 +217,17 @@ impl NetCfg {
             Some(ip) => b.local_address(ip),
             None => b,
         }
+    }
+
+    /// 配置里带了 `%zone` 时，给出人能看懂的解释。
+    /// zone 没法传给 `reqwest` 的 `local_address`，所以不能假装它生效了。
+    pub fn bind_warning(&self) -> Option<String> {
+        let zone = self.bind_zone.as_ref()?;
+        let ip = self.bind_address?;
+        Some(format!(
+            "绑定地址 {}%{} 里的 zone 无法传给底层 socket（reqwest 只收裸 IP），已按 {} 绑定；链路本地地址多半会失败，建议改用不带 zone 的地址",
+            ip, zone, ip
+        ))
     }
 
     /// 调 API 用：总超时 = `timingApiTimeout`
@@ -874,6 +909,48 @@ mod family_tests {
             }
         }
         set_outbound_family(Family::Any);
+    }
+}
+
+/// 绑定地址解析：`%zone` 不能把整条配置拖垮
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn parses_plain_and_zoned_addresses() {
+        assert_eq!(parse_bind(""), None, "空串就是不绑定");
+        assert_eq!(parse_bind("   "), None);
+        assert_eq!(parse_bind("127.0.0.1"), Some(("127.0.0.1".parse::<IpAddr>().unwrap(), None)));
+        assert_eq!(parse_bind("::1"), Some(("::1".parse::<IpAddr>().unwrap(), None)));
+
+        // 链路本地 + scope id：C# 的 IPAddress.TryParse 认这个，不能直接判非法
+        let (ip, zone) = parse_bind("fe80::1%18").expect("带 %zone 也必须解析成功");
+        assert_eq!(ip, "fe80::1".parse::<IpAddr>().unwrap());
+        assert_eq!(zone.as_deref(), Some("18"));
+
+        // 有的系统填的是网卡名
+        let (_, zone) = parse_bind("fe80::1%Wi-Fi").expect("网卡名写法也要认");
+        assert_eq!(zone.as_deref(), Some("Wi-Fi"));
+
+        // 垃圾输入仍然当没填，只是不再牵连正常写法
+        assert_eq!(parse_bind("不是地址"), None);
+        assert_eq!(parse_bind("fe80::1%"), Some(("fe80::1".parse::<IpAddr>().unwrap(), None)));
+    }
+
+    /// 带 zone 时必须留下一条告警，否则就是「看着生效其实没生效」
+    #[test]
+    fn zone_produces_a_warning() {
+        let mut cfg = NetCfg::default();
+        assert!(cfg.bind_warning().is_none(), "没填地址不该告警");
+
+        cfg.bind_address = Some("fe80::1".parse().unwrap());
+        assert!(cfg.bind_warning().is_none(), "没有 zone 不该告警");
+
+        cfg.bind_zone = Some("18".to_string());
+        let w = cfg.bind_warning().expect("带 zone 必须告警");
+        assert!(w.contains("fe80::1%18"), "告警里要能看出原配置: {w}");
     }
 }
 

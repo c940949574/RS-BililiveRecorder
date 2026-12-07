@@ -250,3 +250,89 @@ pub fn parse_event(json: &str) -> Option<Event> {
         _ => None,
     }
 }
+
+/// 弹幕流里的「状态机」消息。
+///
+/// 这些**不写进弹幕 XML**——C# 的 `BasicDanmakuWriter` 只认评论 / SC / 礼物 / 上舰
+/// 四种（`BasicDanmakuWriter.cs` 第 118 行那个类型判断），LIVE / PREPARING 之类
+/// 在 C# 里只用来改房间的 `Streaming` 状态和打日志。这里照做。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveEvent {
+    /// `LIVE`：开播
+    Start,
+    /// `PREPARING`：下播/未开播
+    End,
+    RoomChange {
+        title: Option<String>,
+        parent_area: Option<String>,
+        area: Option<String>,
+    },
+    /// `ROOM_LOCK`：直播间被封禁
+    RoomLock,
+    /// `CUT_OFF`：被管理员切断
+    CutOff,
+}
+
+/// 解析状态机消息。不是这几类就返回 None。
+pub fn parse_live_event(json: &str) -> Option<LiveEvent> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let cmd_raw = v.get("cmd").and_then(|x| x.as_str())?;
+    let cmd = cmd_raw.split(':').next().unwrap_or(cmd_raw);
+
+    let str_at = |path: &[&str]| -> Option<String> {
+        let mut cur = &v;
+        for k in path {
+            cur = cur.get(*k)?;
+        }
+        cur.as_str().map(|s| s.to_string())
+    };
+
+    match cmd {
+        "LIVE" => Some(LiveEvent::Start),
+        "PREPARING" => Some(LiveEvent::End),
+        "ROOM_CHANGE" => Some(LiveEvent::RoomChange {
+            title: str_at(&["data", "title"]),
+            parent_area: str_at(&["data", "parent_area_name"]),
+            area: str_at(&["data", "area_name"]),
+        }),
+        "ROOM_LOCK" => Some(LiveEvent::RoomLock),
+        "CUT_OFF" => Some(LiveEvent::CutOff),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn parses_state_machine_commands() {
+        assert_eq!(parse_live_event(r#"{"cmd":"LIVE","roomid":123}"#), Some(LiveEvent::Start));
+        assert_eq!(parse_live_event(r#"{"cmd":"PREPARING","roomid":123}"#), Some(LiveEvent::End));
+        assert_eq!(parse_live_event(r#"{"cmd":"ROOM_LOCK","data":{}}"#), Some(LiveEvent::RoomLock));
+        assert_eq!(parse_live_event(r#"{"cmd":"CUT_OFF","data":{}}"#), Some(LiveEvent::CutOff));
+
+        match parse_live_event(
+            r#"{"cmd":"ROOM_CHANGE","data":{"title":"新标题","area_name":"手游","parent_area_name":"手游"}}"#,
+        ) {
+            Some(LiveEvent::RoomChange { title, area, parent_area }) => {
+                assert_eq!(title.as_deref(), Some("新标题"));
+                assert_eq!(area.as_deref(), Some("手游"));
+                assert_eq!(parent_area.as_deref(), Some("手游"));
+            }
+            o => panic!("解析成了 {o:?}"),
+        }
+
+        // 普通弹幕不能误判成状态事件
+        assert!(parse_live_event(r#"{"cmd":"DANMU_MSG","info":[]}"#).is_none());
+    }
+
+    /// 这五个 cmd 绝不能进弹幕 XML——C# 的 BasicDanmakuWriter 只认评论/SC/礼物/上舰
+    #[test]
+    fn state_events_never_become_xml_events() {
+        for cmd in ["LIVE", "PREPARING", "ROOM_CHANGE", "ROOM_LOCK", "CUT_OFF"] {
+            let json = format!(r#"{{"cmd":"{cmd}","data":{{}}}}"#);
+            assert!(parse_event(&json).is_none(), "{cmd} 不该被当成可写事件");
+        }
+    }
+}

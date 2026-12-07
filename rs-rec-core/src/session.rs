@@ -185,6 +185,8 @@ pub fn record_session<F, G, H, I>(
     url: &str,
     limits: Limits,
     stop: &AtomicBool,
+    // 手动切片请求：置位后落到下一个关键帧才切（GUI 的「切片」按钮）
+    split_req: &AtomicBool,
     // 原始数据模式：tag 一个字节都不改（时间戳、PreviousTagSize 全保留）
     raw: bool,
     // 直播标题一变就收尾当前段、开新段（对应官方 cuttingByTitle）
@@ -320,7 +322,8 @@ where
             && h.tag_type == TAG_VIDEO
             && is_video_keyframe(&body)
         {
-            if has_annexb_sps_pps(&body) {                annexb_hits += 1;
+            if has_annexb_sps_pps(&body) {
+                annexb_hits += 1;
                 if annexb_hits >= 2 {
                     annexb_locked = true;
                 }
@@ -338,7 +341,11 @@ where
             split_now = true;
         }
         if !split_now && file.is_some() && h.tag_type == TAG_VIDEO && is_video_keyframe(&body) {
-            if !limits.is_none() && limits.exceeded(seg_started.elapsed().as_secs_f64(), seg_bytes) {
+            // 手动切片优先：用户点了「切片」就在这里落地，落完把请求清掉，
+            // 否则后面每个关键帧都会切一次
+            if split_req.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                split_now = true;
+            } else if !limits.is_none() && limits.exceeded(seg_started.elapsed().as_secs_f64(), seg_bytes) {
                 split_now = true;
             } else if cut_by_title
                 && seg_title.is_some()
@@ -668,6 +675,7 @@ mod tests {
             &url,
             Limits::default(),
             &AtomicBool::new(false),
+            &AtomicBool::new(false),
             false,
             false,
             Some(&MetaInfo {
@@ -758,6 +766,7 @@ mod tests {
                 &url,
                 Limits::default(),
                 &AtomicBool::new(false),
+                &AtomicBool::new(false),
                 false,
                 false,
                 None,
@@ -816,6 +825,7 @@ mod tests {
                 &url,
                 Limits::default(),
                 &AtomicBool::new(false),
+                &AtomicBool::new(false),
                 false,
                 false,
                 None,
@@ -865,6 +875,7 @@ mod tests {
             &reqwest::blocking::Client::new(),
             &url,
             Limits::default(),
+            &AtomicBool::new(false),
             &AtomicBool::new(false),
             false,
             false,

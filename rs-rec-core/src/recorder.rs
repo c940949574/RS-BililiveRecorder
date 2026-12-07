@@ -347,6 +347,70 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             },
         )));
     }
+    // LIVE / PREPARING / ROOM_CHANGE / ROOM_LOCK / CUT_OFF 这些状态机消息不写进弹幕 xml
+    // （C# 的 BasicDanmakuWriter 只认评论/SC/礼物/上舰四种），但它们比 HTTP 轮询早到，
+    // 所以接到房间状态上：界面能立刻变「未开播」，标题/分区变更也不用等下一轮。
+    {
+        let core_live = core.clone();
+        let rid = room_id;
+        dm_cfg.on_live = Some(crate::dmlog::DmLiveHook(std::sync::Arc::new(
+            move |ev: &crate::dmlog::LiveEvent| {
+                use crate::dmlog::LiveEvent as E;
+                let mut app = core_live.lock().unwrap();
+                match ev {
+                    E::Start => {
+                        if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == rid) {
+                            r.live_status = 1;
+                        }
+                        app.log("Info", format!("房间 {rid} 弹幕推送：开播"));
+                    }
+                    E::End => {
+                        if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == rid) {
+                            r.live_status = 0;
+                        }
+                        app.log("Info", format!("房间 {rid} 弹幕推送：下播"));
+                    }
+                    E::RoomChange { title, parent_area, area } => {
+                        let mut changed = Vec::new();
+                        if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == rid) {
+                            if let Some(t) = title {
+                                if r.live_title.as_deref() != Some(t.as_str()) {
+                                    r.live_title = Some(t.clone());
+                                    changed.push(format!("标题「{t}」"));
+                                }
+                            }
+                            if let Some(a) = area {
+                                if r.area != *a {
+                                    r.area = a.clone();
+                                    changed.push(format!("分区「{a}」"));
+                                }
+                            }
+                        }
+                        // 内容没变就别刷日志：ROOM_CHANGE 会和轮询同时报同一条信息
+                        if !changed.is_empty() {
+                            let pa = parent_area
+                                .as_ref()
+                                .map(|p| format!("，父分区「{p}」"))
+                                .unwrap_or_default();
+                            app.log(
+                                "Info",
+                                format!(
+                                    "房间 {rid} 弹幕推送：房间信息变更 {}{pa}",
+                                    changed.join("、")
+                                ),
+                            );
+                        }
+                    }
+                    E::RoomLock => {
+                        app.log("Warn", format!("房间 {rid} 弹幕推送：直播间被封禁"));
+                    }
+                    E::CutOff => {
+                        app.log("Warn", format!("房间 {rid} 弹幕推送：直播被管理员切断"));
+                    }
+                }
+            },
+        )));
+    }
     let mut dm: Option<crate::dmlog::DmSession> = None;
 
     // 直播开始/结束这两条事件不按轮次算，所以单独取一份房间信息
@@ -753,12 +817,23 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 .unwrap_or_default()
         };
 
+        // 手动切片开关：房间被删掉时 Arc 还在，引擎那边照样能读完置位请求
+        let split_req = {
+            let app = core.lock().unwrap();
+            app.rooms
+                .iter()
+                .find(|r| r.room_id == room_id)
+                .map(|r| r.split_req.clone())
+                .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        };
+
         let res = if is_hls {
             crate::hls::record_hls(
                 &stream_client,
                 &play.url,
                 limits,
                 &stop,
+                &split_req,
                 cut_by_title,
                 title_of,
                 &mut next_path_fn,
@@ -804,6 +879,7 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 &play.url,
                 limits,
                 &stop,
+                &split_req,
                 raw_mode,
                 cut_by_title,
                 meta_info.as_ref(),

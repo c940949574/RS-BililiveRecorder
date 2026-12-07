@@ -285,6 +285,8 @@ pub fn record_hls<F, G, H, I>(
     m3u8_url: &str,
     limits: Limits,
     stop: &AtomicBool,
+    // 手动切片请求：置位后落到下一个关键帧分片才切
+    split_req: &AtomicBool,
     cut_by_title: bool,
     title_of: I,
     mut next_path: F,
@@ -523,6 +525,10 @@ where
             // 该切段了吗？只在关键帧分片上切（HLS 分片本身从关键帧开始）
             let mut split_now = false;
             if file.is_some() && seg.key {
+                // 手动切片：落一次就够，Swap 顺手把请求清掉
+                if split_req.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    split_now = true;
+                }
                 let over = limits.over(seg_started.elapsed().as_secs_f64(), seg_bytes);
                 // 标题检查节流 2 秒：标题不会一秒一变，没必要每片都抢一次 App 锁。
                 // 已经到时长/体积的非查不可，这时就不用再看标题了。
@@ -536,7 +542,7 @@ where
                 } else {
                     None
                 };
-                split_now = should_split(over, seg_title.as_deref(), now_title.as_deref());
+                split_now |= should_split(over, seg_title.as_deref(), now_title.as_deref());
             }
             if split_now {
                 close_segment(

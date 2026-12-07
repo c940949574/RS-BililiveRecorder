@@ -218,6 +218,8 @@ pub(crate) fn cli_hls(url: &str, secs: f64, out: PathBuf) {
     let lim = crate::session::Limits::default();
     println!("直接跑 HLS 引擎：{} 秒 → {}", secs, out.display());
     let stop = Arc::new(AtomicBool::new(false));
+    // CLI 探针没有切片按钮，给个恒不置位的开关占位
+    let no_split = AtomicBool::new(false);
     {
         let s = stop.clone();
         std::thread::spawn(move || {
@@ -233,6 +235,7 @@ pub(crate) fn cli_hls(url: &str, secs: f64, out: PathBuf) {
         url,
         lim,
         &stop,
+        &no_split,
         false,
         || String::new(),
         || {
@@ -301,6 +304,7 @@ pub(crate) fn cli_pull(room: i64, secs: f64, out: PathBuf) {
     let res: Result<(u64, bili::StopReason), String> = if p.protocol == "http_hls" {
         println!("走 HLS 引擎（m3u8 + fMP4 分片拼接，不做转码）");
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let no_split = std::sync::atomic::AtomicBool::new(false);
         {
             let s = stop.clone();
             std::thread::spawn(move || {
@@ -315,6 +319,7 @@ pub(crate) fn cli_pull(room: i64, secs: f64, out: PathBuf) {
             &p.url,
             crate::session::Limits::default(),
             &stop,
+            &no_split,
             false,
             || String::new(),
             || {
