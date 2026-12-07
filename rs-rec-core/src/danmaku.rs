@@ -258,6 +258,38 @@ pub struct DanmakuConn {
     last_recv: Instant,
 }
 
+/// 构造弹幕鉴权包（action=7 的 body）。
+///
+/// `streamer_uid > 0` 表示 `danmakuAuthenticateWithStreamerUid` 打开：
+/// 官方做法是把 uid 换成主播的，并删掉 `key` 与 `buvid`（Room.cs:606-626），
+/// 否则服务端仍按普通观众下发。
+fn auth_packet(
+    uid: i64,
+    room_id: i64,
+    buvid: &str,
+    token: &str,
+    protover: u16,
+    streamer_uid: i64,
+) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "uid": uid,
+        "roomid": room_id,
+        "protover": protover,  // 2=只要 zlib；3=brotli（靠环境变量切换，排查用）
+        "buvid": buvid,
+        "platform": "web",
+        "type": 2,
+        "key": token,
+    });
+    if streamer_uid > 0 {
+        v["uid"] = serde_json::json!(streamer_uid);
+        if let Some(o) = v.as_object_mut() {
+            o.remove("key");
+            o.remove("buvid");
+        }
+    }
+    v
+}
+
 /// 从 cookie 串里取某个键的值（`k=v; k2=v2`）。
 fn cookie_get(cookie: &str, key: &str) -> Option<String> {
     for part in cookie.split(';') {
@@ -293,6 +325,10 @@ impl DanmakuConn {
     }
 
     /// 带 cookie 连接：有登录态时服务端才会返回真实昵称和 uid。
+    ///
+    /// `auth_uid`：`danmakuAuthenticateWithStreamerUid` 打开时传主播 uid，
+    /// 官方行为是把鉴权包里的 uid 换成主播的，并且**去掉 key 和 buvid**
+    /// （Room.cs:606-626），否则服务端按普通观众身份处理。
     pub fn connect_with_cookie(
         c: &reqwest::blocking::Client,
         api_host: &str,
@@ -301,6 +337,20 @@ impl DanmakuConn {
         ua: &str,
         cookie: &str,
     ) -> Result<DanmakuConn, String> {
+        Self::connect_full(c, api_host, room_id, buvid, ua, cookie, 0, crate::ws::Family::Any)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_full(
+        c: &reqwest::blocking::Client,
+        api_host: &str,
+        room_id: i64,
+        buvid: &str,
+        ua: &str,
+        cookie: &str,
+        streamer_uid: i64,
+        family: crate::ws::Family,
+    ) -> Result<DanmakuConn, String> {
         let info = fetch_server_info(c, api_host, room_id, cookie)?;
         let mut ws = Ws::connect_wss(
             &info.host,
@@ -308,6 +358,7 @@ impl DanmakuConn {
             "/sub",
             ua,
             "https://live.bilibili.com",
+            family,
         )
         .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?;
         let protover: u16 = std::env::var("RS_DM_PROTOVER")
@@ -320,15 +371,7 @@ impl DanmakuConn {
             .unwrap_or_else(|| if buvid.is_empty() { gen_buvid3() } else { buvid.to_string() });
         let uid = uid_from_cookie(cookie);
 
-        let auth = serde_json::json!({
-            "uid": uid,
-            "roomid": room_id,
-            "protover": protover,  // 2=只要 zlib；3=brotli（靠环境变量切换，排查用）
-            "buvid": buvid_eff,
-            "platform": "web",
-            "type": 2,
-            "key": info.token,
-        });
+        let auth = auth_packet(uid, room_id, &buvid_eff, &info.token, protover, streamer_uid);
         ws.send_binary(&build_packet(7, 1, auth.to_string().as_bytes()))
             .map_err(|e| format!("发认证包失败: {e}"))?;
         ws.send_binary(&build_packet(2, 1, b""))
@@ -429,9 +472,31 @@ fn truncate(s: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
+    /// 默认：用观众自己的 uid，key/buvid 都在
     #[test]
-    fn packet_layout_is_big_endian() {
-        let p = build_packet(7, 1, b"{}");
+    fn auth_packet_keeps_viewer_identity_by_default() {
+        let v = auth_packet(10086, 1234, "buv-abc", "token-xyz", 2, 0);
+        assert_eq!(v["uid"], 10086);
+        assert_eq!(v["roomid"], 1234);
+        assert_eq!(v["key"], "token-xyz");
+        assert_eq!(v["buvid"], "buv-abc");
+    }
+
+    /// 开关打开：uid 换成主播，key 与 buvid 必须消失（官方语义）
+    #[test]
+    fn auth_packet_switches_to_streamer_uid() {
+        let v = auth_packet(10086, 1234, "buv-abc", "token-xyz", 2, 777777);
+        assert_eq!(v["uid"], 777777, "uid 要换成主播的");
+        let o = v.as_object().unwrap();
+        assert!(!o.contains_key("key"), "key 必须删掉");
+        assert!(!o.contains_key("buvid"), "buvid 必须删掉");
+        // roomid 等其他字段要保留，删多了服务端直接拒绝
+        assert_eq!(v["roomid"], 1234);
+        assert_eq!(v["platform"], "web");
+    }
+
+    #[test]
+    fn packet_layout_is_big_endian() {        let p = build_packet(7, 1, b"{}");
         assert_eq!(&p[0..4], &[0, 0, 0, 18]);
         assert_eq!(&p[4..6], &[0, 16]);
         assert_eq!(&p[6..8], &[0, 1]);

@@ -27,6 +27,34 @@ pub struct Ws {
     closed: bool,
 }
 
+/// `networkTransportAllowedAddressFamily`：连服务器时只挑指定协议的地址。
+///
+/// System/Any 都是「不干预」，交给系统解析顺序；只有显式 Ipv4/Ipv6 才过滤。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Any,
+    Ipv4,
+    Ipv6,
+}
+
+impl Family {
+    pub fn from_cfg(raw: &str) -> Family {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ipv4" => Family::Ipv4,
+            "ipv6" => Family::Ipv6,
+            _ => Family::Any,
+        }
+    }
+
+    fn accept(self, a: &std::net::SocketAddr) -> bool {
+        match self {
+            Family::Any => true,
+            Family::Ipv4 => a.is_ipv4(),
+            Family::Ipv6 => a.is_ipv6(),
+        }
+    }
+}
+
 fn rand_key() -> [u8; 16] {
     // 没有 rand crate，用时间 + 地址 + 递增计数拼出足够随机的种子。
     // 只需要它不可预测到"服务器不拒绝"，密码学强度无关紧要。
@@ -52,13 +80,22 @@ fn rand_key() -> [u8; 16] {
 
 impl Ws {
     /// 连 wss。`path` 形如 `/sub`。
-    pub fn connect_wss(host: &str, port: u16, path: &str, ua: &str, origin: &str) -> Result<Ws, String> {
-        let addrs: Vec<_> = (host, port)
+    pub fn connect_wss(host: &str, port: u16, path: &str, ua: &str, origin: &str, family: Family) -> Result<Ws, String> {
+        let all: Vec<_> = (host, port)
             .to_socket_addrs()
             .map_err(|e| format!("解析 {host}:{port} 失败: {e}"))?
             .collect();
-        if addrs.is_empty() {
+        if all.is_empty() {
             return Err(format!("{host}:{port} 没有可用地址"));
+        }
+        // 按地址族筛一遍：用户设了 Ipv4 就该只连 v4，不能因为 v6 先解析出来就用 v6
+        let addrs: Vec<_> = all.iter().copied().filter(|a| family.accept(a)).collect();
+        if addrs.is_empty() {
+            return Err(format!(
+                "{host}:{port} 解析出 {} 个地址，但没有符合地址族配置的（实际解析: {:?}）",
+                all.len(),
+                all
+            ));
         }
         let mut last_err = String::new();
         let mut tcp = None;
@@ -358,5 +395,26 @@ mod tests {
         let a = rand_key();
         let b = rand_key();
         assert_ne!(a, b);
+    }
+
+    /// 地址族配置：字符串解析要对齐 C# 的枚举名，未认识的按 Any 处理
+    #[test]
+    fn family_parses_config_names() {
+        assert_eq!(Family::from_cfg("Ipv4"), Family::Ipv4);
+        assert_eq!(Family::from_cfg("ipv6"), Family::Ipv6);
+        assert_eq!(Family::from_cfg("Any"), Family::Any);
+        assert_eq!(Family::from_cfg("System"), Family::Any, "System 等于不干预");
+        assert_eq!(Family::from_cfg(""), Family::Any);
+        assert_eq!(Family::from_cfg("乱写"), Family::Any);
+    }
+
+    /// 过滤：设 v4 就只剩 v4 的地址，不能因为 v6 排在前面就连 v6
+    #[test]
+    fn family_filters_resolved_addresses() {
+        let v4: std::net::SocketAddr = "1.2.3.4:443".parse().unwrap();
+        let v6: std::net::SocketAddr = "[::1]:443".parse().unwrap();
+        assert!(Family::Ipv4.accept(&v4) && !Family::Ipv4.accept(&v6));
+        assert!(Family::Ipv6.accept(&v6) && !Family::Ipv6.accept(&v4));
+        assert!(Family::Any.accept(&v4) && Family::Any.accept(&v6));
     }
 }

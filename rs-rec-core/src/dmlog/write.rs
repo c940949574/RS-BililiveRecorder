@@ -235,6 +235,10 @@ pub struct DmCfg {
     pub cookie: String,
     /// 断线后等多久重连，单位毫秒（`timingDanmakuRetry`，C# 默认 9000 且直接用毫秒）
     pub retry_ms: u64,
+    /// `danmakuAuthenticateWithStreamerUid`：用主播 uid 鉴权而不是观众 uid
+    pub auth_with_streamer_uid: bool,
+    /// `networkTransportAllowedAddressFamily`：Any / Ipv4 / Ipv6
+    pub family: String,
 }
 
 impl Default for DmCfg {
@@ -249,6 +253,8 @@ impl Default for DmCfg {
             raw: false,
             cookie: String::new(),
             retry_ms: 9_000,
+            auth_with_streamer_uid: false,
+            family: "Any".into(),
         }
     }
 }
@@ -359,7 +365,7 @@ pub struct DmSession {
 }
 
 impl DmSession {
-    pub fn start(room_id: i64, cfg: DmCfg) -> DmSession {
+    pub fn start(room_id: i64, cfg: DmCfg, streamer_uid: i64) -> DmSession {
         let inner = Arc::new(DmInner {
             writer: Mutex::new(None),
             totals: Mutex::new((0, 0, 0, 0)),
@@ -376,17 +382,22 @@ impl DmSession {
         let shared = inner.clone();
         let cookie = cfg.cookie.clone();
         let retry = Duration::from_millis(cfg.retry_ms.max(200));
+        // 主播 uid 只在开关打开时才用来鉴权，否则维持观众身份
+        let auth_uid = if cfg.auth_with_streamer_uid { streamer_uid } else { 0 };
+        let family = crate::ws::Family::from_cfg(&cfg.family);
 
         let handle = std::thread::spawn(move || {
             let client = crate::bili::client();
             while !shared.stop.load(Ordering::Relaxed) {
-                let mut conn = match crate::danmaku::DanmakuConn::connect_with_cookie(
+                let mut conn = match crate::danmaku::DanmakuConn::connect_full(
                     &client,
                     &crate::bili::api_host(),
                     room_id,
                     "",
                     crate::bili::UA,
                     &cookie,
+                    auth_uid,
+                    family,
                 ) {
                     Ok(c) => {
                         shared.connects.fetch_add(1, Ordering::Relaxed);

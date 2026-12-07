@@ -584,6 +584,8 @@ fn dm_cfg_from(store: &crate::config_api::ConfigStore) -> crate::dmlog::DmCfg {
         cookie: store.str_opt("cookie"),
         // C# Room.cs 是 Task.Delay(TimingDanmakuRetry)，单位就是毫秒，不用换算
         retry_ms: store.i64_opt("timingDanmakuRetry").clamp(200, 600_000) as u64,
+        auth_with_streamer_uid: store.bool_opt("danmakuAuthenticateWithStreamerUid"),
+        family: store.str_opt("networkTransportAllowedAddressFamily"),
     }
 }
 

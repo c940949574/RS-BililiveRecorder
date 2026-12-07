@@ -290,8 +290,17 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 .map(|r| r.real_id)
                 .unwrap_or(room_id)
         };
+        // 主播 uid：danmakuAuthenticateWithStreamerUid 打开时鉴权要用它
+        let streamer_uid = {
+            let app = core.lock().unwrap();
+            app.rooms
+                .iter()
+                .find(|r| r.room_id == room_id)
+                .map(|r| r.uid)
+                .unwrap_or(0)
+        };
         if dm.is_none() && dm_cfg.enabled {
-            let s = crate::dmlog::DmSession::start(real_id, dm_cfg.clone());
+            let s = crate::dmlog::DmSession::start(real_id, dm_cfg.clone(), streamer_uid);
             {
                 let mut app = core.lock().unwrap();
                 app.log(
