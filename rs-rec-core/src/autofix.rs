@@ -680,8 +680,12 @@ mod tests {
         (types, ts, script, bodies)
     }
 
+    /// 每个测试独占一个目录，且**每次进来先清空**。
+    /// 断言失败会让末尾的清理被跳过，固定路径会因此把上一次的产物留给下一次，
+    /// 造成「一次失败之后永远失败」的假象（曾经把 `out.flv` 残留成孤儿）。
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
