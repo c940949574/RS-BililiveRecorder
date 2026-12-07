@@ -580,8 +580,224 @@ fn write_one_segment(
     })
 }
 
-fn segment_paths(output: &Path, n: usize) -> Vec<PathBuf> {
-    if n <= 1 {
+// ---------------------------------------------------------------------------
+// 分析（`analyze` 子命令）：只读一遍，一个字节都不写
+// ---------------------------------------------------------------------------
+
+/// 单个流的帧统计，对应 C# 的 `FlvStats`
+#[derive(Debug, Clone, Default)]
+pub struct FrameStats {
+    pub frame_count: u32,
+    pub frames_per_second: f64,
+    /// 帧时长（毫秒）→ 出现次数
+    pub frame_durations: std::collections::BTreeMap<u32, u32>,
+}
+
+impl FrameStats {
+    fn add_gap(&mut self, gap_ms: u32) {
+        *self.frame_durations.entry(gap_ms).or_insert(0) += 1;
+    }
+
+    /// 取出现最多的帧间隔，用来推「这一路大概多少帧」
+    fn dominant_gap(&self) -> Option<u32> {
+        self.frame_durations
+            .iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(gap, _)| *gap)
+    }
+}
+
+/// `analyze` 的结果，字段对齐 C# 的 `AnalyzeResponse`（JSON 也按 PascalCase 输出）
+#[derive(Debug, Clone, Default)]
+pub struct AnalyzeReport {
+    pub input_path: String,
+    pub need_fix: bool,
+    pub unrepairable: bool,
+    pub ffmpeg_detected: bool,
+    pub output_file_count: u32,
+    pub video: FrameStats,
+    pub audio: FrameStats,
+    pub issue_other: u32,
+    pub issue_unrepairable: u32,
+    pub issue_timestamp_jump: u32,
+    pub issue_timestamp_offset: u32,
+    pub issue_decoding_header: u32,
+    pub issue_repeating_data: u32,
+}
+
+impl AnalyzeReport {
+    /// 转成与 C# `analyze --json` 同形的 JSON（PascalCase，Newtonsoft 默认风格）
+    pub fn to_json(&self) -> serde_json::Value {
+        let stats = |s: &FrameStats| {
+            let mut map = serde_json::Map::new();
+            for (gap, n) in &s.frame_durations {
+                map.insert(gap.to_string(), serde_json::json!(n));
+            }
+            serde_json::json!({
+                "FrameCount": s.frame_count,
+                "FramePerSecond": s.frames_per_second,
+                "FrameDurations": serde_json::Value::Object(map),
+            })
+        };
+        serde_json::json!({
+            "InputPath": self.input_path,
+            "NeedFix": self.need_fix,
+            "Unrepairable": self.unrepairable,
+            "FfmpegDetected": self.ffmpeg_detected,
+            "OutputFileCount": self.output_file_count,
+            "VideoStats": stats(&self.video),
+            "AudioStats": stats(&self.audio),
+            "IssueTypeOther": self.issue_other,
+            "IssueTypeUnrepairable": self.issue_unrepairable,
+            "IssueTypeTimestampJump": self.issue_timestamp_jump,
+            "IssueTypeTimestampOffset": self.issue_timestamp_offset,
+            "IssueTypeDecodingHeader": self.issue_decoding_header,
+            "IssueTypeRepeatingData": self.issue_repeating_data,
+        })
+    }
+
+    /// 终端里给人看的摘要（不追求 C# 的 Figlet 大字，能读就行）
+    pub fn summary(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!("输入      {}\n", self.input_path));
+        s.push_str(&format!(
+            "结论      {}\n",
+            if self.need_fix { "需要修复" } else { "没有发现问题" }
+        ));
+        s.push_str(&format!("修复后输出 {} 个文件\n", self.output_file_count));
+        s.push_str(&format!(
+            "视频      {} 帧  {:.2} fps\n",
+            self.video.frame_count, self.video.frames_per_second
+        ));
+        s.push_str(&format!(
+            "音频      {} 帧  {:.2} fps\n",
+            self.audio.frame_count, self.audio.frames_per_second
+        ));
+        if self.ffmpeg_detected {
+            s.push_str("注意      像是 FFmpeg 写出来的，原始流之外的文件可能修不了\n");
+        }
+        s.push_str(&format!(
+            "问题      重复数据 {} / 解码头 {} / 时间戳跳变 {} / 偏移 {} / 其他 {} / 不可修 {}\n",
+            self.issue_repeating_data,
+            self.issue_decoding_header,
+            self.issue_timestamp_jump,
+            self.issue_timestamp_offset,
+            self.issue_other,
+            self.issue_unrepairable
+        ));
+        s
+    }
+}
+
+/// 从元数据里取 `encoder`（C# 用 `FfmpegDetectionRule` 判这文件是不是 FFmpeg 写的）
+fn script_encoder(body: &[u8]) -> Option<String> {
+    let v = amf::parse_metadata(body)?;
+    let fields = match v {
+        amf::Value::EcmaArray(f) | amf::Value::Object(f) => f,
+        _ => return None,
+    };
+    fields.into_iter().find_map(|(k, val)| {
+        if k.eq_ignore_ascii_case("encoder") {
+            if let amf::Value::String(s) = val {
+                return Some(s);
+            }
+        }
+        None
+    })
+}
+
+/// 只读分析：跑一遍修复时用的同一套过滤/跳变判定，但不落盘。
+///
+/// 走 Filter 而不是另写一套判重，是为了让「analyze 说没问题」和「fix 不改东西」
+/// 永远是同一个结论——两套逻辑迟早会漂。
+pub fn analyze_file(input: &Path) -> Result<AnalyzeReport, String> {
+    let scan = scan(input)?;
+    if scan.segments.is_empty() {
+        return Err("没找到任何音视频 tag".to_string());
+    }
+
+    let mut dup_chunks = 0u64;
+    let mut dup_headers = 0u64;
+    let mut jumps = 0u32;
+    let mut video = FrameStats::default();
+    let mut audio = FrameStats::default();
+    let mut ffmpeg_detected = false;
+
+    for seg in &scan.segments {
+        let mut scanner = TagScanner::new(input, seg.start, seg.end)?;
+        let mut filter = Filter::new();
+        let mut last_v: Option<u32> = None;
+        let mut last_a: Option<u32> = None;
+
+        while let Some(tag) = scanner.next()? {
+            let h = tag.header;
+            if h.tag_type == TAG_SCRIPT {
+                if let Some(enc) = script_encoder(&tag.body) {
+                    if enc.to_ascii_lowercase().contains("lavf") {
+                        ffmpeg_detected = true;
+                    }
+                }
+                continue;
+            }
+            match filter.feed(h.tag_type, h.timestamp, &tag.body) {
+                Feed::Keep(ts) => {
+                    if h.tag_type == TAG_VIDEO {
+                        video.frame_count += 1;
+                        if let Some(p) = last_v {
+                            video.add_gap(ts.saturating_sub(p));
+                        }
+                        last_v = Some(ts);
+                    } else if h.tag_type == TAG_AUDIO {
+                        audio.frame_count += 1;
+                        if let Some(p) = last_a {
+                            audio.add_gap(ts.saturating_sub(p));
+                        }
+                        last_a = Some(ts);
+                    }
+                }
+                Feed::DupHeader => dup_headers += 1,
+                Feed::DupChunk => dup_chunks += 1,
+            }
+        }
+        jumps += filter.fixer.jumps();
+    }
+
+    // 帧率按「出现最多的帧间隔」算，比直接除以总时长稳：
+    // 录播两头常有一段空白，除下来会把帧率拉低。
+    let fps = |s: &FrameStats| -> f64 {
+        match s.dominant_gap() {
+            Some(g) if g > 0 => 1000.0 / g as f64,
+            _ => 0.0,
+        }
+    };
+    video.frames_per_second = fps(&video);
+    audio.frames_per_second = fps(&audio);
+
+    let need_fix = scan.segments.len() != 1
+        || dup_chunks > 0
+        || dup_headers > 0
+        || jumps > 0
+        || scan.resyncs > 0;
+
+    Ok(AnalyzeReport {
+        input_path: input.display().to_string(),
+        need_fix,
+        // Rust 侧目前不区分「不可修复」，一律报 0；C# 那套分类依赖它的规则集
+        unrepairable: false,
+        ffmpeg_detected,
+        output_file_count: scan.segments.len() as u32,
+        video,
+        audio,
+        issue_other: scan.resyncs,
+        issue_unrepairable: 0,
+        issue_timestamp_jump: jumps,
+        issue_timestamp_offset: 0,
+        issue_decoding_header: dup_headers as u32,
+        issue_repeating_data: dup_chunks as u32,
+    })
+}
+
+fn segment_paths(output: &Path, n: usize) -> Vec<PathBuf> {    if n <= 1 {
         return vec![output.to_path_buf()];
     }
     let stem = output
@@ -737,6 +953,81 @@ mod tests {
             fields.iter().find(|(k, _)| k == "duration").map(|(_, v)| v.clone()),
             Some(Value::Number(report.duration_ms as f64 / 1000.0))
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// analyze 只读一遍，不产出文件；重复包/重复头/切段都要如实报出来
+    #[test]
+    fn analyze_reports_issues_without_writing() {
+        let hdr_a: &[u8] = &[0x17, 0x00, 0x00, 0x00, 0x00, 0xAA];
+        let hdr_audio: &[u8] = &[0xAF, 0x00, 0x12, 0x10];
+        let key: &[u8] = &[0x17, 0x01, 0x00, 0x11, 0x22];
+        let key2: &[u8] = &[0x17, 0x01, 0x00, 0x33, 0x44];
+        let meta = metadata_body(vec![("duration".to_string(), Value::Number(999.0))]);
+
+        let src = build(&[
+            (TAG_SCRIPT, &meta, 0),
+            (TAG_VIDEO, hdr_a, 500_000),
+            (TAG_VIDEO, key, 500_000),
+            (TAG_VIDEO, hdr_a, 500_000),
+            (TAG_VIDEO, key, 500_000),
+            (TAG_VIDEO, key2, 500_033),
+            (TAG_AUDIO, hdr_audio, 500_033),
+            (TAG_AUDIO, &[0xAF, 0x01, 0x01], 500_054),
+        ]);
+
+        let dir = tmpdir("rs_analyze_test");
+        let inp = dir.join("in.flv");
+        std::fs::write(&inp, &src).unwrap();
+
+        let r = analyze_file(&inp).unwrap();
+        assert!(r.need_fix, "有重复数据就必须判需要修复");
+        assert_eq!(r.output_file_count, 1);
+        assert_eq!(r.issue_repeating_data, 1);
+        assert_eq!(r.issue_decoding_header, 1);
+        assert_eq!(r.issue_timestamp_jump, 0);
+        assert_eq!(r.video.frame_count, 3, "重复头与重复包都不计入帧数");
+        assert_eq!(r.audio.frame_count, 2);
+        assert!(!r.ffmpeg_detected);
+
+        // 只分析，目录里除了输入不该多出任何文件
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["in.flv".to_string()], "analyze 不许写盘: {names:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 干净的流不该被误报
+    #[test]
+    fn analyze_clean_stream_needs_no_fix() {
+        let hdr_a: &[u8] = &[0x17, 0x00, 0x00, 0x00, 0x00, 0xAA];
+        let key: &[u8] = &[0x17, 0x01, 0x00, 0x11, 0x22];
+        let meta = metadata_body(vec![("encoder".to_string(), Value::String("Lavf60.16.100".into()))]);
+
+        let src = build(&[
+            (TAG_SCRIPT, &meta, 0),
+            (TAG_VIDEO, hdr_a, 0),
+            (TAG_VIDEO, key, 33),
+            (TAG_VIDEO, key, 66),
+            (TAG_AUDIO, &[0xAF, 0x01, 0x01], 0),
+            (TAG_AUDIO, &[0xAF, 0x01, 0x02], 21),
+            (TAG_AUDIO, &[0xAF, 0x01, 0x03], 42),
+        ]);
+
+        let dir = tmpdir("rs_analyze_clean");
+        let inp = dir.join("in.flv");
+        std::fs::write(&inp, &src).unwrap();
+
+        let r = analyze_file(&inp).unwrap();
+        assert!(!r.need_fix, "干净流不该报需要修复");
+        assert_eq!(r.output_file_count, 1);
+        assert_eq!(r.video.frame_count, 3);
+        assert_eq!(r.audio.frame_count, 3);
+        assert!(r.ffmpeg_detected, "encoder 带 Lavf 就该认出来");
+        assert!((r.video.frames_per_second - 1000.0 / 33.0).abs() < 0.01);
         std::fs::remove_dir_all(&dir).ok();
     }
 

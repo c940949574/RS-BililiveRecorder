@@ -435,3 +435,33 @@ pub(crate) fn cli_autofix(input: PathBuf, output: Option<PathBuf>) {
         }
     }
 }
+
+/// 只分析不修复：`analyze <input.flv> [--json] [--json-indented]`
+///
+/// 与 `autofix` 走同一套判定（见 `autofix::analyze_file`），
+/// 区别只是不写任何文件、把结论打成报告。
+pub(crate) fn cli_analyze(input: PathBuf, json: bool, indent: bool) {
+    if !input.is_file() {
+        eprintln!("找不到输入文件: {}", input.display());
+        std::process::exit(2);
+    }
+    match autofix::analyze_file(&input) {
+        Ok(r) => {
+            if json || indent {
+                let v = r.to_json();
+                let s = if indent {
+                    serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                } else {
+                    v.to_string()
+                };
+                println!("{s}");
+            } else {
+                print!("{}", r.summary());
+            }
+        }
+        Err(e) => {
+            eprintln!("分析失败: {e}");
+            std::process::exit(1);
+        }
+    }
+}

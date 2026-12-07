@@ -18,7 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use cli::{cli_autofix, cli_bili, cli_danmaku, cli_hls, cli_pull, pad, truncate};
+use cli::{cli_analyze, cli_autofix, cli_bili, cli_danmaku, cli_hls, cli_pull, pad, truncate};
 use httpc::probe;
 
 mod amf;
@@ -371,6 +371,18 @@ fn main() {
             std::process::exit(2);
         };
         cli_autofix(input, args.get(2).map(PathBuf::from));
+        return;
+    }
+
+    // 只分析不修复：rs-rec-core.exe analyze <input.flv> [--json | --json-indented]
+    if args.first().map(|s| s.as_str()) == Some("analyze") {
+        let Some(input) = args.get(1).map(PathBuf::from) else {
+            eprintln!("用法: rs-rec-core analyze <input.flv> [--json | --json-indented]");
+            std::process::exit(2);
+        };
+        let json = args.iter().any(|a| a == "--json");
+        let indent = args.iter().any(|a| a == "--json-indented");
+        cli_analyze(input, json, indent);
         return;
     }
 
