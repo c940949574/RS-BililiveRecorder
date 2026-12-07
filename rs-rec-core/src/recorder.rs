@@ -175,17 +175,44 @@ pub fn spawn(core: Arc<Mutex<App>>) {
             // 语义跟官方 DoesTitleAllowRecord 一致——是「命中就不录」，不是白名单。
             // 官方那边要 0.5 秒超时保护（.NET 正则可能回溯爆炸），Rust 的 regex 是
             // 线性时间，不需要这层护栏。
-            let title_filters = compile_title_filters(
-                app.cfg
-                    .overridden("optionalTitleFilterPatterns")
-                    .and_then(|v| v.as_str()),
-            );
+            //
+            // 房间可以有自己的黑名单：房间级显式设了就用房间的，否则继承全局。
+            // 先把每个房间的有效文本取出来，避免后面 iter_mut 时和 app.cfg 抢借用。
+            let global_pattern = app
+                .cfg
+                .overridden("optionalTitleFilterPatterns")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let per_room: Vec<(i64, Option<String>)> = app
+                .rooms
+                .iter()
+                .map(|r| {
+                    let own = r
+                        .cfg
+                        .get("optionalTitleFilterPatterns")
+                        .filter(|n| {
+                            n.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false)
+                        })
+                        .and_then(|n| n.get("value"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    (r.room_id, own.or_else(|| global_pattern.clone()))
+                })
+                .collect();
+            // 同一份文本在一轮里只编译一次
+            let mut filter_cache: std::collections::HashMap<
+                Option<String>,
+                Vec<regex::Regex>,
+            > = std::collections::HashMap::new();
 
             let mut to_start: Vec<i64> = Vec::new();
             let mut stopped: Vec<i64> = Vec::new();
             let mut block_notes: Vec<(i64, bool, String)> = Vec::new();
-            for r in app.rooms.iter_mut() {
-                let blocked = title_blocked(&title_filters, r.live_title.as_deref());
+            for (r, (_, pat)) in app.rooms.iter_mut().zip(per_room.iter()) {
+                let filters = filter_cache
+                    .entry(pat.clone())
+                    .or_insert_with(|| compile_title_filters(pat.as_deref()));
+                let blocked = title_blocked(filters, r.live_title.as_deref());
                 if blocked != r.title_blocked {
                     r.title_blocked = blocked;
                     block_notes.push((
@@ -240,10 +267,39 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
     // 连续失败轮数，用来算重连退避
     let mut fail_streak: u32 = 0;
 
-    // 弹幕配置在会话开始时定下来（中途改配置不追溯，跟录制质量一致）
+    // 弹幕配置在会话开始时定下来（中途改配置不追溯，跟录制质量一致）。
+    // 房间级 optionalRecordDanmaku* 优先，没设就继承全局——否则某个房间单独关掉弹幕也关不掉。
     let dm_cfg = {
         let app = core.lock().unwrap();
-        app.dm_cfg.clone()
+        let mut c = app.dm_cfg.clone();
+        if let Some(v) = app.eff_overridden(room_id, "recordDanmaku").and_then(|v| v.as_bool()) {
+            c.enabled = v;
+        }
+        if let Some(v) = app
+            .eff_overridden(room_id, "recordDanmakuSuperChat")
+            .and_then(|v| v.as_bool())
+        {
+            c.super_chat = v;
+        }
+        if let Some(v) = app
+            .eff_overridden(room_id, "recordDanmakuGift")
+            .and_then(|v| v.as_bool())
+        {
+            c.gift = v;
+        }
+        if let Some(v) = app
+            .eff_overridden(room_id, "recordDanmakuGuard")
+            .and_then(|v| v.as_bool())
+        {
+            c.guard = v;
+        }
+        if let Some(v) = app
+            .eff_overridden(room_id, "recordDanmakuRaw")
+            .and_then(|v| v.as_bool())
+        {
+            c.raw = v;
+        }
+        c
     };
     let mut dm: Option<crate::dmlog::DmSession> = None;
 
@@ -320,14 +376,13 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             }
         }
 
-        // 画质偏好只认用户显式设置过的值：默认串是官方那行 avc10000,hevc10000，
+        // 画质偏好只认用户显式设置过的值（房间级优先）：默认串是官方那行 avc10000,hevc10000，
         // 照它回落会改变所有人的选流行为（原生逻辑是“qn 最高就行”）。
         let wanted = {
             let app = core.lock().unwrap();
-            app.cfg
-                .overridden("optionalRecordingQuality")
-                .and_then(|v| v.as_str())
-                .map(bili::parse_allowed_qn)
+            app.eff_overridden(room_id, "recordingQuality")
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .map(|s| bili::parse_allowed_qn(&s))
                 .unwrap_or_default()
         };
 
@@ -383,17 +438,43 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 None => (room_id.to_string(), String::new(), String::new(), String::new()),
             };
             // recordMode: 0 标准、1 原始数据（官方只有这两个值）
-            let raw = app.cfg.i64_opt("recordMode") == 1;
+            let raw = app.eff_i64(room_id, "recordMode") == 1;
             // 模板只认「用户显式设置」的值：默认表里那行是官方的，照它走会把现有目录结构改掉
             let tpl = app
-                .cfg
-                .overridden("optionalFileNameRecordTemplate")
-                .and_then(|v| v.as_str())
+                .eff_overridden(room_id, "fileNameRecordTemplate")
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_default()
-                .to_string();
-            (a, t, ar, app.cutting, tpl, raw, cv, app.cfg.bool_opt("saveStreamCover"))
+                .unwrap_or_default();
+            (
+                a,
+                t,
+                ar,
+                app.eff_limits(room_id),
+                tpl,
+                raw,
+                cv,
+                app.eff_bool(room_id, "saveStreamCover"),
+            )
         };
+
+        // 房间级配置到底生效了没有，开录那一刻写一条：出问题时第一眼看这里
+        {
+            let mut app = core.lock().unwrap();
+            let qn = app
+                .eff_overridden(room_id, "recordingQuality")
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "未指定（qn 最高）".to_string());
+            let msg = format!(
+                "房间 {} 生效配置：分段 {}｜画质 {}｜recordMode {}｜封面 {}",
+                room_id,
+                crate::describe_limits(&limits),
+                qn,
+                if raw_mode { "原始数据" } else { "标准" },
+                if save_cover { "开" } else { "关" }
+            );
+            app.log("Info", msg);
+        }
 
         // 3) 录制。分段全部发生在 record_session 内部——连接不断，只换文件
         let mut seg_idx = 0u32;
@@ -601,11 +682,11 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             bili::NetCfg::from_store(&app.cfg).stream_client(Duration::from_millis(ms))
         };
 
-        // 标题切段：配置是 global 的 cuttingByTitle，默认关。
+        // 标题切段：cuttingByTitle，默认关，房间级可覆盖。
         // FLV 与 HLS 两条路径共用，切点分别落在 FLV 关键帧 / HLS 关键帧分片上。
         let cut_by_title = {
             let app = core.lock().unwrap();
-            app.cfg.bool_opt("cuttingByTitle")
+            app.eff_bool(room_id, "cuttingByTitle")
         };
         let core_title = core.clone();
         let title_of = move || {
@@ -634,7 +715,7 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             // 关掉就完全保留源站元数据。HLS 是 fMP4 分片，没有 FLV 那套 script tag。
             let meta_info = {
                 let app = core.lock().unwrap();
-                if app.cfg.bool_opt("flvWriteMetadata") {
+                if app.eff_bool(room_id, "flvWriteMetadata") {
                     let room = app.rooms.iter().find(|r| r.room_id == room_id);
                     let host = play
                         .url
@@ -654,13 +735,13 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                     None
                 }
             };
-            // 两个 FLV 切段开关（官方 flvProcessor* 键），默认都关：
+            // 两个 FLV 切段开关（官方 flvProcessor* 键），默认都关，房间级可覆盖：
             // 关着就是「只在序列头真的换了才切」，与之前的实测行为一致。
             let (split_on_script_tag, disable_split_on_annexb) = {
                 let app = core.lock().unwrap();
                 (
-                    app.cfg.bool_opt("flvProcessorSplitOnScriptTag"),
-                    app.cfg.bool_opt("flvProcessorDisableSplitOnH264AnnexB"),
+                    app.eff_bool(room_id, "flvProcessorSplitOnScriptTag"),
+                    app.eff_bool(room_id, "flvProcessorDisableSplitOnH264AnnexB"),
                 )
             };
             crate::session::record_session(

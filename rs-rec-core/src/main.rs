@@ -121,29 +121,10 @@ pub struct LogEntry {
 // 运行时状态
 // ---------------------------------------------------------------------------
 
-/// config.json 里每个房间长这样：{"RoomId":{"HasValue":true,"Value":4493658},"AutoRecord":{...}}
-#[derive(Debug, Deserialize)]
-struct RawRoom {
-    #[serde(rename = "RoomId")]
-    room_id: RawOptional,
-    #[serde(rename = "AutoRecord", default)]
-    auto_record: Option<RawOptional>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct RawOptional {
-    #[serde(rename = "HasValue", default)]
-    has_value: bool,
-    #[serde(rename = "Value", default)]
-    value: serde_json::Value,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct RawConfig {
-    /// global 段交给 ConfigStore 解析（要处理 camelCase/PascalCase 两套键名）
-    #[serde(default)]
-    rooms: Vec<RawRoom>,
-}
+// config.json 里每个房间长这样：
+// {"RoomId":{"HasValue":true,"Value":4493658},"AutoRecord":{...},"CuttingNumber":{...}}
+// 除 RoomId / AutoRecord 之外都算房间级覆盖，由 load_rooms 直接遍历原始 JSON 收集，
+// 不再用固定结构体——固定结构会静默丢掉没写进结构体的字段。
 
 pub(crate) struct RoomState {
     pub room_id: i64,
@@ -267,8 +248,34 @@ impl App {
         }
     }
 
-    fn rooms_json(&self) -> Vec<Room> {
-        self.rooms
+    /// 某个房间的配置表（没有这个房间就给 None，等于纯全局）。
+    fn room_cfg(&self, room_id: i64) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        self.rooms.iter().find(|r| r.room_id == room_id).map(|r| &r.cfg)
+    }
+
+    /// 房间级覆盖 → 全局覆盖 → 默认表。key 用 camelCase（和 `/api/config/default` 一致）。
+    pub(crate) fn eff_bool(&self, room_id: i64, key: &str) -> bool {
+        self.cfg
+            .with_room(self.room_cfg(room_id), key, |v| v.as_bool(), false)
+    }
+
+    pub(crate) fn eff_i64(&self, room_id: i64, key: &str) -> i64 {
+        self.cfg
+            .with_room(self.room_cfg(room_id), key, |v| v.as_i64(), 0)
+    }
+
+    /// 只认显式覆盖（房间 → 全局），不回落默认表。
+    /// 给「默认值不能无脑用」的字段：文件名模板、画质偏好、标题过滤。
+    pub(crate) fn eff_overridden(&self, room_id: i64, key: &str) -> Option<serde_json::Value> {
+        self.cfg.overridden_for(self.room_cfg(room_id), key)
+    }
+
+    /// 分段阈值（房间级可覆盖时长/大小）
+    pub(crate) fn eff_limits(&self, room_id: i64) -> crate::session::Limits {
+        self.cfg.cutting_limits_for(self.room_cfg(room_id))
+    }
+
+    fn rooms_json(&self) -> Vec<Room> {        self.rooms
             .iter()
             .map(|r| {
                 let session = r.rec_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
@@ -589,7 +596,7 @@ fn dm_cfg_from(store: &crate::config_api::ConfigStore) -> crate::dmlog::DmCfg {
     }
 }
 
-fn describe_limits(l: &crate::session::Limits) -> String {
+pub(crate) fn describe_limits(l: &crate::session::Limits) -> String {
     let secs = l.max_secs.map(|s| {
         let s = s as u64;
         if s % 60 == 0 {
@@ -612,22 +619,47 @@ fn describe_limits(l: &crate::session::Limits) -> String {
 fn load_rooms(path: &Path) -> Result<(Vec<RoomState>, crate::config_api::ConfigStore), String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let root: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let cfg: RawConfig = serde_json::from_str(&text).map_err(|e| e.to_string())?;
 
     // 分段策略统一由 ConfigStore 算：CuttingMode 0=禁用 1=按时间(分钟) 2=按大小(MiB)
     let store = crate::config_api::ConfigStore::from_root(&root);
 
+    // 房间条目：RoomId / AutoRecord 是核心字段，其余 `{"HasValue","Value"}` 全是
+    // 房间级覆盖（对应 C# 的 RoomConfig 继承 GlobalConfig），必须原样收进 room.cfg，
+    // 否则重启之后「给这个房间单独设的画质/分段/弹幕」全丢回全局值。
     let mut out = Vec::new();
-    for r in cfg.rooms {
-        if !r.room_id.has_value {
-            continue;
+    if let Some(arr) = root.get("rooms").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(obj) = item.as_object() else { continue };
+            let Some(rid) = obj.get("RoomId") else { continue };
+            if !rid.get("HasValue").and_then(|b| b.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let Some(id) = rid.get("Value").and_then(|v| v.as_i64()) else { continue };
+            let auto_record = obj
+                .get("AutoRecord")
+                .map(|n| {
+                    n.get("HasValue").and_then(|b| b.as_bool()).unwrap_or(false)
+                        && n.get("Value").and_then(|v| v.as_bool()).unwrap_or(false)
+                })
+                .unwrap_or(false);
+
+            let mut room = RoomState::new(id, auto_record);
+            for (k, v) in obj {
+                if k == "RoomId" || k == "AutoRecord" {
+                    continue;
+                }
+                if !v.is_object() {
+                    continue;
+                }
+                let has_value = v.get("HasValue").and_then(|b| b.as_bool()).unwrap_or(false);
+                let value = v.get("Value").cloned().unwrap_or(serde_json::Value::Null);
+                room.cfg.insert(
+                    crate::config_api::file_key_to_api(k),
+                    serde_json::json!({ "hasValue": has_value, "value": value }),
+                );
+            }
+            out.push(room);
         }
-        let Some(id) = r.room_id.value.as_i64() else { continue };
-        let auto_record = r
-            .auto_record
-            .map(|a| a.has_value && a.value.as_bool().unwrap_or(false))
-            .unwrap_or(false);
-        out.push(RoomState::new(id, auto_record));
     }
     Ok((out, store))
 }
@@ -812,7 +844,11 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                     app.log("Info", format!("添加房间 {}", b.room_id));
                     // 立刻落盘：只改内存的话，GUI 重启后房间就没了
                     let path = app.config_path.clone();
-                    let list = app.rooms.iter().map(|r| (r.room_id, r.auto_record)).collect::<Vec<_>>();
+                    let list = app
+                    .rooms
+                    .iter()
+                    .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
+                    .collect::<Vec<_>>();
                     if let Err(e) = crate::config_api::save_rooms(&path, &list) {
                         app.log("Warn", format!("房间列表写回失败：{}", e));
                     }
@@ -828,7 +864,11 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             app.rooms.retain(|r| r.room_id != id && r.room_id.to_string() != *key);
             app.log("Info", format!("删除房间 {}", key));
             let path = app.config_path.clone();
-            let list = app.rooms.iter().map(|r| (r.room_id, r.auto_record)).collect::<Vec<_>>();
+            let list = app
+                    .rooms
+                    .iter()
+                    .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
+                    .collect::<Vec<_>>();
             if let Err(e) = crate::config_api::save_rooms(&path, &list) {
                 app.log("Warn", format!("房间列表写回失败：{}", e));
             }
@@ -849,6 +889,7 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             let mut app = state.lock().unwrap();
             let mut resp = serde_json::json!({});
             let mut found = false;
+            let mut unknown: Vec<String> = Vec::new();
             if let Some(room) = app.rooms.iter_mut().find(|r| r.room_id.to_string() == *key) {
                 found = true;
                 if let Some(obj) = patch.as_object() {
@@ -863,6 +904,16 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                     }
                     for (k, v) in obj {
                         if k.starts_with("optional") {
+                            // 只收默认表里真有的键。否则 GUI 传个拼错的键名会被原样写进
+                            // config.json，C# 读不懂、Rust 也不会用，纯垃圾数据。
+                            let base = crate::config_api::strip_optional_camel(k);
+                            let known = crate::config_api::defaults()
+                                .get(&base)
+                                .is_some();
+                            if !known {
+                                unknown.push(k.clone());
+                                continue;
+                            }
                             let has_value =
                                 v.get("hasValue").and_then(|x| x.as_bool()).unwrap_or(false);
                             let value = v.get("value").cloned().unwrap_or(serde_json::Value::Null);
@@ -875,11 +926,18 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                 }
                 resp = room.config_json();
             }
+            for k in &unknown {
+                app.log("Warn", format!("房间 {} 收到未知配置键 {}，已忽略", key, k));
+            }
             app.log("Info", format!("房间 {} 配置已更新", key));
             if found {
                 // autoRecord 变了要落盘，否则重启后开关状态回退
                 let path = app.config_path.clone();
-                let list = app.rooms.iter().map(|r| (r.room_id, r.auto_record)).collect::<Vec<_>>();
+                let list = app
+                    .rooms
+                    .iter()
+                    .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
+                    .collect::<Vec<_>>();
                 if let Err(e) = crate::config_api::save_rooms(&path, &list) {
                     app.log("Warn", format!("房间列表写回失败：{}", e));
                 }
@@ -908,7 +966,11 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             app.log("Info", format!("房间 {} 执行 {}", key, action));
             // 启停会改 auto_record，跟着落盘
             let path = app.config_path.clone();
-            let list = app.rooms.iter().map(|r| (r.room_id, r.auto_record)).collect::<Vec<_>>();
+            let list = app
+                    .rooms
+                    .iter()
+                    .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
+                    .collect::<Vec<_>>();
             if let Err(e) = crate::config_api::save_rooms(&path, &list) {
                 app.log("Warn", format!("房间列表写回失败：{}", e));
             }
@@ -1051,3 +1113,156 @@ fn json<T: Serialize>(v: &T) -> String {
 // 探针：问一个正在跑的核心"你现在什么样"，只读，不改变任何东西
 // ---------------------------------------------------------------------------
 
+
+#[cfg(test)]
+mod eff_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// 造一个只有两个房间、不启任何后台线程的 App
+    fn app_with(global: serde_json::Value, room_patch: serde_json::Value) -> App {
+        let mut store = crate::config_api::ConfigStore::new();
+        store.patch(&global);
+        let mut r1 = RoomState::new(111, true);
+        if let Some(o) = room_patch.as_object() {
+            for (k, v) in o {
+                r1.cfg.insert(k.clone(), v.clone());
+            }
+        }
+        App {
+            workdir: PathBuf::new(),
+            rooms: vec![r1, RoomState::new(222, true)],
+            cutting: crate::session::Limits::default(),
+            dm_cfg: crate::dmlog::DmCfg::default(),
+            webhook: crate::webhook::Webhook::new("", "", Arc::new(|_| {})),
+            postproc: crate::postproc::PostProc::new("", Arc::new(|_| {})),
+            cfg: store,
+            config_path: PathBuf::new(),
+            logs: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// 房间 111 设 5 分钟、房间 222 不设：两个房间的阈值必须不同
+    #[test]
+    fn app_limits_follow_room() {
+        let app = app_with(
+            serde_json::json!({
+                "optionalCuttingMode": { "hasValue": true, "value": 1 },
+                "optionalCuttingNumber": { "hasValue": true, "value": 100 }
+            }),
+            serde_json::json!({ "optionalCuttingNumber": { "hasValue": true, "value": 5 } }),
+        );
+        assert_eq!(app.eff_limits(111).max_secs, Some(300.0), "房间 111 按 5 分钟");
+        assert_eq!(app.eff_limits(222).max_secs, Some(6000.0), "房间 222 继承全局 100 分钟");
+        assert_eq!(app.eff_limits(999).max_secs, Some(6000.0), "不存在的房间走全局");
+    }
+
+    /// bool / 显式覆盖两条路径都要按房间分叉
+    #[test]
+    fn app_bool_and_override_follow_room() {
+        let app = app_with(
+            serde_json::json!({
+                "optionalSaveStreamCover": { "hasValue": true, "value": false },
+                "optionalRecordingQuality": { "hasValue": true, "value": "avc4000" }
+            }),
+            serde_json::json!({
+                "optionalSaveStreamCover": { "hasValue": true, "value": true },
+                "optionalRecordingQuality": { "hasValue": true, "value": "hevc8000" }
+            }),
+        );
+        assert!(app.eff_bool(111, "saveStreamCover"), "房间 111 开了封面");
+        assert!(!app.eff_bool(222, "saveStreamCover"), "房间 222 继承全局的关");
+
+        let q = |id: i64| {
+            app.eff_overridden(id, "recordingQuality")
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+        };
+        assert_eq!(q(111), Some("hevc8000".to_string()));
+        assert_eq!(q(222), Some("avc4000".to_string()));
+    }
+
+    /// 关掉单房间的弹幕：全局开、房间关
+    #[test]
+    fn app_danmaku_can_be_disabled_per_room() {
+        let app = app_with(
+            serde_json::json!({ "optionalRecordDanmaku": { "hasValue": true, "value": true } }),
+            serde_json::json!({ "optionalRecordDanmaku": { "hasValue": true, "value": false } }),
+        );
+        assert_eq!(
+            app.eff_bool(111, "recordDanmaku"),
+            false,
+            "房间 111 显式关了弹幕，不能被全局的 true 盖回来"
+        );
+        assert!(app.eff_bool(222, "recordDanmaku"), "房间 222 继承全局开着");
+    }
+
+    /// 房间级配置必须能落盘再读回来。
+    ///
+    /// 这一条专门防「设了房间级画质/分段，重启之后悄悄变回全局值」：
+    /// 之前 save_rooms 只写 RoomId/AutoRecord，生产配置里四个房间确实只剩这两个键。
+    #[test]
+    fn room_config_survives_save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("rs_roompersist_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"version":"3","global":{"optionalCuttingNumber":{"hasValue":false,"value":0}},"rooms":[]}"#,
+        )
+        .unwrap();
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("optionalCuttingNumber".into(), serde_json::json!({ "hasValue": true, "value": 5 }));
+        cfg.insert("optionalRecordMode".into(), serde_json::json!({ "hasValue": true, "value": 1 }));
+        cfg.insert(
+            "optionalRecordingQuality".into(),
+            serde_json::json!({ "hasValue": true, "value": "hevc8000" }),
+        );
+        cfg.insert(
+            "optionalFileNameRecordTemplate".into(),
+            serde_json::json!({ "hasValue": false, "value": "{{roomId}}" }),
+        );
+        let rooms = vec![(4493658i64, true, cfg)];
+        crate::config_api::save_rooms(&path, &rooms).unwrap();
+
+        // 落盘形态必须是 C# 的平铺 PascalCase，不能漏出 Api 的 optionalXxx 前缀
+        let text = std::fs::read_to_string(&path).unwrap();
+        let disk: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let room_txt = serde_json::to_string(&disk["rooms"]).unwrap();
+        assert!(room_txt.contains("\"CuttingNumber\""), "应写 PascalCase 键: {room_txt}");
+        assert!(room_txt.contains("\"RoomId\""), "RoomId 必须保留: {room_txt}");
+        assert!(!room_txt.contains("optional"), "不该出现 API 键名: {room_txt}");
+        assert!(
+            disk["global"]["optionalCuttingNumber"].is_object(),
+            "写 rooms 不应改动 global 段"
+        );
+
+        let (loaded, store) = super::load_rooms(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].room_id, 4493658);
+        assert!(loaded[0].auto_record);
+        let get = |k: &str| loaded[0].cfg.get(k).cloned().unwrap_or(serde_json::Value::Null);
+        assert_eq!(get("optionalCuttingNumber")["value"].as_i64(), Some(5), "分段值要读回来");
+        assert_eq!(get("optionalRecordMode")["value"].as_i64(), Some(1), "recordMode 要读回来");
+        assert_eq!(
+            get("optionalRecordingQuality")["value"].as_str(),
+            Some("hevc8000"),
+            "画质要读回来"
+        );
+        let tpl = get("optionalFileNameRecordTemplate");
+        assert_eq!(tpl["hasValue"].as_bool(), Some(false), "HasValue=false 也要保住");
+        assert_eq!(tpl["value"].as_str(), Some("{{roomId}}"), "值即使没启用也不能丢");
+
+        // 读回来的房间配置必须真的参与取值，而不是躺在 Map 里
+        let mut store2 = store;
+        store2.patch(&serde_json::json!({
+            "optionalCuttingMode": { "hasValue": true, "value": 1 },
+            "optionalCuttingNumber": { "hasValue": true, "value": 100 }
+        }));
+        let lim = store2.cutting_limits_for(Some(&loaded[0].cfg));
+        assert_eq!(lim.max_secs, Some(300.0), "读回来的 5 分钟要生效，不是全局 100 分钟");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -72,6 +72,30 @@ fn upper_first(s: &str) -> String {
     }
 }
 
+/// `optionalCuttingMode` → `cuttingMode`（默认表的键形态）
+pub fn strip_optional_camel(api_key: &str) -> String {
+    let s = api_key.strip_prefix("optional").unwrap_or(api_key);
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_lowercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// 从「房间级配置表」里读一个覆盖值。形态与全局一致：`{hasValue, value}`。
+fn overridden_in<'a>(m: &'a Map<String, Value>, api_key: &str) -> Option<&'a Value> {
+    let node = m.get(api_key)?;
+    if !node.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    let v = node.get("value")?;
+    if v.is_null() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
 /// 全局配置的容器，内部统一存 API 形态
 #[derive(Debug, Default, Clone)]
 pub struct ConfigStore {
@@ -178,6 +202,35 @@ impl ConfigStore {
         d.get(api_key).and_then(&pick).unwrap_or(fallback)
     }
 
+    /// 房间级覆盖 → 全局覆盖 → 默认表。
+    ///
+    /// `room` 是 `RoomState.cfg`（`optionalXxx -> {hasValue, value}`）。
+    /// C# 的 `RoomConfig` 是 `GlobalConfig` 的子级：房间没填（`hasValue=false`）就继承全局。
+    /// 少了这一层，GUI 里给单个房间设的值等于没设——界面显示 1080p，实际按全局跑。
+    pub fn with_room<T>(
+        &self,
+        room: Option<&Map<String, Value>>,
+        api_key: &str,
+        pick: impl Fn(&Value) -> Option<T>,
+        fallback: T,
+    ) -> T {
+        let opt_key = file_key_to_api(&upper_first(api_key));
+        if let Some(v) = room.and_then(|m| overridden_in(m, &opt_key)).and_then(&pick) {
+            return v;
+        }
+        self.with_default(api_key, pick, fallback)
+    }
+
+    /// 只认「显式覆盖」的取值（房间 → 全局，不含默认表）。
+    /// 给那些「默认值语义特殊、不能无脑回落到官方默认」的字段用，比如文件名模板与画质偏好。
+    pub fn overridden_for(&self, room: Option<&Map<String, Value>>, api_key: &str) -> Option<Value> {
+        let opt_key = file_key_to_api(&upper_first(api_key));
+        if let Some(v) = room.and_then(|m| overridden_in(m, &opt_key)) {
+            return Some(v.clone());
+        }
+        self.overridden(&opt_key).cloned()
+    }
+
     pub fn bool_opt(&self, api_key: &str) -> bool {
         self.with_default(api_key, |v| v.as_bool(), false)
     }
@@ -190,18 +243,27 @@ impl ConfigStore {
         self.with_default(api_key, |v| v.as_str().map(|s| s.to_string()), String::new())
     }
 
-    /// 分段策略：覆盖值优先，否则回落到默认表
+    /// 分段策略：房间覆盖 → 全局覆盖 → 默认表
     pub fn cutting_limits(&self) -> crate::session::Limits {
+        self.cutting_limits_for(None)
+    }
+
+    /// 分段策略（含房间级覆盖）。每个房间可以有自己的时长/大小上限。
+    pub fn cutting_limits_for(
+        &self,
+        room: Option<&Map<String, Value>>,
+    ) -> crate::session::Limits {
         let d = defaults();
-        let mode = self
-            .overridden("optionalCuttingMode")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(|| d.get("cuttingMode").and_then(|v| v.as_i64()).unwrap_or(0));
-        let number = self
-            .overridden("optionalCuttingNumber")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(|| d.get("cuttingNumber").and_then(|v| v.as_i64()).unwrap_or(100))
-            .max(1) as u64;
+        let pick = |key: &str, dflt: i64| -> i64 {
+            if let Some(v) = room.and_then(|m| overridden_in(m, key)).and_then(|v| v.as_i64()) {
+                return v;
+            }
+            self.overridden(key)
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| d.get(strip_optional_camel(key)).and_then(|v| v.as_i64()).unwrap_or(dflt))
+        };
+        let mode = pick("optionalCuttingMode", 0);
+        let number = pick("optionalCuttingNumber", 100).max(1) as u64;
         match mode {
             1 => crate::session::Limits {
                 max_secs: Some((number * 60) as f64),
@@ -237,12 +299,16 @@ impl ConfigStore {
     }
 }
 
-/// 把房间列表写回 config.json 的 rooms 段，global 段保持文件里原样。
+/// 把房间列表连同各自的配置覆盖写回 config.json 的 rooms 段。
 ///
-/// 房间条目沿用 C# 的形态：`{"RoomId": {...}, "AutoRecord": {...}}`。
-/// 不加这一步的话，GUI 里加房间/删房间只改内存，重启就丢——界面上一切正常，
-/// 只有重启才暴露，属于最难发现的那类洞。
-pub fn save_rooms(path: &Path, rooms: &[(i64, bool)]) -> Result<(), String> {
+/// 房间条目沿用 C# 的形态：`{"RoomId": {...}, "AutoRecord": {...}}`，
+/// 房间级覆盖平铺成 `{"CuttingNumber": {"HasValue":..,"Value":..}}`。
+/// 不带覆盖一起写，GUI 里给单个房间设的东西重启就没了——只改内存看起来一切正常，
+/// 属于最难发现的那类洞。
+pub fn save_rooms(
+    path: &Path,
+    rooms: &[(i64, bool, Map<String, Value>)],
+) -> Result<(), String> {
     let mut root: Value = std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -252,11 +318,17 @@ pub fn save_rooms(path: &Path, rooms: &[(i64, bool)]) -> Result<(), String> {
     }
     let arr: Vec<Value> = rooms
         .iter()
-        .map(|(id, auto)| {
-            json!({
-                "RoomId": { "HasValue": true, "Value": id },
-                "AutoRecord": { "HasValue": true, "Value": auto }
-            })
+        .map(|(id, auto, cfg)| {
+            let mut o = Map::new();
+            o.insert("RoomId".into(), json!({ "HasValue": true, "Value": id }));
+            o.insert("AutoRecord".into(), json!({ "HasValue": true, "Value": auto }));
+            for (api_key, node) in cfg {
+                let Some(file_key) = api_key_to_file(api_key) else { continue };
+                let has_value = node.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false);
+                let value = node.get("value").cloned().unwrap_or(Value::Null);
+                o.insert(file_key, json!({ "HasValue": has_value, "Value": value }));
+            }
+            Value::Object(o)
         })
         .collect();
     root["rooms"] = Value::Array(arr);
@@ -294,9 +366,111 @@ mod tests {
         assert_eq!(s.cutting_limits().max_secs, Some(39.0 * 60.0));
     }
 
+    /// 三层优先级：房间覆盖 > 全局覆盖 > 默认表
     #[test]
-    fn patch_then_view() {
+    fn room_value_overrides_global_and_falls_back() {
         let mut s = ConfigStore::new();
+        s.patch(&json!({ "optionalSaveStreamCover": { "hasValue": true, "value": false } }));
+
+        // 房间显式 true：压过全局的 false
+        let mut room = Map::new();
+        room.insert(
+            "optionalSaveStreamCover".into(),
+            json!({ "hasValue": true, "value": true }),
+        );
+        assert!(s.with_room(Some(&room), "saveStreamCover", |v| v.as_bool(), false));
+
+        // 房间没这一项：继承全局 false
+        let empty = Map::new();
+        assert!(!s.with_room(Some(&empty), "saveStreamCover", |v| v.as_bool(), false));
+
+        // 房间写了 hasValue=false：等同没填，仍继承全局
+        let mut off = Map::new();
+        off.insert(
+            "optionalSaveStreamCover".into(),
+            json!({ "hasValue": false, "value": true }),
+        );
+        assert!(!s.with_room(Some(&off), "saveStreamCover", |v| v.as_bool(), false));
+
+        // 全局没覆盖：回落到默认表（saveStreamCover 默认 false）
+        let fresh = ConfigStore::new();
+        assert!(!fresh.with_room(None, "saveStreamCover", |v| v.as_bool(), false));
+        // 默认表里 recordDanmakuSuperChat 是 true
+        assert!(fresh.with_room(None, "recordDanmakuSuperChat", |v| v.as_bool(), false));
+    }
+
+    /// 分段阈值必须按房间算：房间 A 设 5 分钟，房间 B 走全局 100 分钟
+    #[test]
+    fn cutting_limits_respect_room() {
+        let mut s = ConfigStore::new();
+        s.patch(&json!({
+            "optionalCuttingMode": { "hasValue": true, "value": 1 },
+            "optionalCuttingNumber": { "hasValue": true, "value": 100 }
+        }));
+
+        let mut room = Map::new();
+        room.insert(
+            "optionalCuttingNumber".into(),
+            json!({ "hasValue": true, "value": 5 }),
+        );
+        assert_eq!(
+            s.cutting_limits_for(Some(&room)).max_secs,
+            Some(300.0),
+            "房间 A 应该按 5 分钟切"
+        );
+        assert_eq!(
+            s.cutting_limits_for(None).max_secs,
+            Some(6000.0),
+            "没设房间的应该按全局 100 分钟切"
+        );
+
+        // 房间连模式都改了：按大小 50 MiB
+        let mut room2 = Map::new();
+        room2.insert(
+            "optionalCuttingMode".into(),
+            json!({ "hasValue": true, "value": 2 }),
+        );
+        room2.insert(
+            "optionalCuttingNumber".into(),
+            json!({ "hasValue": true, "value": 50 }),
+        );
+        let l2 = s.cutting_limits_for(Some(&room2));
+        assert_eq!(l2.max_bytes, Some(50 * 1_048_576));
+        assert!(l2.max_secs.is_none());
+    }
+
+    /// overridden_for 只认显式覆盖：默认表里的值不算「用户设过」
+    #[test]
+    fn overridden_for_ignores_defaults() {
+        let mut s = ConfigStore::new();
+        let empty = Map::new();
+        assert!(
+            s.overridden_for(Some(&empty), "recordingQuality").is_none(),
+            "默认表的画质串不能被当成用户设置"
+        );
+
+        let mut room = Map::new();
+        room.insert(
+            "optionalRecordingQuality".into(),
+            json!({ "hasValue": true, "value": "hevc10000" }),
+        );
+        assert_eq!(
+            s.overridden_for(Some(&room), "recordingQuality")
+                .and_then(|v| v.as_str().map(|x| x.to_string())),
+            Some("hevc10000".to_string())
+        );
+
+        // 全局设了、房间没设：拿到全局的
+        s.patch(&json!({ "optionalRecordingQuality": { "hasValue": true, "value": "avc4000" } }));
+        assert_eq!(
+            s.overridden_for(Some(&empty), "recordingQuality")
+                .and_then(|v| v.as_str().map(|x| x.to_string())),
+            Some("avc4000".to_string())
+        );
+    }
+
+    #[test]
+    fn patch_then_view() {        let mut s = ConfigStore::new();
         s.patch(&json!({
             "optionalCuttingMode": { "hasValue": true, "value": 2 },
             "optionalCuttingNumber": { "hasValue": true, "value": 300 },
