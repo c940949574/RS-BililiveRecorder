@@ -156,6 +156,8 @@ pub(crate) struct RoomState {
     pub dm_connected: bool,
     /// 房间级配置覆盖（API 形态的 optionalXxx），当前只有 GUI 读写，录制暂未消费
     pub cfg: serde_json::Map<String, serde_json::Value>,
+    /// 这一轮取流用的 CDN 域名（`/api/room/{id}/ioStats` 的 streamHost）
+    pub stream_host: String,
 }
 
 impl RoomState {
@@ -180,6 +182,7 @@ impl RoomState {
             title_blocked: false,
             dm_connected: false,
             cfg: serde_json::Map::new(),
+            stream_host: String::new(),
         }
     }
 
@@ -799,8 +802,77 @@ fn status_text(code: u16) -> &'static str {
 // 路由
 // ---------------------------------------------------------------------------
 
-fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16, String) {
-    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+/// 当前 Unix 毫秒
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Unix 毫秒 → `2026-12-07T17:20:00+08:00`
+///
+/// C# 的 `DateTimeOffset` 默认就序列化成这个形状，GUI 直接 `new Date(...)` 用。
+/// 这里直接用 `tpl::civil_from_days`：`stamp_from_unix` 是文件名用的两位年份格式
+/// （`261207-173321`），拿它拼 ISO 会得到 `2612-07` 这种废值。
+fn iso_local(ms: u64) -> String {
+    let local = ms / 1000 + 8 * 3600;
+    let days = (local / 86400) as i64;
+    let rem = local % 86400;
+    let (y, m, d) = crate::tpl::civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+08:00",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// 枚举本机处于 Up 状态的网卡（`/api/misc/networkInterfaces`）。
+///
+/// 标准库没有这个能力，引第三方 crate 又要动离线依赖；这里直接问一次 PowerShell，
+/// 形状按 C# 的 `NetworkInterfaceDto` 拼。只有 GUI 打开设置页才调，不在录制热路径上，
+/// 一次进程启动的几百毫秒可以接受。失败就返回空数组——与 C# 的 catch 一致。
+fn list_network_interfaces() -> serde_json::Value {
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+$ips = @(Get-NetIPAddress | Where-Object { $_.AddressFamily -in 'IPv4','IPv6' })
+$out = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
+  $idx = $_.ifIndex
+  $type = switch ($_.InterfaceType) { 6 {'Ethernet'} 71 {'Wireless80211'} 24 {'Loopback'} 131 {'Tunnel'} default {'Unknown'} }
+  [pscustomobject]@{
+    name = $_.Name
+    description = $_.InterfaceDescription
+    networkInterfaceType = $type
+    addresses = @($ips | Where-Object { $_.InterfaceIndex -eq $idx } | ForEach-Object { $_.IPAddress })
+  }
+})
+ConvertTo-Json -InputObject $out -Depth 4 -Compress
+"#;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output();
+    let Ok(o) = out else {
+        return serde_json::json!([]);
+    };
+    let text = String::from_utf8_lossy(&o.stdout);
+    let text = text.trim();
+    if text.is_empty() {
+        return serde_json::json!([]);
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Array(a)) => serde_json::Value::Array(a),
+        // 只有一块网卡时 ConvertTo-Json 给的是对象，统一成数组
+        Ok(v @ serde_json::Value::Object(_)) => serde_json::json!([v]),
+        _ => serde_json::json!([]),
+    }
+}
+
+fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16, String) {    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
 
     match (method, segs.as_slice()) {
         // 字段名对齐 C# 核心（Nerdbank.GitVersioning 的那套）。
@@ -901,6 +973,43 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                 app.log("Warn", format!("房间列表写回失败：{}", e));
             }
             (200, json(&serde_json::json!({})))
+        }
+
+        // 录制 IO 统计：GUI 靠它画速度条，也是判断「到底有没有在写盘」的唯一可靠指标
+        ("GET", ["api", "room", key, "ioStats"]) => {
+            let app = state.lock().unwrap();
+            match app.rooms.iter().find(|r| r.room_id.to_string() == *key) {
+                Some(r) => {
+                    let end = now_ms();
+                    // 起点用本轮录制开始时间；没在录就给零长度区间，
+                    // 免得 GUI 拿到 1970 的时间去画图
+                    let start = match r.rec_started {
+                        Some(t) => end.saturating_sub(t.elapsed().as_millis() as u64),
+                        None => end,
+                    };
+                    let dur = (end - start) as f64;
+                    let secs = (dur / 1000.0).max(0.001);
+                    let stats = IoStats {
+                        stream_host: if r.stream_host.is_empty() {
+                            None
+                        } else {
+                            Some(r.stream_host.clone())
+                        },
+                        start_time: Some(iso_local(start)),
+                        end_time: Some(iso_local(end)),
+                        duration: dur,
+                        network_bytes_downloaded: r.total_bytes as i64,
+                        // 注意：last_mbps 是最近 0.8 秒的瞬时速度，duration 是整轮时长，
+                        // 两者不是同一个窗口——C# 那边是 10 秒滑窗，这里先给瞬时值
+                        network_mbps: r.last_mbps,
+                        disk_write_duration: 0.0,
+                        disk_bytes_written: r.file_size as i64,
+                        disk_mbps: r.file_size as f64 / secs / 1_048_576.0,
+                    };
+                    (200, json(&stats))
+                }
+                None => (404, json(&serde_json::json!({ "error": "room not found", "key": key }))),
+            }
         }
 
         // 房间级配置必须排在通配的 {action} 前面，否则 POST .../config 会被当成动作吃掉
@@ -1015,6 +1124,9 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             let app = state.lock().unwrap();
             (200, json(&app.workdir.to_string_lossy()))
         }
+
+        // 不持锁：这里要起一个 PowerShell 进程，别让几百毫秒的等待卡住录制线程
+        ("GET", ["api", "misc", "networkInterfaces"]) => (200, json(&list_network_interfaces())),
 
         ("GET", ["api", "config", "global"]) => {
             let app = state.lock().unwrap();

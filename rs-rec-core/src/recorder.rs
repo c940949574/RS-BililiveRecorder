@@ -452,6 +452,17 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         {
             // 选流结果写日志：画质配置不生效时，第一时间能看出选到的是哪档
             let mut app = core.lock().unwrap();
+            // 记下这一轮用的 CDN 域名，给 /api/room/{id}/ioStats 的 streamHost。
+            // 只存域名：C# 那边 StreamHost 就是纯域名，带 scheme 显示出来很怪
+            let host_only = play
+                .host
+                .rsplit("://")
+                .next()
+                .unwrap_or(&play.host)
+                .to_string();
+            if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == room_id) {
+                r.stream_host = host_only;
+            }
             app.log(
                 "Info",
                 format!(
