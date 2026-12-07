@@ -45,6 +45,14 @@ const DEFAULT_FPS: f64 = 60.0;
 const MIN_FPS: f64 = 1.0;
 const MAX_FPS: f64 = 120.0;
 const SCAN_EVERY: Duration = Duration::from_secs(2);
+/// 边录边播允许落后的秒数：低于它继续播，超了就跳过去追。
+/// 原来按 4MB 字节判定，在 1.4Mbps 的流上等于 24 秒，在 4K 流上又只有几秒；
+/// 换成秒以后跟码率无关。
+const LIVE_LAG_SECS: f64 = 2.0;
+/// 落后判定单独按 500ms 走：扫盘 2 秒一次太慢，拿它当节流会白送一整拍延迟
+const LAG_CHECK_EVERY: Duration = Duration::from_millis(500);
+/// 没 probe 出码率时的兜底（按 1.6Mbps 估），只影响文件刚建、还读不到时长的那几秒
+const FALLBACK_BPS: f64 = 200_000.0;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -170,6 +178,17 @@ fn is_mp4_file(file: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 落后秒数 = 比「上次追上进度那一刻」多出来的字节 ÷ 码率。
+/// 拆成自由函数是为了能单测，不依赖 Player 的一堆字段。
+fn lag_seconds(len: u64, eof_size: u64, bytes_per_sec: f64) -> f64 {
+    let bps = if bytes_per_sec > 1_000.0 {
+        bytes_per_sec
+    } else {
+        FALLBACK_BPS
+    };
+    len.saturating_sub(eof_size) as f64 / bps
+}
+
 /// 起播位置：文件还在录就跳到末尾前 2 秒跟播，别让用户从这场直播的第 0 秒看起。
 /// 返回 (跳到的秒数, 是否交给 -sseof)。拿不到时长时第二项为 true。
 fn live_start(ffmpeg: &Path, file: &Path) -> (Option<f64>, bool) {
@@ -238,6 +257,11 @@ pub struct Player {
     pending: Option<Vec<u8>>,
     /// 追上写入进度时的文件大小，用来判断又攒了多少新数据
     eof_at_size: u64,
+    /// 每秒多少字节：spawn 时用「文件大小 / 探测到的时长」估出来，
+    /// 把「文件又涨了多少字节」换算成「落后多少秒」。0 表示还没估到。
+    bytes_per_sec: f64,
+    /// 落后判定上次跑的时间（500ms 一次，比 2 秒扫盘勤）
+    last_lag_check: Instant,
     /// 声音通路；没有可用输出设备时为 None，播放继续但无声
     audio: Option<crate::audio::Audio>,
     /// 音量 0..=1，跟着 audio 同步
@@ -301,6 +325,8 @@ impl Player {
             frames: 0,
             pending: None,
             eof_at_size: 0,
+            bytes_per_sec: 0.0,
+            last_lag_check: Instant::now(),
             audio,
             volume: 1.0,
             quality,
@@ -427,6 +453,10 @@ impl Player {
         self.fps = probe_stream_fps(&self.ffmpeg, &file).unwrap_or(DEFAULT_FPS);
         // 记下"这个时长对应多大的文件"，后面文件变长时用它判断还在不在写
         self.dur_ref_size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        // 顺手估一下码率（字节/秒）。文件刚建时 duration 还是 0，这时保留上一次的值
+        if total > 0.5 && self.dur_ref_size > 4096 {
+            self.bytes_per_sec = self.dur_ref_size as f64 / total;
+        }
         self.dur_tick = Instant::now();
         self.dur_calibrated = false;
         if self.follow_live {
@@ -561,7 +591,8 @@ impl Player {
                 self.state = State::Paused;
             }
             State::Paused => {
-                let offset = (self.played - 1.0).max(0.0);
+                // 从暂停位置直接接上；往回倒 1 秒只会让边录边播的延迟多一秒
+                let offset = self.played.max(0.0);
                 self.spawn(offset);
             }
             State::Waiting => {
@@ -607,26 +638,36 @@ impl Player {
             self.last_scan = Instant::now();
             self.refresh_files();
             self.poll_writing();
-            if self.state == State::Waiting {
-                if self.idx + 1 < self.files.len() {
-                    // 切片刚落盘就能接上
-                    self.idx += 1;
-                    self.spawn(0.0);
-                } else if let Some(f) = self.files.get(self.idx) {
-                    // 同一个文件还在写：攒够一段就续播，别一直干等切片
-                    if let Ok(meta) = std::fs::metadata(f) {
-                        let writing = meta.modified().ok()
-                            .and_then(|t| t.elapsed().ok())
-                            .map(|d| d.as_secs() < 30)
-                            .unwrap_or(false);
-                        if writing && meta.len() > self.eof_at_size + 4 * 1024 * 1024 {
-                            let offset = (self.played - 1.0).max(0.0);
-                            self.spawn(offset);
-                        }
+        }
+
+        // 续播判定单独走 500ms：扫盘 2 秒一次，拿它当节流会白白多出一整拍延迟
+        if self.state == State::Waiting && self.last_lag_check.elapsed() >= LAG_CHECK_EVERY {
+            self.last_lag_check = Instant::now();
+            if self.idx + 1 < self.files.len() {
+                // 切片刚落盘就能接上
+                self.idx += 1;
+                self.spawn(0.0);
+            } else if let Some(f) = self.files.get(self.idx).cloned() {
+                // 同一个文件还在写：落后够 LIVE_LAG_SECS 秒就续播
+                if let Ok(meta) = std::fs::metadata(&f) {
+                    let writing = meta.modified().ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|d| d.as_secs() < 30)
+                        .unwrap_or(false);
+                    if writing && self.lag_seconds(meta.len()) >= LIVE_LAG_SECS {
+                        // 从上次播到的位置接着播。往回倒 1 秒是白送的延迟，不倒了
+                        self.spawn(self.played.max(0.0));
                     }
                 }
             }
         }
+    }
+
+    /// 文件比「上次追上进度那一刻」多长出来的字节，按码率换算成落后几秒。
+    /// 用秒而不是固定字节，是为了不被码率带偏：4MB 在 1.4Mbps 上是 24 秒，
+    /// 在 8Mbps 的 4K 流上只有 4 秒。
+    fn lag_seconds(&self, len: u64) -> f64 {
+        lag_seconds(len, self.eof_at_size, self.bytes_per_sec)
     }
 
     /// 正在录的切片会一直变长。现实世界的直播跟墙上时钟 1:1 走，
@@ -1031,6 +1072,25 @@ fn fit(max_w: f32, max_h: f32, src_w: f32, src_h: f32) -> (f32, f32) {
 mod tests {
     use super::*;
 
+    /// 落后秒数必须跟码率走，不能是固定字节数：
+    /// 同样是 4MB，在 1.4Mbps 的流上是 24 秒，在 8Mbps 的 4K 上只有 4 秒。
+    #[test]
+    fn lag_is_measured_in_seconds_not_bytes() {
+        // 1.4Mbps ≈ 175KB/s：2 秒 = 350KB
+        let two_sec = lag_seconds(1_000_000 + 350_000, 1_000_000, 175_000.0);
+        assert!((two_sec - 2.0).abs() < 0.01, "1.4Mbps 下 350KB 应折合 2 秒，实际 {two_sec}");
+
+        // 同样 4MB，在 1MB/s 的 4K 流上只有 4 秒（旧逻辑固定 4MB 判定会直接续播）
+        let four_mb = lag_seconds(1_000_000 + 4_000_000, 1_000_000, 1_000_000.0);
+        assert!((four_mb - 4.0).abs() < 0.01, "4K 下 4MB 应折合 4 秒，实际 {four_mb}");
+
+        // 没估出码率时走兜底，不能除以 0 得 inf
+        assert!(lag_seconds(1_400_000, 1_000_000, 0.0).is_finite());
+
+        // 文件没长（甚至变小）时是 0，不是负数
+        assert_eq!(lag_seconds(900, 1_000, 200_000.0), 0.0);
+    }
+
     /// 播放窗口的布局要能在任意尺寸下画出来不 panic。
     /// 画面吃满整个窗口，控制条是底部浮层：矮窗口（900×200）走精简版分支，高窗口走完整版。
     #[test]
@@ -1054,6 +1114,8 @@ mod tests {
             frames: 0,
             pending: None,
             eof_at_size: 0,
+            bytes_per_sec: 0.0,
+            last_lag_check: Instant::now(),
             audio: None,
             volume: 1.0,
             quality: Quality::Source,
