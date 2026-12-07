@@ -593,6 +593,8 @@ fn dm_cfg_from(store: &crate::config_api::ConfigStore) -> crate::dmlog::DmCfg {
         retry_ms: store.i64_opt("timingDanmakuRetry").clamp(200, 600_000) as u64,
         auth_with_streamer_uid: store.bool_opt("danmakuAuthenticateWithStreamerUid"),
         family: store.str_opt("networkTransportAllowedAddressFamily"),
+        // 0=Random 1=Tcp 2=Ws 3=Wss，和 C# 的枚举一致，默认 3
+        transport: store.i64_opt("danmakuTransport"),
     }
 }
 
@@ -1008,10 +1010,11 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             let desc = describe_limits(&app.cutting);
             let dm_desc = if app.dm_cfg.enabled {
                 format!(
-                    "弹幕开启（SC={} 礼物={} 上舰={}，{}）",
+                    "弹幕开启（SC={} 礼物={} 上舰={} 传输={}，{}）",
                     app.dm_cfg.super_chat,
                     app.dm_cfg.gift,
                     app.dm_cfg.guard,
+                    crate::danmaku::Mode::from_cfg_num(app.dm_cfg.transport).as_str(),
                     if app.dm_cfg.cookie.trim().is_empty() {
                         "无 cookie，昵称会打码"
                     } else {

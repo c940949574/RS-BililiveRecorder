@@ -299,6 +299,8 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         {
             c.raw = v;
         }
+        // 传输方式也可以按房间设：某个房间被网络策略挡了 wss，可以只给它开 tcp
+        c.transport = app.eff_i64(room_id, "danmakuTransport");
         c
     };
     let mut dm: Option<crate::dmlog::DmSession> = None;
@@ -361,7 +363,11 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 let mut app = core.lock().unwrap();
                 app.log(
                     "Info",
-                    format!("房间 {} 弹幕连接已启动，xml 跟随视频分段", room_id),
+                    format!(
+                        "房间 {} 弹幕连接已启动（传输 {}），xml 跟随视频分段",
+                        room_id,
+                        crate::danmaku::Mode::from_cfg_num(dm_cfg.transport).as_str()
+                    ),
                 );
             }
             dm = Some(s);

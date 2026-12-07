@@ -239,6 +239,8 @@ pub struct DmCfg {
     pub auth_with_streamer_uid: bool,
     /// `networkTransportAllowedAddressFamily`：Any / Ipv4 / Ipv6
     pub family: String,
+    /// `danmakuTransport`：0=Random 1=Tcp 2=Ws 3=Wss（C# 枚举原值，默认 3）
+    pub transport: i64,
 }
 
 impl Default for DmCfg {
@@ -255,6 +257,7 @@ impl Default for DmCfg {
             retry_ms: 9_000,
             auth_with_streamer_uid: false,
             family: "Any".into(),
+            transport: 3,
         }
     }
 }
@@ -385,6 +388,8 @@ impl DmSession {
         // 主播 uid 只在开关打开时才用来鉴权，否则维持观众身份
         let auth_uid = if cfg.auth_with_streamer_uid { streamer_uid } else { 0 };
         let family = crate::ws::Family::from_cfg(&cfg.family);
+        // danmakuTransport：0=Random 1=Tcp 2=Ws 3=Wss
+        let mode = crate::danmaku::Mode::from_cfg_num(cfg.transport);
 
         let handle = std::thread::spawn(move || {
             let client = crate::bili::client();
@@ -398,6 +403,7 @@ impl DmSession {
                     &cookie,
                     auth_uid,
                     family,
+                    mode,
                 ) {
                     Ok(c) => {
                         shared.connects.fetch_add(1, Ordering::Relaxed);
@@ -509,5 +515,6 @@ mod cfg_tests {
         assert_eq!(d.retry_ms, 9_000);
         assert!(!d.auth_with_streamer_uid, "默认用观众身份鉴权");
         assert_eq!(d.family, "Any", "默认不限制地址族");
+        assert_eq!(d.transport, 3, "danmakuTransport 默认 3=Wss");
     }
 }

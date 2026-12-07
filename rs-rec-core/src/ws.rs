@@ -17,8 +17,51 @@ use crate::sha1::sha1;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/// WebSocket 底下的字节流：明文 TCP 或 TLS。
+///
+/// `danmakuTransport` 的 `Ws`（2244 明文）和 `Wss`（443 TLS）走的是同一套
+/// WebSocket 帧格式，只差有没有 TLS，所以把流抽出来，帧编解码完全共用。
+pub enum Stream {
+    Plain(TcpStream),
+    Tls(native_tls::TlsStream<TcpStream>),
+}
+
+impl Stream {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => s.get_ref(),
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.read(buf),
+            Stream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.write(buf),
+            Stream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.flush(),
+            Stream::Tls(s) => s.flush(),
+        }
+    }
+}
+
 pub struct Ws {
-    stream: native_tls::TlsStream<TcpStream>,
+    stream: Stream,
     /// 握手时多读进来的字节（理论上为空，留着以防响应和首帧粘在一起）
     buf: Vec<u8>,
     pub host: String,
@@ -55,9 +98,41 @@ impl Family {
     }
 }
 
+/// 解析 → 按地址族筛选 → 8 秒超时连上，返回裸 TCP。
+///
+/// WebSocket（明文 / TLS）和 `danmakuTransport=Tcp`（2243 裸协议）都走这里，
+/// 保证地址族过滤和超时行为一致，不会出现「ws 看配置、tcp 不看」的分叉。
+pub fn connect_tcp(host: &str, port: u16, family: Family) -> Result<TcpStream, String> {
+    let all: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("解析 {host}:{port} 失败: {e}"))?
+        .collect();
+    if all.is_empty() {
+        return Err(format!("{host}:{port} 没有可用地址"));
+    }
+    // 按地址族筛一遍：用户设了 Ipv4 就该只连 v4，不能因为 v6 先解析出来就用 v6
+    let addrs: Vec<_> = all.iter().copied().filter(|a| family.accept(a)).collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "{host}:{port} 解析出 {} 个地址，但没有符合地址族配置的（实际解析: {:?}）",
+            all.len(),
+            all
+        ));
+    }
+    let mut last_err = String::new();
+    for a in &addrs {
+        match TcpStream::connect_timeout(a, Duration::from_secs(8)) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!("连接 {host}:{port} 失败: {last_err}"))
+}
+
 fn rand_key() -> [u8; 16] {
-    // 没有 rand crate，用时间 + 地址 + 递增计数拼出足够随机的种子。
-    // 只需要它不可预测到"服务器不拒绝"，密码学强度无关紧要。
     use std::sync::atomic::{AtomicU64, Ordering};
     static CTR: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
@@ -79,44 +154,52 @@ fn rand_key() -> [u8; 16] {
 }
 
 impl Ws {
-    /// 连 wss。`path` 形如 `/sub`。
-    pub fn connect_wss(host: &str, port: u16, path: &str, ua: &str, origin: &str, family: Family) -> Result<Ws, String> {
-        let all: Vec<_> = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| format!("解析 {host}:{port} 失败: {e}"))?
-            .collect();
-        if all.is_empty() {
-            return Err(format!("{host}:{port} 没有可用地址"));
-        }
-        // 按地址族筛一遍：用户设了 Ipv4 就该只连 v4，不能因为 v6 先解析出来就用 v6
-        let addrs: Vec<_> = all.iter().copied().filter(|a| family.accept(a)).collect();
-        if addrs.is_empty() {
-            return Err(format!(
-                "{host}:{port} 解析出 {} 个地址，但没有符合地址族配置的（实际解析: {:?}）",
-                all.len(),
-                all
-            ));
-        }
-        let mut last_err = String::new();
-        let mut tcp = None;
-        for a in &addrs {
-            match TcpStream::connect_timeout(a, Duration::from_secs(8)) {
-                Ok(s) => {
-                    tcp = Some(s);
-                    break;
-                }
-                Err(e) => last_err = e.to_string(),
-            }
-        }
-        let tcp = tcp.ok_or_else(|| format!("连接 {host}:{port} 失败: {last_err}"))?;
-        let _ = tcp.set_nodelay(true);
+    /// 连 wss（TLS 上的 WebSocket）。`path` 形如 `/sub`。
+    pub fn connect_wss(
+        host: &str,
+        port: u16,
+        path: &str,
+        ua: &str,
+        origin: &str,
+        family: Family,
+    ) -> Result<Ws, String> {
+        Self::connect(host, port, path, ua, origin, family, true)
+    }
 
-        let connector = native_tls::TlsConnector::builder()
-            .build()
-            .map_err(|e| format!("构造 TLS 失败: {e}"))?;
-        let mut stream = connector
-            .connect(host, tcp)
-            .map_err(|e| format!("TLS 握手失败: {e}"))?;
+    /// 连 ws（明文 WebSocket）。`danmakuTransport=Ws` 走 2244 用这个。
+    pub fn connect_plain(
+        host: &str,
+        port: u16,
+        path: &str,
+        ua: &str,
+        origin: &str,
+        family: Family,
+    ) -> Result<Ws, String> {
+        Self::connect(host, port, path, ua, origin, family, false)
+    }
+
+    pub fn connect(
+        host: &str,
+        port: u16,
+        path: &str,
+        ua: &str,
+        origin: &str,
+        family: Family,
+        tls: bool,
+    ) -> Result<Ws, String> {
+        let tcp = connect_tcp(host, port, family)?;
+        let mut stream = if tls {
+            let connector = native_tls::TlsConnector::builder()
+                .build()
+                .map_err(|e| format!("构造 TLS 失败: {e}"))?;
+            Stream::Tls(
+                connector
+                    .connect(host, tcp)
+                    .map_err(|e| format!("TLS 握手失败: {e}"))?,
+            )
+        } else {
+            Stream::Plain(tcp)
+        };
 
         let key = B64.encode(rand_key());
         let mut expect = Vec::with_capacity(key.len() + WS_GUID.len());
@@ -124,9 +207,15 @@ impl Ws {
         expect.extend_from_slice(WS_GUID.as_bytes());
         let accept = B64.encode(sha1(&expect));
 
+        // 非默认端口必须写进 Host 头，否则服务端按 80/443 找不到虚拟主机
+        let host_hdr = if port == 443 || port == 80 {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        };
         let req = format!(
             "GET {path} HTTP/1.1\r\n\
-             Host: {host}\r\n\
+             Host: {host_hdr}\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
              Sec-WebSocket-Key: {key}\r\n\
@@ -180,7 +269,7 @@ impl Ws {
     fn fill(&mut self, timeout: Duration) -> Result<bool, String> {
         // 一次尽量多读
         let mut tmp = [0u8; 16 * 1024];
-        let _ = self.stream.get_ref().set_read_timeout(Some(timeout));
+        let _ = self.stream.tcp().set_read_timeout(Some(timeout));
         match self.stream.read(&mut tmp) {
             Ok(0) => {
                 self.closed = true;
@@ -372,7 +461,7 @@ impl Ws {
             let _ = self.send_frame(0x8, &[]);
             self.closed = true;
         }
-        let _ = self.stream.shutdown();
+        let _ = self.stream.tcp().shutdown(std::net::Shutdown::Both);
     }
 }
 

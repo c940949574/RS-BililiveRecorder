@@ -15,7 +15,7 @@
 //! C# 声明 3 所以它必须解 brotli；我们离线装不到 brotli crate，
 //! 声明 2 直接绕开，代价只是少收一些高压缩率的分包，弹幕内容完全一致。
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
@@ -24,11 +24,122 @@ use crate::ws::Ws;
 
 pub const DEFAULT_API_HOST: &str = "https://api.live.bilibili.com";
 
+/// `danmakuTransport`：对应 C# 的 `DanmakuTransportMode`，配置里存的是数字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Random,
+    Tcp,
+    Ws,
+    Wss,
+}
+
+impl Mode {
+    /// 配置里的值：0=Random 1=Tcp 2=Ws 3=Wss（`/api/config/default` 返回 3）。
+    /// 也接受名字，方便手改配置和写测试。
+    pub fn from_cfg_num(n: i64) -> Mode {
+        match n {
+            1 => Mode::Tcp,
+            2 => Mode::Ws,
+            3 => Mode::Wss,
+            _ => Mode::Random,
+        }
+    }
+
+    pub fn from_cfg_str(s: &str) -> Mode {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Mode::Tcp,
+            "ws" => Mode::Ws,
+            "wss" => Mode::Wss,
+            _ => Mode::Random,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Random => "Random",
+            Mode::Tcp => "Tcp",
+            Mode::Ws => "Ws",
+            Mode::Wss => "Wss",
+        }
+    }
+}
+
+/// 官方默认集群。getConf 没给可用地址时用它。
+pub const DEFAULT_DM_HOST: &str = "broadcastlv.chat.bilibili.com";
+
+/// 每个模式在 host 列表里对应的端口字段，以及没有该字段时的兜底端口
+/// （与 C# `ModelExtensions.DefaultServers` 一致：Tcp 2243 / Ws 2244 / Wss 443）。
+fn mode_port(mode: Mode) -> (&'static str, u16) {
+    match mode {
+        Mode::Tcp => ("port", 2243),
+        Mode::Ws => ("ws_port", 2244),
+        Mode::Wss => ("wss_port", 443),
+        Mode::Random => ("wss_port", 443),
+    }
+}
+
+/// 从时间戳取一个破随机数。只需要"每次不一定一样"，安全性无关。
+fn pick_index(n: usize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(0);
+    let x = t ^ (std::process::id() as usize).wrapping_mul(0x9E37_79B9);
+    (x >> 7) % n
+}
+
+/// 在单个 host 条目上按模式挑端口。缺字段 / 端口为 0 返回 None，由调用方回落默认集群。
+fn pick_port(h: &serde_json::Value, mode: Mode) -> Option<(Mode, u16)> {
+    let get = |k: &str| {
+        h.get(k)
+            .and_then(|x| x.as_u64())
+            .filter(|p| *p > 0)
+            .map(|p| p as u16)
+    };
+    match mode {
+        Mode::Tcp => get("port").map(|p| (Mode::Tcp, p)),
+        Mode::Ws => get("ws_port").map(|p| (Mode::Ws, p)),
+        Mode::Wss => get("wss_port").map(|p| (Mode::Wss, p)),
+        Mode::Random => {
+            // 三种都在的节点最理想；缺哪个就跳过哪个
+            let mut opts = Vec::new();
+            if let Some(p) = get("port") {
+                opts.push((Mode::Tcp, p));
+            }
+            if let Some(p) = get("ws_port") {
+                opts.push((Mode::Ws, p));
+            }
+            if let Some(p) = get("wss_port") {
+                opts.push((Mode::Wss, p));
+            }
+            if opts.is_empty() {
+                None
+            } else {
+                Some(opts[pick_index(opts.len())])
+            }
+        }
+    }
+}
+
+/// 默认集群上按模式取端口（Random 随机三选一）
+fn default_server(mode: Mode) -> (Mode, u16) {
+    if mode == Mode::Random {
+        let all = [(Mode::Tcp, 2243u16), (Mode::Ws, 2244), (Mode::Wss, 443)];
+        return all[pick_index(all.len())];
+    }
+    let (_, port) = mode_port(mode);
+    (mode, port)
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerInfo {
     pub host: String,
     pub port: u16,
     pub token: String,
+    pub mode: Mode,
 }
 
 /// 本地生成 buvid3（与 C# 的 `Buvid.GenerateLocalId()` 同格式）：
@@ -81,6 +192,7 @@ pub fn fetch_server_info(
     api_host: &str,
     room_id: i64,
     cookie: &str,
+    mode: Mode,
 ) -> Result<ServerInfo, String> {
     let legacy = format!(
         "{api_host}/room/v1/Danmu/getConf?room_id={room_id}&platform=pc&room_type=0"
@@ -138,16 +250,27 @@ pub fn fetch_server_info(
     if let Some(h) = pick {
         let host = h.get("host").and_then(|x| x.as_str()).unwrap_or("");
         if !host.is_empty() {
-            let port = h
-                .get("wss_port")
-                .and_then(|x| x.as_u64())
-                .filter(|p| *p > 0)
-                .unwrap_or(443) as u16;
-            return Ok(ServerInfo {
-                host: host.to_string(),
-                port,
-                token,
-            });
+            // 该节点缺这个传输的端口时整体回落默认集群，不要「老集群的 host +
+            // 猜的端口」这种半拉组合——猜错的端口只会白等超时。
+            match pick_port(h, mode) {
+                Some((m, port)) => {
+                    return Ok(ServerInfo {
+                        host: host.to_string(),
+                        port,
+                        token,
+                        mode: m,
+                    });
+                }
+                None => {
+                    let (m, port) = default_server(mode);
+                    return Ok(ServerInfo {
+                        host: DEFAULT_DM_HOST.to_string(),
+                        port,
+                        token,
+                        mode: m,
+                    });
+                }
+            }
         }
     }
     Err("host_server_list 为空".into())
@@ -247,11 +370,66 @@ pub struct ConnStats {
     pub pings: u64,
 }
 
+/// 弹幕连接底下的一条链路。
+///
+/// `Tcp` 是裸协议（2243）：同样的 4 字节长度 + 16 字节头 + body，但没有 WebSocket 帧；
+/// `Ws`/`Wss` 是 WebSocket 帧，帧里的 payload 才是协议包。收包之后两侧都汇进
+/// 同一个 `buf` 走 `drain_packets`，所以上层逻辑完全不用区分。
+enum Link {
+    Ws(Ws),
+    Raw(std::net::TcpStream),
+}
+
+impl Link {
+    fn send(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Link::Ws(w) => w.send_binary(data),
+            Link::Raw(s) => {
+                s.write_all(data)
+                    .map_err(|e| format!("TCP 写包失败: {e}"))?;
+                s.flush().ok();
+                Ok(())
+            }
+        }
+    }
+
+    /// 读一段字节。超时返回 Ok(None)；对端关闭返回 Err。
+    fn read_chunk(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Link::Ws(w) => w.read_message(timeout),
+            Link::Raw(s) => {
+                s.set_read_timeout(Some(timeout)).ok();
+                let mut tmp = [0u8; 16 * 1024];
+                match s.read(&mut tmp) {
+                    Ok(0) => Err("弹幕 TCP 被对端关闭".into()),
+                    Ok(n) => Ok(Some(tmp[..n].to_vec())),
+                    Err(e) => match e.kind() {
+                        std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted => Ok(None),
+                        _ => Err(format!("读包失败: {e}")),
+                    },
+                }
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Link::Ws(w) => w.close(),
+            Link::Raw(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
 pub struct DanmakuConn {
-    ws: Ws,
+    link: Link,
     pub room_id: i64,
     pub host: String,
     pub port: u16,
+    pub mode: Mode,
     pub stats: ConnStats,
     buf: Vec<u8>,
     last_ping: Instant,
@@ -337,7 +515,17 @@ impl DanmakuConn {
         ua: &str,
         cookie: &str,
     ) -> Result<DanmakuConn, String> {
-        Self::connect_full(c, api_host, room_id, buvid, ua, cookie, 0, crate::ws::Family::Any)
+        Self::connect_full(
+            c,
+            api_host,
+            room_id,
+            buvid,
+            ua,
+            cookie,
+            0,
+            crate::ws::Family::Any,
+            Mode::Wss,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -350,17 +538,39 @@ impl DanmakuConn {
         cookie: &str,
         streamer_uid: i64,
         family: crate::ws::Family,
+        mode: Mode,
     ) -> Result<DanmakuConn, String> {
-        let info = fetch_server_info(c, api_host, room_id, cookie)?;
-        let mut ws = Ws::connect_wss(
-            &info.host,
-            info.port,
-            "/sub",
-            ua,
-            "https://live.bilibili.com",
-            family,
-        )
-        .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?;
+        let info = fetch_server_info(c, api_host, room_id, cookie, mode)?;
+        let mut link = match info.mode {
+            // 裸 TCP：没有 HTTP 升级、没有帧，连上直接发协议包
+            Mode::Tcp => Link::Raw(
+                crate::ws::connect_tcp(&info.host, info.port, family).map_err(|e| {
+                    format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port)
+                })?,
+            ),
+            Mode::Ws => Link::Ws(
+                Ws::connect_plain(
+                    &info.host,
+                    info.port,
+                    "/sub",
+                    ua,
+                    "https://live.bilibili.com",
+                    family,
+                )
+                .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?,
+            ),
+            _ => Link::Ws(
+                Ws::connect_wss(
+                    &info.host,
+                    info.port,
+                    "/sub",
+                    ua,
+                    "https://live.bilibili.com",
+                    family,
+                )
+                .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?,
+            ),
+        };
         let protover: u16 = std::env::var("RS_DM_PROTOVER")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -372,16 +582,17 @@ impl DanmakuConn {
         let uid = uid_from_cookie(cookie);
 
         let auth = auth_packet(uid, room_id, &buvid_eff, &info.token, protover, streamer_uid);
-        ws.send_binary(&build_packet(7, 1, auth.to_string().as_bytes()))
+        link.send(&build_packet(7, 1, auth.to_string().as_bytes()))
             .map_err(|e| format!("发认证包失败: {e}"))?;
-        ws.send_binary(&build_packet(2, 1, b""))
+        link.send(&build_packet(2, 1, b""))
             .map_err(|e| format!("发心跳失败: {e}"))?;
 
         Ok(DanmakuConn {
-            ws,
+            link,
             room_id,
             host: info.host.clone(),
             port: info.port,
+            mode: info.mode,
             stats: ConnStats::default(),
             buf: Vec::new(),
             last_ping: Instant::now(),
@@ -406,15 +617,15 @@ impl DanmakuConn {
     ) -> Result<usize, String> {
         // 30 秒一次心跳
         if self.last_ping.elapsed() >= Duration::from_secs(30) {
-            self.ws
-                .send_binary(&build_packet(2, 1, b""))
+            self.link
+                .send(&build_packet(2, 1, b""))
                 .map_err(|e| format!("发心跳失败: {e}"))?;
             self.last_ping = Instant::now();
             self.stats.pings += 1;
         }
 
         let mut n = 0usize;
-        match self.ws.read_message(timeout)? {
+        match self.link.read_chunk(timeout)? {
             None => {}
             Some(data) => {
                 self.last_recv = Instant::now();
@@ -456,7 +667,7 @@ impl DanmakuConn {
     }
 
     pub fn close(&mut self) {
-        self.ws.close();
+        self.link.close();
     }
 }
 
@@ -550,5 +761,128 @@ mod tests {
         let ps = drain_packets(&mut buf, &mut broken);
         assert!(ps.is_empty());
         assert_eq!(buf.len(), 10, "半包必须原样留着等后续字节");
+    }
+
+    /// `danmakuTransport` 存的是 C# 枚举数字：0=Random 1=Tcp 2=Ws 3=Wss
+    #[test]
+    fn transport_parses_config_numbers() {
+        assert_eq!(Mode::from_cfg_num(0), Mode::Random);
+        assert_eq!(Mode::from_cfg_num(1), Mode::Tcp);
+        assert_eq!(Mode::from_cfg_num(2), Mode::Ws);
+        assert_eq!(Mode::from_cfg_num(3), Mode::Wss, "默认值 3 必须是 wss");
+        assert_eq!(Mode::from_cfg_num(99), Mode::Random, "越界按随机处理");
+        assert_eq!(Mode::from_cfg_num(-1), Mode::Random);
+        // 手改配置写成名字也认
+        assert_eq!(Mode::from_cfg_str("tcp"), Mode::Tcp);
+        assert_eq!(Mode::from_cfg_str("WS"), Mode::Ws);
+        assert_eq!(Mode::from_cfg_str("wss"), Mode::Wss);
+        assert_eq!(Mode::from_cfg_str("瞎写"), Mode::Random);
+    }
+
+    /// 三种传输各自的端口：Tcp 取 port、Ws 取 ws_port、Wss 取 wss_port
+    #[test]
+    fn port_follows_transport_mode() {
+        let h = serde_json::json!({
+            "host": "x.chat.bilibili.com",
+            "port": 2243, "ws_port": 2244, "wss_port": 443
+        });
+        assert_eq!(pick_port(&h, Mode::Tcp), Some((Mode::Tcp, 2243)));
+        assert_eq!(pick_port(&h, Mode::Ws), Some((Mode::Ws, 2244)));
+        assert_eq!(pick_port(&h, Mode::Wss), Some((Mode::Wss, 443)));
+
+        // 缺端口就不能硬凑：调用方要整体回落默认集群
+        let only_wss = serde_json::json!({ "host": "x", "wss_port": 443 });
+        assert_eq!(pick_port(&only_wss, Mode::Ws), None, "没有 ws_port 就返回 None");
+        assert_eq!(pick_port(&only_wss, Mode::Tcp), None);
+        // 端口写成 0 等于没有
+        let zero = serde_json::json!({ "host": "x", "port": 0, "ws_port": 0, "wss_port": 0 });
+        assert_eq!(pick_port(&zero, Mode::Wss), None);
+    }
+
+    /// 随机模式只能落在三种已知传输上，不能冒出别的端口
+    #[test]
+    fn random_mode_stays_within_known_ports() {
+        let h = serde_json::json!({
+            "host": "x", "port": 2243, "ws_port": 2244, "wss_port": 443
+        });
+        let mut seen_tcp = false;
+        let mut seen_ws = false;
+        let mut seen_wss = false;
+        for _ in 0..200 {
+            match pick_port(&h, Mode::Random).unwrap() {
+                (Mode::Tcp, 2243) => seen_tcp = true,
+                (Mode::Ws, 2244) => seen_ws = true,
+                (Mode::Wss, 443) => seen_wss = true,
+                other => panic!("随机模式给出了意外组合: {other:?}"),
+            }
+        }
+        assert!(seen_tcp && seen_ws && seen_wss, "200 次应覆盖三种传输");
+    }
+
+    /// 兜底集群的端口与 C# DefaultServers 完全一致
+    #[test]
+    fn default_servers_match_csharp() {        assert_eq!(DEFAULT_DM_HOST, "broadcastlv.chat.bilibili.com");
+        assert_eq!(default_server(Mode::Tcp), (Mode::Tcp, 2243));
+        assert_eq!(default_server(Mode::Ws), (Mode::Ws, 2244));
+        assert_eq!(default_server(Mode::Wss), (Mode::Wss, 443));
+        for _ in 0..100 {
+            match default_server(Mode::Random) {
+                (Mode::Tcp, 2243) | (Mode::Ws, 2244) | (Mode::Wss, 443) => {}
+                other => panic!("随机兜底给出了意外组合: {other:?}"),
+            }
+        }
+    }
+
+    /// 联网探针：三种传输各连一次真实服务器，确认认证被接受。
+    ///
+    /// 不放进常规测试（要外网、要 B 站活着），手动跑：
+    /// `cargo test --offline live_transport_probe -- --ignored --nocapture`
+    ///
+    /// 房间不必在播：认证只校验 token 与房间号，未开播也会回 code=0。
+    #[test]
+    #[ignore = "需要外网，手动执行"]
+    fn live_transport_probe() {
+        let c = crate::bili::client();
+        let room_id: i64 = std::env::var("RS_PROBE_ROOM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(26481217);
+        for mode in [Mode::Tcp, Mode::Ws, Mode::Wss, Mode::Random] {
+            let r = DanmakuConn::connect_full(
+                &c,
+                &crate::bili::api_host(),
+                room_id,
+                "",
+                crate::bili::UA,
+                "",
+                0,
+                crate::ws::Family::Any,
+                mode,
+            );
+            match r {
+                Ok(mut conn) => {
+                    let mut got = 0usize;
+                    let mut err = String::new();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        if let Err(e) = conn.pump(Duration::from_millis(200), &mut |_| got += 1) {
+                            err = e;
+                            break;
+                        }
+                    }
+                    println!(
+                        "[{:?}] 连上 {}:{}（实际 {}），3 秒收包 {} 条，错误: {}",
+                        mode,
+                        conn.host,
+                        conn.port,
+                        conn.mode.as_str(),
+                        got,
+                        if err.is_empty() { "无" } else { &err }
+                    );
+                    conn.close();
+                }
+                Err(e) => println!("[{:?}] 连接失败: {e}", mode),
+            }
+        }
     }
 }
