@@ -976,8 +976,7 @@ mod timing_tests {
 
     /// 边界：0 回落默认，过小/过大被钳住，不能让轮询变忙等或变永不
     #[test]
-    fn poll_and_reconnect_are_clamped() {
-        let mut s = crate::config_api::ConfigStore::new();
+    fn poll_and_reconnect_are_clamped() {        let mut s = crate::config_api::ConfigStore::new();
         s.patch(&json!({
             "optionalTimingCheckInterval": { "hasValue": true, "value": 0 },
             "optionalTimingStreamRetry": { "hasValue": true, "value": 1 }
@@ -991,6 +990,23 @@ mod timing_tests {
         }));
         assert_eq!(poll_interval(&s), Duration::from_secs(3600), "上限 1 小时");
         assert_eq!(reconnect_delay(&s), Duration::from_millis(600_000), "上限 10 分钟");
+    }
+
+    /// timingStreamRetryNoQn 的单位是**秒**，与 timingStreamRetry 的毫秒不同，
+    /// 搞错就会把 90 秒变成 90 毫秒，取流接口被空打
+    #[test]
+    fn no_qn_delay_uses_seconds() {
+        let mut s = crate::config_api::ConfigStore::new();
+        assert_eq!(no_qn_delay(&s), Duration::from_secs(90), "C# 默认 90 秒");
+
+        s.patch(&json!({ "optionalTimingStreamRetryNoQn": { "hasValue": true, "value": 30 } }));
+        assert_eq!(no_qn_delay(&s), Duration::from_secs(30));
+
+        s.patch(&json!({ "optionalTimingStreamRetryNoQn": { "hasValue": true, "value": 0 } }));
+        assert_eq!(no_qn_delay(&s), Duration::from_secs(90), "0 回落默认");
+
+        s.patch(&json!({ "optionalTimingStreamRetryNoQn": { "hasValue": true, "value": 999999 } }));
+        assert_eq!(no_qn_delay(&s), Duration::from_secs(3600), "上限 1 小时");
     }
 }
 

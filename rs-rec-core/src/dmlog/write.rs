@@ -498,3 +498,16 @@ impl DmSession {
         }
     }
 }
+#[cfg(test)]
+mod cfg_tests {
+    use super::*;
+
+    /// 弹幕重连间隔默认 9000 毫秒（C# TimingDanmakuRetry），不是 3 秒
+    #[test]
+    fn default_retry_is_nine_seconds() {
+        let d = DmCfg::default();
+        assert_eq!(d.retry_ms, 9_000);
+        assert!(!d.auth_with_streamer_uid, "默认用观众身份鉴权");
+        assert_eq!(d.family, "Any", "默认不限制地址族");
+    }
+}
