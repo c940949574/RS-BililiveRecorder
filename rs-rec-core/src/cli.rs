@@ -388,36 +388,45 @@ pub(crate) fn cli_autofix(input: PathBuf, output: Option<PathBuf>) {
     println!("修复  {}", input.display());
     match autofix::fix_file(&input, &out) {
         Ok(r) => {
+            println!("  输入    {}  {} 个 tag", human_size(r.bytes_in), r.tags_in);
             println!(
-                "  输入    {}  {} 个 tag",
-                human_size(r.bytes_in),
-                r.tags_in
+                "  输出    {} 段 · {} 字节 · {} 个 tag",
+                r.segments.len(),
+                r.bytes_out,
+                r.tags_out
             );
+            for (i, s) in r.segments.iter().enumerate() {
+                let name = std::path::Path::new(&s.file)
+                    .file_name()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_else(|| s.file.clone());
+                println!(
+                    "    第{}段  {}  {} 个 tag · {:.1} 秒 · {}",
+                    i + 1,
+                    name,
+                    s.tags_out,
+                    s.duration_ms as f64 / 1000.0,
+                    match s.metadata {
+                        autofix::MetaOutcome::Rewritten => "已重算元数据",
+                        autofix::MetaOutcome::Kept => "元数据原样保留",
+                        autofix::MetaOutcome::Created => "新建元数据",
+                    }
+                );
+            }
             println!(
-                "  输出    {}  {} 个 tag  → {}",
-                human_size(r.bytes_out),
-                r.tags_out,
-                out.display()
-            );
-            println!(
-                "  丢弃    重复包 {} · 重复序列头 {}",
-                r.duplicate_chunks, r.duplicate_headers
+                "  丢弃    重复包 {} · 重复序列头 {} · 旧 script {}",
+                r.duplicate_chunks, r.duplicate_headers, r.segments.iter().map(|s| s.scripts_dropped).sum::<u64>().saturating_sub(r.segments.len() as u64)
             );
             println!(
                 "  时间戳  修正跳变 {} 次 · 总时长 {:.1} 秒",
                 r.timestamp_jumps,
                 r.duration_ms as f64 / 1000.0
             );
-            let meta = match r.metadata {
-                autofix::MetaOutcome::Rewritten => {
-                    "已重算 duration 与码率，删除 keyframes / filesize".to_string()
-                }
-                autofix::MetaOutcome::Kept => "原有元数据解析不了，按原样保留".to_string(),
-                autofix::MetaOutcome::Created => "原文件没有元数据，已新建最小版本".to_string(),
-            };
-            println!("  元数据  {}", meta);
-            if r.scripts_dropped > 1 {
-                println!("           （原有 {} 个 script tag，只保留开头重写的一个）", r.scripts_dropped);
+            if r.resyncs > 0 {
+                println!(
+                    "  损坏    跳过 {} 字节垃圾（重同步 {} 次）",
+                    r.skipped_bytes, r.resyncs
+                );
             }
         }
         Err(e) => {
