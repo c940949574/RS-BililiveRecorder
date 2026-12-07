@@ -18,6 +18,19 @@ const POLL: Duration = Duration::from_secs(5);
 /// 断流后等多久重连
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
+/// 把 `titleFilterPatterns` 的多行文本编译成正则表：跳过空行，非法正则静默丢弃
+/// （一条写错不该让进程崩，也不该把其他规则一起废掉）。
+fn compile_title_filters(raw: Option<&str>) -> Vec<regex::Regex> {
+    raw.map(|s| {
+        s.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter_map(|l| regex::Regex::new(l).ok())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// 标题是否被黑名单拦住。空规则集或空标题都放行。
 fn title_blocked(filters: &[regex::Regex], title: Option<&str>) -> bool {
     if filters.is_empty() {
@@ -139,18 +152,11 @@ pub fn spawn(core: Arc<Mutex<App>>) {
             // 语义跟官方 DoesTitleAllowRecord 一致——是「命中就不录」，不是白名单。
             // 官方那边要 0.5 秒超时保护（.NET 正则可能回溯爆炸），Rust 的 regex 是
             // 线性时间，不需要这层护栏。
-            let title_filters: Vec<regex::Regex> = app
-                .cfg
-                .overridden("optionalTitleFilterPatterns")
-                .and_then(|v| v.as_str())
-                .map(|s| {
-                    s.lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .filter_map(|l| regex::Regex::new(l).ok())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let title_filters = compile_title_filters(
+                app.cfg
+                    .overridden("optionalTitleFilterPatterns")
+                    .and_then(|v| v.as_str()),
+            );
 
             let mut to_start: Vec<i64> = Vec::new();
             let mut stopped: Vec<i64> = Vec::new();
@@ -908,13 +914,14 @@ mod title_filter_tests {
 
     #[test]
     fn bad_pattern_is_dropped_at_compile_time() {
-        // 非法正则不该让整个进程崩，也不该拦住所有标题
-        let f: Vec<regex::Regex> = vec!["(["] 
-            .iter()
-            .filter_map(|p| regex::Regex::new(p).ok())
-            .collect();
-        assert!(f.is_empty());
-        assert!(!title_blocked(&f, Some("任何标题")));
+        // 真走生产用的编译函数：非法正则被丢掉，合法的一个不少，也不该留住所有标题
+        let f = compile_title_filters(Some("([\n广告\n\n  \n抽奖"));
+        assert_eq!(f.len(), 2, "只该留住两条合法规则");
+        assert!(title_blocked(&f, Some("今晚抽奖")));
+        assert!(!title_blocked(&f, Some("今晚打排位")));
+        // 没配、配了空串都得到空表
+        assert!(compile_title_filters(None).is_empty());
+        assert!(compile_title_filters(Some("   \n\n")).is_empty());
     }
 }
 

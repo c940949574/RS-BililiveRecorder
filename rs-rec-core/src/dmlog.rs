@@ -221,6 +221,8 @@ impl<'a> Pb<'a> {
 
 /// 抽 `data.pb`，按官方 `SendGiftV2Broadcast` 的字段号解：
 /// 广播 #1 uid / #2 uname / #10 礼物项 / #11 switch；礼物项 #2 名称 / #3 数量。
+/// `switch` 不为 true 的整条丢弃——官方 C# 与网页端都是这么做的（否则会把
+/// 不该当礼物显示的广播也写进弹幕文件）。
 fn parse_gift_v2(v: &serde_json::Value) -> Vec<Event> {
     use base64::Engine as _;
     let pb = v
@@ -236,6 +238,7 @@ fn parse_gift_v2(v: &serde_json::Value) -> Vec<Event> {
     let mut r = Pb::new(&raw);
     let mut uid: i64 = 0;
     let mut uname = String::new();
+    let mut switch = false;
     let mut gifts: Vec<(String, i64)> = Vec::new();
 
     while !r.done() {
@@ -243,6 +246,7 @@ fn parse_gift_v2(v: &serde_json::Value) -> Vec<Event> {
         match (f, wt) {
             (1, 0) => uid = r.varint().unwrap_or(0) as i64,
             (2, 2) => uname = r.str().unwrap_or_default(),
+            (11, 0) => switch = r.varint().unwrap_or(0) != 0,
             (10, 2) => {
                 let sub = r.bytes().unwrap_or(&[]);
                 let mut g = Pb::new(sub);
@@ -272,6 +276,10 @@ fn parse_gift_v2(v: &serde_json::Value) -> Vec<Event> {
         }
     }
 
+    if !switch {
+        return Vec::new();
+    }
+
     gifts
         .into_iter()
         .map(|(gift_name, count)| Event::Gift {
@@ -284,6 +292,8 @@ fn parse_gift_v2(v: &serde_json::Value) -> Vec<Event> {
 }
 
 /// 按 `cmd` 分发。认不出来的返回 None（B 站消息类型几十种，绝大部分不需要落盘）。
+/// 注意：`SEND_GIFT_V2` 一条消息可能有多件礼物，这个函数返回不了多条，
+/// 写盘那条路请用 [`parse_events`]。
 pub fn parse_event(json: &str) -> Option<Event> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let cmd_raw = v.get("cmd").and_then(|x| x.as_str())?;
@@ -960,6 +970,86 @@ mod tests {
         // 没有 pb 的 V2、坏 base64 都不能炸
         assert!(parse_events(r#"{"cmd":"SEND_GIFT_V2","data":{"dmscore":476}}"#).is_empty());
         assert!(parse_events(r#"{"cmd":"SEND_GIFT_V2","data":{"pb":"not base64!"}}"#).is_empty());
+    }
+
+    /// 用最小 protobuf 拼一条 SEND_GIFT_V2。真实样本只覆盖得到「单礼物 + switch=1」，
+    /// 「一条多礼物」和「switch=0」这两种只能自己拼。
+    fn synth_gift_v2(switch: u64, gifts: &[(&str, u64)]) -> String {
+        fn varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    out.push(b);
+                    break;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        fn field_bytes(f: u64, body: &[u8], out: &mut Vec<u8>) {
+            varint(f << 3 | 2, out);
+            varint(body.len() as u64, out);
+            out.extend_from_slice(body);
+        }
+
+        let mut b = Vec::new();
+        varint(1 << 3, &mut b); // #1 uid
+        varint(42, &mut b);
+        field_bytes(2, "甲".as_bytes(), &mut b); // #2 uname
+        for (name, count) in gifts {
+            let mut g = Vec::new();
+            field_bytes(2, name.as_bytes(), &mut g); // #2 礼物名
+            varint(3 << 3, &mut g); // #3 数量
+            varint(*count, &mut g);
+            field_bytes(10, &g, &mut b); // #10 礼物项
+        }
+        varint(11 << 3, &mut b); // #11 switch
+        varint(switch, &mut b);
+
+        use base64::Engine as _;
+        let pb = base64::engine::general_purpose::STANDARD.encode(&b);
+        format!(r#"{{"cmd":"SEND_GIFT_V2","data":{{"pb":"{pb}"}}}}"#)
+    }
+
+    #[test]
+    fn gift_v2_splits_multiple_gifts_and_respects_switch() {
+        let evs = parse_events(&synth_gift_v2(1, &[("辣条", 2), ("小花花", 5)]));
+        assert_eq!(evs.len(), 2, "一条消息两件礼物应拆成两条");
+        let names: Vec<&str> = evs
+            .iter()
+            .map(|e| match e {
+                Event::Gift { gift_name, .. } => gift_name.as_str(),
+                _ => panic!("应全是礼物事件"),
+            })
+            .collect();
+        assert_eq!(names, vec!["辣条", "小花花"]);
+        match &evs[1] {
+            Event::Gift { uname, uid, count, .. } => {
+                assert_eq!(uname, "甲");
+                assert_eq!(*uid, 42);
+                assert_eq!(*count, 5);
+            }
+            _ => unreachable!(),
+        }
+
+        // switch=false：官方 C# 与网页端都按普通消息丢弃，不写礼物
+        assert!(parse_events(&synth_gift_v2(0, &[("辣条", 1)])).is_empty());
+    }
+
+    #[test]
+    fn one_v2_message_writes_two_gift_lines() {
+        let dir = std::env::temp_dir().join(format!("rsdm_v2_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("g.xml");
+        let mut o = WriteOpts::default();
+        o.gift = true;
+        let mut w = DmWriter::create(&p, &RoomMeta::default(), o).unwrap();
+        assert!(w.on_json(&synth_gift_v2(1, &[("辣条", 2), ("小花花", 5)])));
+        w.finish();
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(s.matches("<gift").count(), 2, "两件礼物要写两行: {s}");
+        assert_eq!(w.count_gift, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

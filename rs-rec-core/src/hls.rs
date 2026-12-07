@@ -267,6 +267,18 @@ fn shift_tfdt(buf: &mut [u8], base: &mut HashMap<u32, u64>) -> Result<(), String
     Ok(())
 }
 
+/// 切段判定：到时长/体积（`over_limits`）必切；按标题切段时，标题变了也切。
+/// `now_title` 为 `None` 表示这一片没去查标题（开关关着，或被 2 秒节流挡下）。
+fn should_split(over_limits: bool, seg_title: Option<&str>, now_title: Option<&str>) -> bool {
+    if over_limits {
+        return true;
+    }
+    match (seg_title, now_title) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
 /// 录制一路 HLS 直播，直到 stop / 断流 / 出错。
 pub fn record_hls<F, G, H, I>(
     client: &reqwest::blocking::Client,
@@ -511,16 +523,20 @@ where
             // 该切段了吗？只在关键帧分片上切（HLS 分片本身从关键帧开始）
             let mut split_now = false;
             if file.is_some() && seg.key {
-                if limits.over(seg_started.elapsed().as_secs_f64(), seg_bytes) {
-                    split_now = true;
-                } else if cut_by_title
+                let over = limits.over(seg_started.elapsed().as_secs_f64(), seg_bytes);
+                // 标题检查节流 2 秒：标题不会一秒一变，没必要每片都抢一次 App 锁。
+                // 已经到时长/体积的非查不可，这时就不用再看标题了。
+                let now_title = if cut_by_title
+                    && !over
                     && seg_title.is_some()
                     && last_title_check.elapsed() >= Duration::from_secs(2)
                 {
-                    // 节流 2 秒：标题不会一秒一变，没必要每片都抢一次 App 锁
                     last_title_check = Instant::now();
-                    split_now = seg_title.as_deref() != Some(title_of().as_str());
-                }
+                    Some(title_of())
+                } else {
+                    None
+                };
+                split_now = should_split(over, seg_title.as_deref(), now_title.as_deref());
             }
             if split_now {
                 close_segment(
@@ -699,6 +715,23 @@ mod tests {
             Some("https://cdn.example.com/live/index.m3u8?a=1")
         );
         assert_eq!(pick_master_uri("#EXTM3U\n#EXT-X-ENDLIST\n"), None);
+    }
+
+    #[test]
+    fn split_logic_covers_limits_title_and_throttle() {
+        // 到时长/体积：无条件切，标题没查也不影响
+        assert!(should_split(true, Some("A"), None));
+        assert!(should_split(true, None, None));
+
+        // 按标题切段：标题变了才切
+        assert!(should_split(false, Some("A"), Some("B")));
+        assert!(!should_split(false, Some("A"), Some("A")));
+
+        // 被 2 秒节流挡下（now_title=None）：不切，不能因为"没查到标题"就切
+        assert!(!should_split(false, Some("A"), None));
+
+        // 段标题还没记（按标题切段是关着的）：不切
+        assert!(!should_split(false, None, Some("B")));
     }
 
     #[test]

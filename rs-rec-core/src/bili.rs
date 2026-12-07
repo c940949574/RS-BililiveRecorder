@@ -588,7 +588,7 @@ mod qn_tests {
 #[cfg(test)]
 mod watchdog_tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::net::TcpListener;
     use std::time::Instant;
 
