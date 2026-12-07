@@ -26,15 +26,22 @@ pub struct TsFixer {
     /// 已经写出去的最大时间戳。流时间戳来回抖时偏移量会把若干帧压成同一个值，
     /// 必须保证严格递增，否则 muxer 会报 non monotonically increasing dts。
     last_out: i64,
+    /// 判定为跳变并重算偏移的次数，给离线修复的报告用（录制侧不关心）
+    jumps: u32,
 }
 
 impl TsFixer {
     pub fn new() -> Self {
-        Self { offset: 0, last_original: None, target: 0, last_out: -1 }
+        Self { offset: 0, last_original: None, target: 0, last_out: -1, jumps: 0 }
     }
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// 本次会话里发现并修正的时间戳跳变次数
+    pub fn jumps(&self) -> u32 {
+        self.jumps
     }
 
     /// 返回"段内从 0 起算、单调递增、无明显跳变"的时间戳
@@ -58,6 +65,7 @@ impl TsFixer {
                 if diff < -JUMP_THRESHOLD || diff > JUMP_THRESHOLD {
                     // 跳变：把当前帧接到 target 上
                     self.offset = curr - self.target;
+                    self.jumps += 1;
                 }
                 self.last_original = Some(curr);
                 let raw = (curr - self.offset).max(0);

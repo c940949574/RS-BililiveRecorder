@@ -18,9 +18,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use cli::{cli_bili, cli_danmaku, cli_hls, cli_pull, pad, truncate};
+use cli::{cli_autofix, cli_bili, cli_danmaku, cli_hls, cli_pull, pad, truncate};
 use httpc::probe;
 
+mod autofix;
 mod bili;
 mod cli;
 mod config_api;
@@ -349,6 +350,16 @@ fn main() {
             std::process::exit(2);
         }
         cli_bili(&ids);
+        return;
+    }
+
+    // 离线修复：rs-rec-core.exe autofix <input.flv> [output.flv]
+    if args.first().map(|s| s.as_str()) == Some("autofix") {
+        let Some(input) = args.get(1).map(PathBuf::from) else {
+            eprintln!("用法: rs-rec-core autofix <input.flv> [output.flv]");
+            std::process::exit(2);
+        };
+        cli_autofix(input, args.get(2).map(PathBuf::from));
         return;
     }
 

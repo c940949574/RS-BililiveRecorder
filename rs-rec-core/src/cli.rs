@@ -353,3 +353,74 @@ pub(crate) fn cli_pull(room: i64, secs: f64, out: PathBuf) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 命令行：autofix
+// ---------------------------------------------------------------------------
+
+fn human_size(n: u64) -> String {
+    const K: f64 = 1024.0;
+    let v = n as f64;
+    if v < K * K {
+        format!("{:.1} KB", v / K)
+    } else if v < K * K * K {
+        format!("{:.1} MB", v / (K * K))
+    } else {
+        format!("{:.2} GB", v / (K * K * K))
+    }
+}
+
+/// 离线修复一个 FLV：`rs-rec-core.exe autofix <input.flv> [output.flv]`
+///
+/// 默认输出到同目录的 `<原名>.fixed.flv`，绝不覆盖输入。
+pub(crate) fn cli_autofix(input: PathBuf, output: Option<PathBuf>) {
+    if !input.is_file() {
+        eprintln!("找不到输入文件: {}", input.display());
+        std::process::exit(2);
+    }
+    let out = output.unwrap_or_else(|| {
+        let stem = input
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "output".to_string());
+        input.with_file_name(format!("{stem}.fixed.flv"))
+    });
+
+    println!("修复  {}", input.display());
+    match autofix::fix_file(&input, &out) {
+        Ok(r) => {
+            println!(
+                "  输入    {}  {} 个 tag",
+                human_size(r.bytes_in),
+                r.tags_in
+            );
+            println!(
+                "  输出    {}  {} 个 tag  → {}",
+                human_size(r.bytes_out),
+                r.tags_out,
+                out.display()
+            );
+            println!(
+                "  丢弃    重复包 {} · 重复序列头 {}",
+                r.duplicate_chunks, r.duplicate_headers
+            );
+            println!(
+                "  时间戳  修正跳变 {} 次 · 末帧 {} ms（约 {:.1} 秒）",
+                r.timestamp_jumps,
+                r.last_timestamp_ms,
+                r.last_timestamp_ms as f64 / 1000.0
+            );
+            if r.tags_in > 0 && r.tags_out + r.duplicate_chunks + r.duplicate_headers != r.tags_in {
+                println!(
+                    "  注意    有 {} 个 tag 读不出（文件尾部可能被截断）",
+                    r.tags_in - r.tags_out - r.duplicate_chunks - r.duplicate_headers
+                );
+            }
+            println!();
+            println!("提示: onMetaData 里的时长仍是原值，播放器按索引拖动可能不准（下一步补）");
+        }
+        Err(e) => {
+            eprintln!("修复失败: {e}");
+            std::process::exit(1);
+        }
+    }
+}
