@@ -1037,6 +1037,10 @@ impl Player {
                             format!("{:.0} 秒", self.played)
                         };
                         ui.label(total);
+                        let dm = if self.show_danmaku { "弹✓" } else { "弹" };
+                        if ui.button(dm).on_hover_text("弹幕开 / 关").clicked() {
+                            self.show_danmaku = !self.show_danmaku;
+                        }
                         if ui.button("⏭").on_hover_text("回到最新").clicked() {
                             act.jump_live = true;
                         }
@@ -1076,6 +1080,8 @@ impl Player {
                         });
                     }
                     let mut q = self.quality;
+                    ui.checkbox(&mut self.show_danmaku, "弹幕")
+                        .on_hover_text("按播放进度叠加同名 .xml 里的弹幕（快捷键 D）");
                     ui.checkbox(&mut self.keep_aspect, "保持比例")
                         .on_hover_text("不勾就跟着窗口比例铺满，勾上按源比例居中（可能留黑边）");
                     egui::ComboBox::from_id_salt("rs_quality")
@@ -1253,6 +1259,26 @@ mod tests {
             let _ = ctx.run(input.clone(), |ctx| { p.ui(ctx, 0.70); });
             let _ = ctx.run(input, |ctx| { p.ui(ctx, 0.70); });
         }
+
+        // D 键要能翻开关：底栏那个「弹幕」勾选框读的就是这个字段
+        let before = p.show_danmaku;
+        {
+            let c = egui::Context::default();
+            // 事件必须挂在 RawInput 上：run() 会用新的 RawInput 覆盖 InputState，
+            // 直接往 input_mut 里 push 会在这一帧被冲掉
+            let mut ri = egui::RawInput::default();
+            ri.events.push(egui::Event::Key {
+                key: egui::Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            });
+            let _ = c.run(ri, |c| {
+                p.handle_keys(c);
+            });
+        }
+        assert_ne!(p.show_danmaku, before, "D 键没切到弹幕开关");
     }
 
     /// 这些测试都要真实 ffmpeg。缺了就直接失败：它们本来就是 `#[ignore]` 手动跑的，
