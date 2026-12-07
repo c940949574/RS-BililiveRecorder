@@ -39,14 +39,107 @@ pub struct PlayUrl {
     pub protocol: String,
 }
 
+// ---------------------------------------------------------------------------
+// 网络配置：C# 的 liveApiHost / timingApiTimeout / timingStreamConnect /
+// networkTransportUseSystemProxy / networkTransportBindAddress 落到 reqwest 上
+// ---------------------------------------------------------------------------
+
+/// B 站 API 主机。`liveApiHost` 允许运行时改（自建反代），而拼 URL 的地方散在几个
+/// 函数里，所以用一份进程级变量承载；读写都走锁，改完立即对所有线程生效。
+static API_HOST: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
+
+const DEFAULT_API_HOST: &str = "https://api.live.bilibili.com";
+
+pub fn set_api_host(host: &str) {
+    let h = host.trim().trim_end_matches('/');
+    let h = if h.is_empty() { DEFAULT_API_HOST } else { h };
+    let lock = API_HOST.get_or_init(|| std::sync::RwLock::new(DEFAULT_API_HOST.to_string()));
+    if let Ok(mut g) = lock.write() {
+        *g = h.to_string();
+    }
+}
+
+pub fn api_host() -> String {
+    API_HOST
+        .get_or_init(|| std::sync::RwLock::new(DEFAULT_API_HOST.to_string()))
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| DEFAULT_API_HOST.to_string())
+}
+
+/// 从 global 配置推导出的网络参数，字段与 C# 一一对应：
+/// - `timingApiTimeout`(ms) → API 请求总超时，默认 10000
+/// - `timingStreamConnect`(ms) → TCP 连接超时，默认 5000
+/// - `networkTransportUseSystemProxy` → 是否走环境代理，默认 false
+/// - `networkTransportBindAddress` → 出站绑定本地地址，默认空
+#[derive(Debug, Clone)]
+pub struct NetCfg {
+    pub api_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub use_system_proxy: bool,
+    pub bind_address: Option<std::net::IpAddr>,
+}
+
+impl Default for NetCfg {
+    fn default() -> Self {
+        Self {
+            api_timeout: Duration::from_millis(10_000),
+            connect_timeout: Duration::from_millis(5_000),
+            use_system_proxy: false,
+            bind_address: None,
+        }
+    }
+}
+
+impl NetCfg {
+    /// 超时统一按毫秒读，非法值（0 / 负数）回落到默认，上限 10 分钟
+    pub fn from_store(store: &crate::config_api::ConfigStore) -> Self {
+        let ms = |key: &str, def: u64| -> Duration {
+            let v = store.i64_opt(key);
+            Duration::from_millis(if v <= 0 { def } else { (v as u64).clamp(500, 600_000) })
+        };
+        let bind = store.str_opt("networkTransportBindAddress");
+        Self {
+            api_timeout: ms("timingApiTimeout", 10_000),
+            connect_timeout: ms("timingStreamConnect", 5_000),
+            use_system_proxy: store.bool_opt("networkTransportUseSystemProxy"),
+            bind_address: bind.trim().parse().ok(),
+        }
+    }
+
+    fn builder(&self) -> reqwest::blocking::ClientBuilder {
+        let b = reqwest::blocking::Client::builder()
+            .user_agent(UA)
+            .connect_timeout(self.connect_timeout);
+        // C# 默认「不用系统代理」，而 reqwest 默认会读 HTTP(S)_PROXY 环境变量。
+        // 所以 false 时必须显式 no_proxy，否则两边行为不一致。
+        let b = if self.use_system_proxy { b } else { b.no_proxy() };
+        match self.bind_address {
+            Some(ip) => b.local_address(ip),
+            None => b,
+        }
+    }
+
+    /// 调 API 用：总超时 = `timingApiTimeout`
+    pub fn client(&self) -> reqwest::blocking::Client {
+        self.builder()
+            .timeout(self.api_timeout)
+            .build()
+            .expect("构造 HTTP client 失败")
+    }
+
+    /// 拉流用：timeout 是「读空闲」语义，由看门狗时长决定，与 timingApiTimeout 无关
+    pub fn stream_client(&self, idle: Duration) -> reqwest::blocking::Client {
+        self.builder()
+            .timeout(idle)
+            .build()
+            .expect("构造 HTTP client 失败")
+    }
+}
+
+/// 默认网络配置的 client（离线命令和测试用）
 pub fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .user_agent(UA)
-        // 拉流时如果 20 秒一个字节都没有，就当断了
-        .timeout(Duration::from_secs(20))
-        .connect_timeout(Duration::from_secs(8))
-        .build()
-        .expect("构造 HTTP client 失败")
+    NetCfg::default().client()
 }
 
 /// 拉流专用 client：空闲多久没数据算断流，由 `timingWatchdogTimeout` 决定。
@@ -54,12 +147,7 @@ pub fn client() -> reqwest::blocking::Client {
 /// 这个 timeout 是「读空闲」语义——连着的流只要在持续吐数据就不会被砍，
 /// 反过来流挂住不再吐字节时，到点就返回错误，交给上层重连。看门狗就是靠它实现的。
 pub fn client_with_idle_timeout(idle: Duration) -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .user_agent(UA)
-        .timeout(idle)
-        .connect_timeout(Duration::from_secs(8))
-        .build()
-        .expect("构造 HTTP client 失败")
+    NetCfg::default().stream_client(idle)
 }
 
 fn get_json(c: &reqwest::blocking::Client, url: &str) -> Result<serde_json::Value, String> {
@@ -97,7 +185,8 @@ pub fn room_base_info(c: &reqwest::blocking::Client, ids: &[i64]) -> Result<Vec<
         .collect::<Vec<_>>()
         .join("&");
     let url = format!(
-        "https://api.live.bilibili.com/xlive/web-room/v1/index/getRoomBaseInfo?{}&req_biz=web_room_componet",
+        "{}/xlive/web-room/v1/index/getRoomBaseInfo?{}&req_biz=web_room_componet",
+        api_host(),
         list
     );
     let v = get_json(c, &url)?;
@@ -136,7 +225,8 @@ pub fn room_base_info(c: &reqwest::blocking::Client, ids: &[i64]) -> Result<Vec<
 /// 压根没有 "6" 这个 key，所以拿配置里的号去比对永远匹配不上。
 pub fn resolve_room_id(c: &reqwest::blocking::Client, room_id: i64) -> Result<i64, String> {
     let url = format!(
-        "https://api.live.bilibili.com/room/v1/Room/get_info?room_id={}",
+        "{}/room/v1/Room/get_info?room_id={}",
+        api_host(),
         room_id
     );
     let v = get_json(c, &url)?;
@@ -261,7 +351,8 @@ fn play_url_once(
     allowed: &[WantQn],
 ) -> Result<Option<(bool, i64, PlayUrl)>, String> {
     let url = format!(
-        "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id={}&protocol=0,1&format=0,1,2&codec=0,1&qn=10000&platform=web&ptype=8&dolby=5&panorama=1",
+        "{}/xlive/web-room/v2/index/getRoomPlayInfo?room_id={}&protocol=0,1&format=0,1,2&codec=0,1&qn=10000&platform=web&ptype=8&dolby=5&panorama=1",
+        api_host(),
         room_id
     );
     let v = get_json(c, &url)?;
@@ -477,6 +568,58 @@ pub fn download_to_file(
     };
     let _ = file.flush();
     Ok((total, reason))
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 网络四键必须真的被读进 NetCfg：默认值对齐 C# V3，覆盖值优先
+    #[test]
+    fn net_cfg_reads_network_keys() {
+        let mut s = crate::config_api::ConfigStore::new();
+
+        let d = NetCfg::from_store(&s);
+        assert_eq!(d.api_timeout, Duration::from_millis(10_000), "timingApiTimeout 默认 10s");
+        assert_eq!(d.connect_timeout, Duration::from_millis(5_000), "timingStreamConnect 默认 5s");
+        assert!(!d.use_system_proxy, "C# 默认不用系统代理");
+        assert!(d.bind_address.is_none());
+
+        s.patch(&json!({
+            "optionalTimingApiTimeout": { "hasValue": true, "value": 3000 },
+            "optionalTimingStreamConnect": { "hasValue": true, "value": 1500 },
+            "optionalNetworkTransportUseSystemProxy": { "hasValue": true, "value": true },
+            "optionalNetworkTransportBindAddress": { "hasValue": true, "value": "127.0.0.1" }
+        }));
+        let o = NetCfg::from_store(&s);
+        assert_eq!(o.api_timeout, Duration::from_millis(3000));
+        assert_eq!(o.connect_timeout, Duration::from_millis(1500));
+        assert!(o.use_system_proxy);
+        assert_eq!(o.bind_address.map(|ip| ip.to_string()).as_deref(), Some("127.0.0.1"));
+    }
+
+    /// 非法值不能把进程带进「0 秒超时」的死路
+    #[test]
+    fn net_cfg_clamps_bad_values() {
+        let mut s = crate::config_api::ConfigStore::new();
+        s.patch(&json!({
+            "optionalTimingApiTimeout": { "hasValue": true, "value": 0 },
+            "optionalTimingStreamConnect": { "hasValue": true, "value": -5 }
+        }));
+        let c = NetCfg::from_store(&s);
+        assert_eq!(c.api_timeout, Duration::from_millis(10_000), "0 应回落到默认");
+        assert_eq!(c.connect_timeout, Duration::from_millis(5_000), "负数应回落到默认");
+    }
+
+    /// liveApiHost 是进程级变量，空串要回落到官方主机
+    #[test]
+    fn api_host_switches_and_falls_back() {
+        set_api_host("https://mirror.example.com/");
+        assert_eq!(api_host(), "https://mirror.example.com", "尾部斜杠要削掉");
+        set_api_host("   ");
+        assert_eq!(api_host(), "https://api.live.bilibili.com", "空值回落官方");
+    }
 }
 
 #[cfg(test)]

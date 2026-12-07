@@ -378,7 +378,7 @@ impl DmSession {
             while !shared.stop.load(Ordering::Relaxed) {
                 let mut conn = match crate::danmaku::DanmakuConn::connect_with_cookie(
                     &client,
-                    crate::danmaku::DEFAULT_API_HOST,
+                    &crate::bili::api_host(),
                     room_id,
                     "",
                     crate::bili::UA,

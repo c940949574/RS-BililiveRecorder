@@ -486,6 +486,8 @@ fn main() {
             app.cutting = cutting;
 
             // 弹幕：默认不录（与 C# 的 /api/config/default 一致），要在 GUI 里勾
+            // liveApiHost 允许自建反代；拼 URL 的地方读进程级变量，这里刷一次
+            crate::bili::set_api_host(&store.str_opt("liveApiHost"));
             app.dm_cfg = dm_cfg_from(&store);
             if app.dm_cfg.enabled {
                 let with_cookie = !app.dm_cfg.cookie.trim().is_empty();
@@ -932,6 +934,8 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             app.cfg.patch(&patch);
             // 分段策略要立刻生效，别等重启
             app.cutting = app.cfg.cutting_limits();
+            // 反代地址同理：改完下一个请求就用新主机
+            crate::bili::set_api_host(&app.cfg.str_opt("liveApiHost"));
             // 弹幕同理：GUI 里刚勾上的开关、刚填的 cookie，下一轮录制就该用上
             let dm = dm_cfg_from(&app.cfg);
             app.dm_cfg = dm;

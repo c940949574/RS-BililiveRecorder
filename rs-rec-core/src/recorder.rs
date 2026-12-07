@@ -13,10 +13,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::bili;
 use crate::App;
 
-/// 轮询间隔
-const POLL: Duration = Duration::from_secs(5);
-/// 断流后等多久重连
-const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+/// 轮询间隔：`timingCheckInterval`（秒），C# 默认 180。钳在 2 秒~1 小时——
+/// 设成 0 会把取流接口打爆，设成一天等于不刷新。
+fn poll_interval(cfg: &crate::config_api::ConfigStore) -> Duration {
+    let s = cfg.i64_opt("timingCheckInterval");
+    Duration::from_secs(if s <= 0 { 180 } else { (s as u64).clamp(2, 3600) })
+}
+
+/// 断流后等多久重连：`timingStreamRetry`（毫秒），C# 默认 6000。
+fn reconnect_delay(cfg: &crate::config_api::ConfigStore) -> Duration {
+    let ms = cfg.i64_opt("timingStreamRetry");
+    Duration::from_millis(if ms <= 0 { 6_000 } else { (ms as u64).clamp(500, 600_000) })
+}
 
 /// 把 `titleFilterPatterns` 的多行文本编译成正则表：跳过空行，非法正则静默丢弃
 /// （一条写错不该让进程崩，也不该把其他规则一起废掉）。
@@ -88,9 +96,17 @@ fn save_cover_file(
 
 pub fn spawn(core: Arc<Mutex<App>>) {
     std::thread::spawn(move || {
-        let client = bili::client();
+        // 对齐 C# Room.cs:99-104：启动错峰 ~1.5 秒后立刻刷一次，之后才按
+        // TimingCheckInterval 周期跑。否则默认 180 秒意味着开机三分钟房间名还是空的。
+        let mut first_round = true;
         loop {
-            std::thread::sleep(POLL);
+            // 每轮按当前配置重建：GUI 改了超时/代理/主机，不用重启进程就生效。
+            let (poll, client) = {
+                let app = core.lock().unwrap();
+                (poll_interval(&app.cfg), bili::NetCfg::from_store(&app.cfg).client())
+            };
+            std::thread::sleep(if first_round { Duration::from_millis(1500) } else { poll });
+            first_round = false;
 
             let (ids, unresolved): (Vec<i64>, Vec<i64>) = {
                 let app = core.lock().unwrap();
@@ -302,14 +318,16 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         let play = match bili::play_url_with(&client, real_id, &wanted) {
             Ok(Some(p)) => p,
             Ok(None) => {
-                std::thread::sleep(RECONNECT_DELAY);
+                let d = { let app = core.lock().unwrap(); reconnect_delay(&app.cfg) };
+                std::thread::sleep(d);
                 continue;
             }
             Err(e) => {
                 let mut app = core.lock().unwrap();
                 app.log("Warn", format!("房间 {} 取流地址失败: {}", room_id, e));
                 drop(app);
-                std::thread::sleep(RECONNECT_DELAY);
+                let d = { let app = core.lock().unwrap(); reconnect_delay(&app.cfg) };
+                std::thread::sleep(d);
                 continue;
             }
         };
@@ -562,7 +580,7 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         let stream_client = {
             let app = core.lock().unwrap();
             let ms = app.cfg.i64_opt("timingWatchdogTimeout").clamp(1000, 600_000) as u64;
-            bili::client_with_idle_timeout(Duration::from_millis(ms))
+            bili::NetCfg::from_store(&app.cfg).stream_client(Duration::from_millis(ms))
         };
 
         // 标题切段：配置是 global 的 cuttingByTitle，默认关。
@@ -618,7 +636,8 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 }
                 // 失败重连退避：3s → 6s → 12s → 24s（封顶 30s）。
                 // 固定 3 秒在网络抖动或风控期间会把取流接口打爆，反而更难恢复。
-                let backoff = RECONNECT_DELAY
+                let base = reconnect_delay(&app.cfg);
+                let backoff = base
                     .saturating_mul(1u32 << fail_streak.min(3))
                     .min(Duration::from_secs(30));
                 app.log(
@@ -720,7 +739,10 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
 
         match out.reason {
             bili::StopReason::Stopped => break,
-            _ => std::thread::sleep(RECONNECT_DELAY),
+            _ => {
+                let d = { let app = core.lock().unwrap(); reconnect_delay(&app.cfg) };
+                std::thread::sleep(d)
+            }
         }
     }
 
@@ -876,6 +898,46 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 轮询与重连间隔必须来自配置，而不是写死的 5s / 3s
+    #[test]
+    fn poll_and_reconnect_follow_config() {
+        let mut s = crate::config_api::ConfigStore::new();
+        assert_eq!(poll_interval(&s), Duration::from_secs(180), "C# 默认 180 秒");
+        assert_eq!(reconnect_delay(&s), Duration::from_millis(6000), "C# 默认 6000 毫秒");
+
+        s.patch(&json!({
+            "optionalTimingCheckInterval": { "hasValue": true, "value": 30 },
+            "optionalTimingStreamRetry": { "hasValue": true, "value": 2000 }
+        }));
+        assert_eq!(poll_interval(&s), Duration::from_secs(30));
+        assert_eq!(reconnect_delay(&s), Duration::from_millis(2000));
+    }
+
+    /// 边界：0 回落默认，过小/过大被钳住，不能让轮询变忙等或变永不
+    #[test]
+    fn poll_and_reconnect_are_clamped() {
+        let mut s = crate::config_api::ConfigStore::new();
+        s.patch(&json!({
+            "optionalTimingCheckInterval": { "hasValue": true, "value": 0 },
+            "optionalTimingStreamRetry": { "hasValue": true, "value": 1 }
+        }));
+        assert_eq!(poll_interval(&s), Duration::from_secs(180), "0 回落默认");
+        assert_eq!(reconnect_delay(&s), Duration::from_millis(500), "过小钳到 0.5 秒");
+
+        s.patch(&json!({
+            "optionalTimingCheckInterval": { "hasValue": true, "value": 999999 },
+            "optionalTimingStreamRetry": { "hasValue": true, "value": 9999999 }
+        }));
+        assert_eq!(poll_interval(&s), Duration::from_secs(3600), "上限 1 小时");
+        assert_eq!(reconnect_delay(&s), Duration::from_millis(600_000), "上限 10 分钟");
+    }
 }
 
 #[cfg(test)]
