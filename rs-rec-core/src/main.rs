@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use cli::{cli_autofix, cli_bili, cli_danmaku, cli_hls, cli_pull, pad, truncate};
 use httpc::probe;
 
+mod amf;
 mod autofix;
 mod bili;
 mod cli;

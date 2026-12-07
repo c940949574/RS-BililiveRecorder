@@ -404,19 +404,21 @@ pub(crate) fn cli_autofix(input: PathBuf, output: Option<PathBuf>) {
                 r.duplicate_chunks, r.duplicate_headers
             );
             println!(
-                "  时间戳  修正跳变 {} 次 · 末帧 {} ms（约 {:.1} 秒）",
+                "  时间戳  修正跳变 {} 次 · 总时长 {:.1} 秒",
                 r.timestamp_jumps,
-                r.last_timestamp_ms,
-                r.last_timestamp_ms as f64 / 1000.0
+                r.duration_ms as f64 / 1000.0
             );
-            if r.tags_in > 0 && r.tags_out + r.duplicate_chunks + r.duplicate_headers != r.tags_in {
-                println!(
-                    "  注意    有 {} 个 tag 读不出（文件尾部可能被截断）",
-                    r.tags_in - r.tags_out - r.duplicate_chunks - r.duplicate_headers
-                );
+            let meta = match r.metadata {
+                autofix::MetaOutcome::Rewritten => {
+                    "已重算 duration 与码率，删除 keyframes / filesize".to_string()
+                }
+                autofix::MetaOutcome::Kept => "原有元数据解析不了，按原样保留".to_string(),
+                autofix::MetaOutcome::Created => "原文件没有元数据，已新建最小版本".to_string(),
+            };
+            println!("  元数据  {}", meta);
+            if r.scripts_dropped > 1 {
+                println!("           （原有 {} 个 script tag，只保留开头重写的一个）", r.scripts_dropped);
             }
-            println!();
-            println!("提示: onMetaData 里的时长仍是原值，播放器按索引拖动可能不准（下一步补）");
         }
         Err(e) => {
             eprintln!("修复失败: {e}");
