@@ -1,5 +1,11 @@
 mode: ContinuousDelivery
 increment: Patch
+# 关掉「把版本号写回构建系统」：GitHubActions 那个 agent 的做法是往
+# $GITHUB_ENV 指向的临时文件里 AppendAllText，多项目并行构建时几个进程
+# 同时追加同一个文件，Windows 上直接撞文件锁——
+# IOException: The process cannot access the file ... used by another process
+# 这个构建流水线不靠 GitVersion 改 build number，关掉就一劳永逸。
+update-build-number: false
 branches:
   develop:
     mode: ContinuousDelivery
