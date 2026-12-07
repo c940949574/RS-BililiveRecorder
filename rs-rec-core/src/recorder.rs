@@ -559,31 +559,35 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             bili::client_with_idle_timeout(Duration::from_millis(ms))
         };
 
+        // 标题切段：配置是 global 的 cuttingByTitle，默认关。
+        // FLV 与 HLS 两条路径共用，切点分别落在 FLV 关键帧 / HLS 关键帧分片上。
+        let cut_by_title = {
+            let app = core.lock().unwrap();
+            app.cfg.bool_opt("cuttingByTitle")
+        };
+        let core_title = core.clone();
+        let title_of = move || {
+            let app = core_title.lock().unwrap();
+            app.rooms
+                .iter()
+                .find(|r| r.room_id == room_id)
+                .and_then(|r| r.live_title.clone())
+                .unwrap_or_default()
+        };
+
         let res = if is_hls {
             crate::hls::record_hls(
                 &stream_client,
                 &play.url,
                 limits,
                 &stop,
+                cut_by_title,
+                title_of,
                 &mut next_path_fn,
                 &mut progress_fn,
                 &mut seg_hook,
             )
         } else {
-            // 标题切段：配置是 global 的 cuttingByTitle，默认关
-            let cut_by_title = {
-                let app = core.lock().unwrap();
-                app.cfg.bool_opt("cuttingByTitle")
-            };
-            let core_title = core.clone();
-            let title_of = move || {
-                let app = core_title.lock().unwrap();
-                app.rooms
-                    .iter()
-                    .find(|r| r.room_id == room_id)
-                    .and_then(|r| r.live_title.clone())
-                    .unwrap_or_default()
-            };
             crate::session::record_session(
                 &stream_client,
                 &play.url,

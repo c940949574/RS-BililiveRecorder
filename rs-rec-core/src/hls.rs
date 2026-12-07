@@ -268,11 +268,13 @@ fn shift_tfdt(buf: &mut [u8], base: &mut HashMap<u32, u64>) -> Result<(), String
 }
 
 /// 录制一路 HLS 直播，直到 stop / 断流 / 出错。
-pub fn record_hls<F, G, H>(
+pub fn record_hls<F, G, H, I>(
     client: &reqwest::blocking::Client,
     m3u8_url: &str,
     limits: Limits,
     stop: &AtomicBool,
+    cut_by_title: bool,
+    title_of: I,
     mut next_path: F,
     mut on_progress: G,
     mut on_segment: H,
@@ -281,6 +283,7 @@ where
     F: FnMut() -> PathBuf,
     G: FnMut(u64, u64),
     H: FnMut(&SegmentInfo),
+    I: Fn() -> String,
 {
     // master playlist 先剥一层，拿到真正带分片的那路 m3u8
     let resolved = resolve_master(client, m3u8_url)?;
@@ -303,6 +306,9 @@ where
     let mut segments: Vec<SegmentInfo> = Vec::new();
     let mut total_bytes: u64 = 0;
     let mut last_report = Instant::now();
+    // 按标题切段：记住本段开始时的标题，之后变了才切
+    let mut seg_title: Option<String> = None;
+    let mut last_title_check = Instant::now();
 
     // 诊断计数：服务模式下 stderr 重定向到文件就能看到丢了多少片
     let mut n_ok: u64 = 0;
@@ -502,11 +508,21 @@ where
                 break;
             }
 
-            // 该切段了吗？只在关键帧分片上切
-            if file.is_some()
-                && seg.key
-                && limits.over(seg_started.elapsed().as_secs_f64(), seg_bytes)
-            {
+            // 该切段了吗？只在关键帧分片上切（HLS 分片本身从关键帧开始）
+            let mut split_now = false;
+            if file.is_some() && seg.key {
+                if limits.over(seg_started.elapsed().as_secs_f64(), seg_bytes) {
+                    split_now = true;
+                } else if cut_by_title
+                    && seg_title.is_some()
+                    && last_title_check.elapsed() >= Duration::from_secs(2)
+                {
+                    // 节流 2 秒：标题不会一秒一变，没必要每片都抢一次 App 锁
+                    last_title_check = Instant::now();
+                    split_now = seg_title.as_deref() != Some(title_of().as_str());
+                }
+            }
+            if split_now {
                 close_segment(
                     &mut file,
                     &mut segments,
@@ -538,6 +554,10 @@ where
                 seg_first_seq = seg.seq;
                 seg_started = Instant::now();
                 tfdt_base.clear();
+                // 新段以这一刻的标题为基准
+                if cut_by_title {
+                    seg_title = Some(title_of());
+                }
             }
 
             // 用预取结果；没下到的这一片跳过（不让整段卡死）

@@ -30,10 +30,11 @@ RS 录播姬是 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveR
 - 查找房间：按标题、主播名、房间号搜索，可切排序方式与状态筛选
 - 录制策略：标准 / 原始数据两种录制模式，按时长自动分段（默认 39 分钟）、按标题变化分段、弹幕记录
 - 画质优先级：`recordingQuality` 按 `avc10000,hevc10000` 这种「编码+档位」顺序挑流；配置的档位全都不存在时回退到「FLV 优先、qn 最高」，不会为了死等某一档而错过整场
-- 标题过滤与分段：`titleFilterPatterns` 命中就不录（黑名单，按行拆分多条正则），`cuttingByTitle` 在标题变化时切新文件——切点只落在视频关键帧上，保证新文件第一帧能解
+- 标题过滤与分段：`titleFilterPatterns` 命中就不录（黑名单，按行拆分多条正则），`cuttingByTitle` 在标题变化时切新文件——FLV 与 HLS 两条路径都支持，切点只落在视频关键帧上，保证新文件第一帧能解
 - 看门狗：`timingWatchdogTimeout` 是「读空闲」语义，流挂住不再吐字节就到点断开重连，不会一卡几十分钟
 - 封面：`saveStreamCover` 开录时把直播间封面存成与录像同名的 `.cover.jpg`，下载失败重试 3 次
 - 弹幕原始数据：`recordDanmakuRaw` 会给 XML 每个元素加 `raw` 属性，塞进原始 JSON（弹幕取 `info` 数组，SC / 礼物 / 上舰取 `data` 对象）
+- 礼物消息：新旧两种编码都认——`SEND_GIFT`（JSON）和 `SEND_GIFT_V2`（`data.pb` 是 base64 的 protobuf，按官方 `SendGiftBroadcast` 字段号解，一条消息带多件礼物时逐件写 `<gift>`）
 - 文件名模板：Fluid 模板，支持房间子目录，可「用示例数据测试」即时预览结果
 - 高级设置：网络、时序、用户脚本、Webhook，每一项都能跟随全局或按房间单独覆盖
 - 导入旧配置：整体导入，或「仅导入房间」——只把房间按房间号合并进现有配置，保留当前的全局录制设置

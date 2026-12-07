@@ -24,7 +24,8 @@ rs-rec-core.exe run --bind 7670 --config-override config.json D:\录播姬
 | 文件名模板 | ✅ | Fluid 子集，官方默认模板可原样渲染；留空用「主播名_时间_标题」 |
 | 弹幕录制 | ✅ | 与视频同名 `.xml`，格式对齐官方 `BasicDanmakuWriter`；开关改完即时生效；`RecordDanmakuRaw` 加 `raw` 属性 |
 | 画质优先级 | ✅ | `RecordingQuality`（`codec+qn` 逗号串，顺序即优先级），全不命中回退到 FLV 优先、qn 最高 |
-| 标题过滤 / 按标题切段 | ✅ | `TitleFilterPatterns` 黑名单（按行多条正则），`CuttingByTitle` 在关键帧处切新文件 |
+| 标题过滤 / 按标题切段 | ✅ | `TitleFilterPatterns` 黑名单（按行多条正则），`CuttingByTitle` 在关键帧处切新文件；FLV 与 HLS 都生效 |
+| 礼物消息 | ✅ | `SEND_GIFT`（JSON）与 `SEND_GIFT_V2`（`data.pb` base64 protobuf）都解析，一条多礼物逐件落 `<gift>` |
 | 看门狗 | ✅ | `TimingWatchdogTimeout` 是读空闲语义，流不吐字节就到点断开重连 |
 | 封面保存 | ✅ | `SaveStreamCover` 存成同名 `.cover.jpg`，失败重试 3 次 |
 | Webhook V1 / V2 | ✅ | 文件级 + 六种生命周期事件 |
@@ -96,6 +97,8 @@ rs-rec-core.exe run --bind 7670 --config-override config.json D:\录播姬
 实测（单路 HLS，60 秒）：**轮询 119 次、CPU 0.312 秒、72 片、失败 0、漏片 0**。
 
 **B 站 fMP4 的对外地址常常是 master playlist**，里面没有 `EXT-X-MAP`，不先剥一层会被误判成"取不到 init 段"直接失败。
+
+**`SEND_GIFT_V2` 只能解 protobuf**。JSON 外壳里除了 `dmscore` 什么都没有，礼物内容全在 `data.pb`（base64 的 `bilibili.live.gift.v1.SendGiftBroadcast`）。字段号以官方 `BililiveRecorder.Core/Api/Danmaku/SendGiftV2Broadcast.cs` 为准，不要凭样本猜。实测一条（德云色 545068，2026-12-07）：广播 `#1` uid、`#2` 用户名、`#10` 礼物项、`#11` switch；礼物项 `#1` id、`#2` 名称、`#3` 数量、`#5` 单价、`#7` 总价、`#8` 币种（`gold`）。一条消息可能带多件礼物，所以要能拆出多条 `<gift>`。
 
 **HLS 分片必须并行下载、串行写盘**。一片下完再下下一片，4K 流单轮 8 片就是 8 个 RTT 串起来，很容易追不上直播进度。
 现在每轮先并发拉齐（`std::thread::scope` + 共享连接池），再按 `seq` 顺序写文件 —— 下载可乱序，写盘不能乱，否则 moof/mdat 顺序错，播放器直接不认。

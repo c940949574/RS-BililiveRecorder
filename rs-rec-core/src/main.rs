@@ -1358,27 +1358,42 @@ fn cli_danmaku(room: i64, secs: f64, out: Option<PathBuf>) {
     let deadline = Instant::now() + Duration::from_secs_f64(secs.max(1.0));
     let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     let mut samples: Vec<String> = Vec::new();
+    let mut gift_samples: Vec<String> = Vec::new();
 
     while Instant::now() < deadline {
         let mut cmds: Vec<String> = Vec::new();
         let mut sample_out: Vec<String> = Vec::new();
+        let mut gift_out: Vec<String> = Vec::new();
         let r = conn.pump(Duration::from_millis(500), &mut |json: &str| {
             if let Some(w) = writer.as_mut() {
                 w.on_json(json);
             }
             let v = serde_json::from_str::<serde_json::Value>(json).ok();
-            let cmd = v
+            let raw_cmd = v
                 .as_ref()
                 .and_then(|v| v.get("cmd").and_then(|x| x.as_str()))
-                .map(|s| s.split(':').next().unwrap_or(s).to_string())
-                .unwrap_or_else(|| "?".to_string());
+                .unwrap_or("?")
+                .to_string();
+            let cmd = raw_cmd
+                .split(':')
+                .next()
+                .unwrap_or(raw_cmd.as_str())
+                .to_string();
             if samples.len() + sample_out.len() < 3 && cmd == "DANMU_MSG" {
                 // 聊天类消息完整打出来：uid 来源字段要能看清原始结构
                 sample_out.push(json.to_string());
             }
+            // 礼物/上舰类：这些是 protobuf（base64），要拿到原文才能逆推字段号
+            let giftish = raw_cmd.contains("GIFT")
+                || raw_cmd.contains("GUARD")
+                || raw_cmd.contains("SUPER_CHAT");
+            if giftish && gift_samples.len() + gift_out.len() < 6 {
+                gift_out.push(json.to_string());
+            }
             cmds.push(cmd);
         });
         samples.extend(sample_out);
+        gift_samples.extend(gift_out);
         if let Err(e) = r {
             eprintln!("收包中断: {e}");
             break;
@@ -1411,6 +1426,9 @@ fn cli_danmaku(room: i64, secs: f64, out: Option<PathBuf>) {
     for (i, x) in samples.iter().enumerate() {
         println!("  样例{}: {}", i + 1, x);
     }
+    for (i, x) in gift_samples.iter().enumerate() {
+        println!("  礼物样例{}: {}", i + 1, x);
+    }
 }
 
 fn cli_hls(url: &str, secs: f64, out: PathBuf) {
@@ -1434,6 +1452,8 @@ fn cli_hls(url: &str, secs: f64, out: PathBuf) {
         url,
         lim,
         &stop,
+        false,
+        || String::new(),
         || {
             idx += 1;
             if idx == 1 {
@@ -1514,6 +1534,8 @@ fn cli_pull(room: i64, secs: f64, out: PathBuf) {
             &p.url,
             crate::session::Limits::default(),
             &stop,
+            false,
+            || String::new(),
             || {
                 idx += 1;
                 if idx == 1 {

@@ -133,6 +133,156 @@ fn raw_payload(json: &str) -> Option<String> {
     serde_json::to_string(part).ok()
 }
 
+/// 一条 JSON 可能拆出多条事件：`SEND_GIFT_V2` 的 protobuf 里允许一次带多件礼物
+/// （盲盒批量结果就是这种），官方 C# 也是每件写一个 `<gift>` 元素。
+pub fn parse_events(json: &str) -> Vec<Event> {
+    let v: serde_json::Value = match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let cmd_raw = match v.get("cmd").and_then(|x| x.as_str()) {
+        Some(c) => c,
+        None => return Vec::new(),
+    };
+    if cmd_raw.split(':').next().unwrap_or(cmd_raw) == "SEND_GIFT_V2" {
+        return parse_gift_v2(&v);
+    }
+    parse_event(json).into_iter().collect()
+}
+
+/// 极简 protobuf 游标：只会 varint / length-delimited / skip，够读 SEND_GIFT_V2。
+struct Pb<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Pb<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Self { b, i: 0 }
+    }
+
+    fn done(&self) -> bool {
+        self.i >= self.b.len()
+    }
+
+    fn varint(&mut self) -> Option<u64> {
+        let mut r = 0u64;
+        let mut s = 0u32;
+        loop {
+            let c = *self.b.get(self.i)?;
+            self.i += 1;
+            r |= ((c & 0x7f) as u64) << s;
+            if c & 0x80 == 0 {
+                return Some(r);
+            }
+            s += 7;
+            if s >= 64 {
+                return None;
+            }
+        }
+    }
+
+    fn tag(&mut self) -> Option<(u64, u64)> {
+        let k = self.varint()?;
+        Some((k >> 3, k & 7))
+    }
+
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let l = self.varint()? as usize;
+        let end = self.i.checked_add(l)?;
+        if end > self.b.len() {
+            return None;
+        }
+        let d = &self.b[self.i..end];
+        self.i = end;
+        Some(d)
+    }
+
+    fn str(&mut self) -> Option<String> {
+        String::from_utf8(self.bytes()?.to_vec()).ok()
+    }
+
+    fn skip(&mut self, wt: u64) -> Option<()> {
+        match wt {
+            0 => self.varint().map(|_| ()),
+            1 => {
+                self.i = self.i.checked_add(8)?;
+                (self.i <= self.b.len()).then_some(())
+            }
+            2 => self.bytes().map(|_| ()),
+            5 => {
+                self.i = self.i.checked_add(4)?;
+                (self.i <= self.b.len()).then_some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 抽 `data.pb`，按官方 `SendGiftV2Broadcast` 的字段号解：
+/// 广播 #1 uid / #2 uname / #10 礼物项 / #11 switch；礼物项 #2 名称 / #3 数量。
+fn parse_gift_v2(v: &serde_json::Value) -> Vec<Event> {
+    use base64::Engine as _;
+    let pb = v
+        .get("data")
+        .and_then(|d| d.get("pb"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let raw = match base64::engine::general_purpose::STANDARD.decode(pb) {
+        Ok(b) => b,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut r = Pb::new(&raw);
+    let mut uid: i64 = 0;
+    let mut uname = String::new();
+    let mut gifts: Vec<(String, i64)> = Vec::new();
+
+    while !r.done() {
+        let Some((f, wt)) = r.tag() else { break };
+        match (f, wt) {
+            (1, 0) => uid = r.varint().unwrap_or(0) as i64,
+            (2, 2) => uname = r.str().unwrap_or_default(),
+            (10, 2) => {
+                let sub = r.bytes().unwrap_or(&[]);
+                let mut g = Pb::new(sub);
+                let mut name = String::new();
+                let mut num: i64 = 0;
+                while !g.done() {
+                    let Some((gf, gwt)) = g.tag() else { break };
+                    match (gf, gwt) {
+                        (2, 2) => name = g.str().unwrap_or_default(),
+                        (3, 0) => num = g.varint().unwrap_or(0) as i64,
+                        _ => {
+                            if g.skip(gwt).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !name.is_empty() {
+                    gifts.push((name, num));
+                }
+            }
+            _ => {
+                if r.skip(wt).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    gifts
+        .into_iter()
+        .map(|(gift_name, count)| Event::Gift {
+            uname: uname.clone(),
+            uid,
+            gift_name,
+            count,
+        })
+        .collect()
+}
+
 /// 按 `cmd` 分发。认不出来的返回 None（B 站消息类型几十种，绝大部分不需要落盘）。
 pub fn parse_event(json: &str) -> Option<Event> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -321,9 +471,10 @@ impl DmWriter {
 
     /// 处理一条原始 JSON；返回是否写入了内容。
     pub fn on_json(&mut self, json: &str) -> bool {
-        let Some(ev) = parse_event(json) else {
+        let evs = parse_events(json);
+        if evs.is_empty() {
             return false;
-        };
+        }
         let ts = self.ts();
         // 原始数据：官方把「弹幕的 info 数组 / 其他事件的 data 对象」塞进 raw 属性。
         // 只在开关打开时多解析一次，平时不付这个成本。
@@ -336,6 +487,26 @@ impl DmWriter {
         };
         let mut wrote = false;
         let mut line = String::with_capacity(256);
+        for ev in evs {
+            wrote |= self.push_event(&mut line, ev, ts, &raw_attr);
+        }
+
+        if wrote {
+            if self.w.write_all(line.as_bytes()).is_err() {
+                return false;
+            }
+            self.pending += 1;
+            if self.pending >= self.flush_every {
+                let _ = self.w.flush();
+                self.pending = 0;
+            }
+        }
+        wrote
+    }
+
+    /// 把一条事件追加成一行 XML；开关关掉的不写，返回是否写了。
+    fn push_event(&mut self, line: &mut String, ev: Event, ts: f64, raw_attr: &str) -> bool {
+        let mut wrote = false;
         match ev {
             Event::Dm {
                 text,
@@ -403,17 +574,6 @@ impl DmWriter {
                     self.count_guard += 1;
                     wrote = true;
                 }
-            }
-        }
-
-        if wrote {
-            if self.w.write_all(line.as_bytes()).is_err() {
-                return false;
-            }
-            self.pending += 1;
-            if self.pending >= self.flush_every {
-                let _ = self.w.flush();
-                self.pending = 0;
             }
         }
         wrote
@@ -776,6 +936,30 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         // 2026-12-07 = 1970 起第 20794 天
         assert_eq!(civil_from_days(20794), (2026, 12, 7));
+    }
+
+    #[test]
+    fn parses_send_gift_v2_protobuf() {
+        // 真实样本（德云色 545068，2026-12-07）：一条「粉丝团灯牌」
+        let pb = "CIGR5hQSEOaxn+WMly3oirHlt7LlvIAaSmh0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9mYWNlL2ExMTBkNDY3YjdhMjE3MjE3NzgxMjNlMWY0NDFhMDc0ZTAzZGJjOWEuanBnQiUIlbWVBCgaMgnlvrfkupHoibI4zKoYQMyqGEjxkaIDUMyqGFgBUv0FCLzzARIP57KJ5Lid5Zui54Gv54mMGAEgAShkMGQ4ZEIEZ29sZEoTNDg0NzIzNjI2NjUxMDcyOTcyOFC+29jYBlgBYjpiYXRjaDpnaWZ0OmNvbWJvX2lkOjQzNjE2Mzg1Ojg3Mzk0Nzc6MzExNjQ6MTc5NjYxNTYxNC4yODEzaApwZHgFhQEAAIA/iAEBkgEG5oqV5ZaCwAHL0buwAeoBHAoV6ICB5a6e5oao5Y6a55qE56yR56yREJW1lQSKArMCCJW1lQQSqwIKFeiAgeWunuaGqOWOmueahOeskeeskRJKaHR0cHM6Ly9pMC5oZHNsYi5jb20vYmZzL2ZhY2UvNTlkYTMyOWE1MzZiMTQ4YjBlOGQxOTE0M2I2ODZkMmRhMDZkYWQ5My5qcGcyYwoV6ICB5a6e5oao5Y6a55qE56yR56yREkpodHRwczovL2kwLmhkc2xiLmNvbS9iZnMvZmFjZS81OWRhMzI5YTUzNmIxNDhiMGU4ZDE5MTQzYjY4NmQyZGEwNmRhZDkzLmpwZzphCAISXWJpbGliaWxpIDIwMjLnmb7lpKdVUOS4u+OAgTIwMjLnm7Tmkq3lubTluqblvLnluZXkurrmsJTlpZZVUOS4u+OAgeiBjOS4mua4uOaIj+ino+ivtOWtmeS6mum+mZICBwiM4NcCEAGaAuUBCkpodHRwczovL3MxLmhkc2xiLmNvbS9iZnMvbGl2ZS9lMDUxZGZkNDU1NzY3OGY4ZWRjYWM0OTkzZWQwMGEwOTM1Y2JkOWNjLnBuZxJLaHR0cHM6Ly9pMC5oZHNsYi5jb20vYmZzL2xpdmUvMzJiNzk5MTIwZTE2MTRmYTYyNzViNmQxNWRhN2E1MmIyMWRkMDE5ZC53ZWJwKkpodHRwczovL2kwLmhkc2xiLmNvbS9iZnMvbGl2ZS84MTZmOGI3YWEyMTMyODg4ZmNlOTI4Y2RmYjE3YjljZjIxY2MwODIzLmdpZqoCFAgBEgcI9bfwAhACEgcIjODXAhABWAFqAggGerYCCIGR5hQSywEKEOaxn+WMly3oirHlt7LlvIASSmh0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9mYWNlL2ExMTBkNDY3YjdhMjE3MjE3NzgxMjNlMWY0NDFhMDc0ZTAzZGJjOWEuanBnMl4KEOaxn+WMly3oirHlt7LlvIASSmh0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9mYWNlL2ExMTBkNDY3YjdhMjE3MjE3NzgxMjNlMWY0NDFhMDc0ZTAzZGJjOWEuanBnOgsg////////////ARphCgnlvrfkupHoibIQGhjMqhgg8ZGiAyjMqhgwzKoYSAFQlbWVBGCuSXoJIzNGQjRGNjk5ggEJIzNGQjRGNjk5igEJIzNGQjRGNjk5kgEHI0ZGRkZGRpoBCSMzRkI0RjZFNg==";
+        let json = format!(
+            r#"{{"cmd":"SEND_GIFT_V2","danmu":{{"area":1}},"data":{{"dmscore":140,"pb":"{pb}"}}}}"#
+        );
+        let evs = parse_events(&json);
+        assert_eq!(evs.len(), 1, "应拆出一条礼物");
+        match &evs[0] {
+            Event::Gift { uname, uid, gift_name, count } => {
+                assert_eq!(uname, "江北-花已开");
+                assert_eq!(*uid, 43_616_385);
+                assert_eq!(gift_name, "粉丝团灯牌");
+                assert_eq!(*count, 1);
+            }
+            _ => panic!("应为礼物事件"),
+        }
+
+        // 没有 pb 的 V2、坏 base64 都不能炸
+        assert!(parse_events(r#"{"cmd":"SEND_GIFT_V2","data":{"dmscore":476}}"#).is_empty());
+        assert!(parse_events(r#"{"cmd":"SEND_GIFT_V2","data":{"pb":"not base64!"}}"#).is_empty());
     }
 }
 
