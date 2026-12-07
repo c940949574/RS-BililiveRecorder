@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -156,7 +156,7 @@ impl DmWriter {
         }
         // 过滤只作用在「本来会写进文件」的消息上：进场、点赞这类本来就不写的事件
         // 不算被过滤，否则 dropped 里全是噪声，看不出规则到底丢了什么。
-        if !self.opts.filter.is_empty() && self.opts.filter.iter().any(|r| r.is_match(json)) {
+        if !self.opts.filter.is_empty() && evs.iter().any(|ev| self.filter_hits(ev)) {
             self.push_dropped(json);
             return false;
         }
@@ -202,6 +202,21 @@ impl DmWriter {
             }
             self.pending_dropped = 0;
         }
+    }
+
+    /// 一条事件要不要被过滤。匹配对象是「昵称 + 空格 + 文本」，不是原始 JSON：
+    /// JSON 里文本字段排在昵称前面，XML 里昵称属性排在文本前面，直接怼原始串
+    /// 总有一边写不对（写成 `user="鲨鲨泥".*进来了` 就永远不命中）。按人读的顺序
+    /// 拼起来，规则写成「谁 说了什么」就对了。
+    fn filter_hits(&self, ev: &Event) -> bool {
+        let Event::Dm { text, uname, .. } = ev else {
+            return false;
+        };
+        let mut s = String::with_capacity(uname.len() + text.len() + 1);
+        s.push_str(uname);
+        s.push(' ');
+        s.push_str(text);
+        self.opts.filter.iter().any(|r| r.is_match(&s))
     }
 
     /// 把一条事件追加成一行 XML；开关关掉的不写，返回是否写了。
@@ -407,7 +422,9 @@ struct DmInner {
     connects: AtomicU64,
     errors: AtomicU64,
     last_error: Mutex<String>,
-    opts: WriteOpts,
+    /// 落盘参数（开关、攒批、过滤正则）。分段时会被重算一次，
+    /// 所以这里是 RwLock：写只在换段那次，读（每条弹幕）只拿读锁。
+    opts: RwLock<WriteOpts>,
     /// 当前 WebSocket 是否连着
     conn_up: AtomicBool,
     /// 最近一次收到任何包的时间（Unix 毫秒），用来识别“连上但一个字节都不推”的死连接
@@ -421,6 +438,12 @@ pub struct DmSink(Arc<DmInner>);
 impl DmSink {
     /// 换段：旧文件收尾，新文件开张。
     pub fn switch_to(&self, path: &Path, meta: &RoomMeta) -> Result<(), String> {
+        let opts = self
+            .0
+            .opts
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| "弹幕配置锁坏了".to_string())?;
         let mut g = self.0.writer.lock().map_err(|_| "弹幕写入锁坏了".to_string())?;
         if let Some(mut old) = g.take() {
             old.finish();
@@ -431,12 +454,30 @@ impl DmSink {
                 t.3 += old.count_guard;
             }
         }
-        match DmWriter::create(path, meta, self.0.opts.clone()) {
+        match DmWriter::create(path, meta, opts) {
             Ok(w) => {
                 *g = Some(w);
                 Ok(())
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// 换配置：下一次 `switch_to`（也就是下一个录制分段）开始生效。
+    /// 只替换落盘参数，连接、统计、已写的内容都不动——所以换段时才调，
+    /// 别在两条弹幕之间换，否则同一个文件会前后用两套规则。
+    pub fn reload(&self, cfg: &DmCfg) {
+        if let Ok(mut g) = self.0.opts.write() {
+            *g = cfg.write_opts();
+        }
+    }
+
+    /// 把一条原始 JSON 直接喂给当前文件（测试与离线回放用）
+    pub fn push_json(&self, json: &str) {
+        if let Ok(mut g) = self.0.writer.lock() {
+            if let Some(w) = g.as_mut() {
+                w.on_json(json);
+            }
         }
     }
 
@@ -476,6 +517,23 @@ impl DmSink {
     }
 }
 
+/// 造一个不连网的 sink，专门用来测「换段 / 换配置」这条路径
+#[cfg(test)]
+pub fn test_sink(cfg: &DmCfg) -> DmSink {
+    DmSink(Arc::new(DmInner {
+        writer: Mutex::new(None),
+        totals: Mutex::new((0, 0, 0, 0)),
+        stop: AtomicBool::new(false),
+        msgs: AtomicU64::new(0),
+        connects: AtomicU64::new(0),
+        errors: AtomicU64::new(0),
+        last_error: Mutex::new(String::new()),
+        opts: RwLock::new(cfg.write_opts()),
+        conn_up: AtomicBool::new(false),
+        last_activity_ms: AtomicU64::new(0),
+    }))
+}
+
 /// 弹幕会话本体：持有后台线程，负责停线程与收尾最后一份文件。
 pub struct DmSession {
     sink: DmSink,
@@ -492,7 +550,7 @@ impl DmSession {
             connects: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             last_error: Mutex::new(String::new()),
-            opts: cfg.write_opts(),
+            opts: RwLock::new(cfg.write_opts()),
             conn_up: AtomicBool::new(false),
             last_activity_ms: AtomicU64::new(0),
         });
@@ -775,5 +833,108 @@ mod cfg_tests {
 
         assert!(!dropped_path(&xml).exists(), "没规则不该建 dropped 文件");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 换段时 reload 一次：新规则从下一段起生效，旧段保持原样
+    #[test]
+    fn reload_between_segments_switches_rules() {
+        let dir = std::env::temp_dir().join(format!("rs_dm_reload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 第一段：没规则，同一句话照写
+        let mut cfg = DmCfg::default();
+        cfg.filter_src = String::new();
+        let sink = test_sink(&cfg);
+        let a = dir.join("a.xml");
+        sink.switch_to(&a, &meta()).unwrap();
+        let noise = dm_json("我进来了", "鲨鲨泥");
+        sink.push_json(&noise);
+        sink.push_json(&dm_json("正常弹幕", "乙"));
+
+        // 换段：规则按「昵称 文本」写，别按 JSON 的字段顺序写
+        let mut cfg2 = DmCfg::default();
+        cfg2.filter_src = "^鲨鲨泥 .*进来了".to_string();
+        sink.reload(&cfg2);
+        let b = dir.join("b.xml");
+        sink.switch_to(&b, &meta()).unwrap(); // 这行顺手把 a 收尾
+        sink.push_json(&noise);
+        sink.push_json(&dm_json("正常弹幕", "乙"));
+        // 再换一次空段，把 b 收干净
+        sink.switch_to(&dir.join("c.xml"), &meta()).unwrap();
+
+        let a_xml = std::fs::read_to_string(&a).unwrap();
+        assert!(a_xml.contains("我进来了"), "旧段没规则，不该过滤：{a_xml}");
+        assert!(
+            !dropped_path(&a).exists(),
+            "旧段没规则，不该凭空建 dropped"
+        );
+
+        let b_xml = std::fs::read_to_string(&b).unwrap();
+        assert!(!b_xml.contains("我进来了"), "新段该把目标弹幕滤掉：{b_xml}");
+        assert!(b_xml.contains("正常弹幕"), "新段只该滤命中的：{b_xml}");
+        let b_dropped = std::fs::read_to_string(dropped_path(&b)).unwrap();
+        assert!(b_dropped.contains("我进来了"), "{b_dropped}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 过滤到底花多少：编译一次多久、每条多花多少。数值只打印，阈值放很宽防 CI 抖动
+    #[test]
+    fn filter_cost_is_negligible() {
+        let src = "^鲨鲨泥 .*进来了\n抽奖\n# 说明行\n礼物感谢\n^签到$";
+        let t0 = Instant::now();
+        let filters = compile_filters(src);
+        let compile_us = t0.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(filters.len(), 4, "注释行不该算规则");
+
+        // 最坏情况：4 条规则全不命中，每条都要比完
+        let probe = "路人甲 主播这波打得真好这波节奏太稳了";
+        const N: u64 = 200_000;
+        let t1 = Instant::now();
+        for _ in 0..N {
+            assert!(!filters.iter().any(|r| r.is_match(probe)));
+        }
+        let match_ns = t1.elapsed().as_secs_f64() * 1e9 / N as f64;
+
+        // 整条路径：解 JSON + 匹配 + 拼 XML + 写缓冲
+        let dir = std::env::temp_dir().join(format!("rs_dm_cost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = DmWriter::create(
+            &dir.join("p.xml"),
+            &meta(),
+            WriteOpts {
+                filter: filters,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let body = dm_json("主播这波打得真好，节奏太稳了", "路人甲");
+        const M: usize = 20_000;
+        let t2 = Instant::now();
+        for _ in 0..M {
+            let _ = w.on_json(&body);
+        }
+        let full_ns = t2.elapsed().as_secs_f64() * 1e9 / M as f64;
+        w.finish();
+
+        // 对照组：同样的解析与落盘，只是没挂规则，算出过滤真正的增量
+        let mut w0 = DmWriter::create(&dir.join("q.xml"), &meta(), WriteOpts::default()).unwrap();
+        let t3 = Instant::now();
+        for _ in 0..M {
+            let _ = w0.on_json(&body);
+        }
+        let base_ns = t3.elapsed().as_secs_f64() * 1e9 / M as f64;
+        w0.finish();
+        println!(
+            "过滤开销：编译 {compile_us:.1} µs/4 条；纯匹配 {match_ns:.0} ns/条；含解析与落盘 {full_ns:.0} ns/条（无过滤对照 {base_ns:.0}，增量 {:.0}）",
+            full_ns - base_ns
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(compile_us < 5_000.0, "编译 {compile_us} µs 太慢");
+        assert!(match_ns < 20_000.0, "单条匹配 {match_ns} ns 太慢");
+        assert!(full_ns < 200_000.0, "整条路径 {full_ns} ns 太慢");
     }
 }

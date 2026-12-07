@@ -181,7 +181,7 @@ pub const FIELDS: &[Field] = &[
         group: "弹幕",
         label: "过滤弹幕正则",
         kind: Kind::Multiline,
-        hint: "每行一个正则，命中的不写进弹幕文件，另存为同名的 .dropped.jsonl；# 开头是注释",
+        hint: "每行一个正则，命中的不写进弹幕文件，另存为同名的 .dropped.jsonl。匹配串是“昵称 空格 文本”，写「鲨鲨泥 .*进来了」这种就行；# 开头是注释。改动在下一个录制分段生效",
     },
     Field {
         key: "optionalRecordDanmakuFlushInterval",

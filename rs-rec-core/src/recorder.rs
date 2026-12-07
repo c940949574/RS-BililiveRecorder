@@ -288,55 +288,59 @@ pub fn spawn(core: Arc<Mutex<App>>) {
     });
 }
 
+/// 这个房间的弹幕配置：房间级 optionalRecordDanmaku* 优先，没设就继承全局
+/// （否则某个房间单独关掉弹幕也关不掉）。开播时建会话用一次，之后每次换段再取一次，
+/// 这样改过滤规则 / 勾选项不用重启核心，等到下一个分段就生效。
+fn dm_cfg_for(core: &Arc<Mutex<App>>, room_id: i64) -> crate::dmlog::DmCfg {
+    let app = core.lock().unwrap();
+    let mut c = app.dm_cfg.clone();
+    if let Some(v) = app.eff_overridden(room_id, "recordDanmaku").and_then(|v| v.as_bool()) {
+        c.enabled = v;
+    }
+    if let Some(v) = app
+        .eff_overridden(room_id, "recordDanmakuSuperChat")
+        .and_then(|v| v.as_bool())
+    {
+        c.super_chat = v;
+    }
+    if let Some(v) = app
+        .eff_overridden(room_id, "recordDanmakuGift")
+        .and_then(|v| v.as_bool())
+    {
+        c.gift = v;
+    }
+    if let Some(v) = app
+        .eff_overridden(room_id, "recordDanmakuGuard")
+        .and_then(|v| v.as_bool())
+    {
+        c.guard = v;
+    }
+    if let Some(v) = app
+        .eff_overridden(room_id, "recordDanmakuRaw")
+        .and_then(|v| v.as_bool())
+    {
+        c.raw = v;
+    }
+    // 过滤规则也能按房间设：某个房间单独屏蔽抽奖弹幕，不影响别的房间
+    if let Some(s) = app
+        .eff_overridden(room_id, "recordDanmakuFilter")
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        c.filter_src = s;
+    }
+    // 传输方式也可以按房间设：某个房间被网络策略挡了 wss，可以只给它开 tcp
+    c.transport = app.eff_i64(room_id, "danmakuTransport");
+    c
+}
+
 fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, workdir: PathBuf) {
     let client = bili::client();
     let mut total_all: u64 = 0;
     // 连续失败轮数，用来算重连退避
     let mut fail_streak: u32 = 0;
 
-    // 弹幕配置在会话开始时定下来（中途改配置不追溯，跟录制质量一致）。
-    // 房间级 optionalRecordDanmaku* 优先，没设就继承全局——否则某个房间单独关掉弹幕也关不掉。
-    let dm_cfg = {
-        let app = core.lock().unwrap();
-        let mut c = app.dm_cfg.clone();
-        if let Some(v) = app.eff_overridden(room_id, "recordDanmaku").and_then(|v| v.as_bool()) {
-            c.enabled = v;
-        }
-        if let Some(v) = app
-            .eff_overridden(room_id, "recordDanmakuSuperChat")
-            .and_then(|v| v.as_bool())
-        {
-            c.super_chat = v;
-        }
-        if let Some(v) = app
-            .eff_overridden(room_id, "recordDanmakuGift")
-            .and_then(|v| v.as_bool())
-        {
-            c.gift = v;
-        }
-        if let Some(v) = app
-            .eff_overridden(room_id, "recordDanmakuGuard")
-            .and_then(|v| v.as_bool())
-        {
-            c.guard = v;
-        }
-        if let Some(v) = app
-            .eff_overridden(room_id, "recordDanmakuRaw")
-            .and_then(|v| v.as_bool())
-        {
-            c.raw = v;
-        }
-        // 过滤规则也能按房间设：某个房间单独屏蔽抽奖弹幕，不影响别的房间
-        if let Some(s) = app
-            .eff_overridden(room_id, "recordDanmakuFilter")
-            .and_then(|v| v.as_str().map(str::to_string))
-        {
-            c.filter_src = s;
-        }
-        // 传输方式也可以按房间设：某个房间被网络策略挡了 wss，可以只给它开 tcp
-        c.transport = app.eff_i64(room_id, "danmakuTransport");
-        c
-    };
+    // 开播时定一份：连接方式、鉴权这些整场不变
+    let dm_cfg = dm_cfg_for(&core, room_id);
     // 录像开始后会长时间待在内层循环，弹幕侧的连接结果、地址族回落、连不上
     // 都只能由弹幕线程自己往主日志写，等外层轮询取是取不到的
     let mut dm_cfg = dm_cfg;
@@ -689,6 +693,9 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
 
             // 每一段配一个同名 xml（C# 的行为：分段即换弹幕文件）
             if let Some(sink) = dm_sink.as_ref() {
+                // 换段是唯一能无痛换配置的时机：弹幕线程不用停，旧文件照常收尾。
+                // 改过滤规则 / 勾选项从此不用重启核心，等下一段就生效。
+                sink.reload(&dm_cfg_for(&core_open, room_id));
                 let xml = p.with_extension("xml");
                 let meta = crate::dmlog::RoomMeta {
                     room_id,
