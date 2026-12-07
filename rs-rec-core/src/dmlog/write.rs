@@ -1,0 +1,483 @@
+//! 弹幕 XML 写出与会话：`DmWriter` 负责落盘，`DmSession` 负责连接/重连/统计。
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::*;
+/// 一个弹幕文件对应一次录制分段。
+pub struct DmWriter {
+    w: BufWriter<File>,
+    t0: Instant,
+    pending: u32,
+    flush_every: u32,
+    pub count_dm: u64,
+    pub count_sc: u64,
+    pub count_gift: u64,
+    pub count_guard: u64,
+    opts: WriteOpts,
+}
+
+#[derive(Debug, Clone)]
+pub struct WriteOpts {
+    pub super_chat: bool,
+    pub gift: bool,
+    pub guard: bool,
+    pub flush_interval: u32,
+    /// 给每个元素加 `raw` 属性，塞进原始 JSON（对应官方 recordDanmakuRaw）
+    pub raw: bool,
+}
+
+impl Default for WriteOpts {
+    fn default() -> Self {
+        WriteOpts {
+            super_chat: true,
+            gift: true,
+            guard: true,
+            flush_interval: 20,
+            raw: false,
+        }
+    }
+}
+
+impl DmWriter {
+    pub fn create(path: &Path, meta: &RoomMeta, opts: WriteOpts) -> Result<DmWriter, String> {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let f = File::create(path).map_err(|e| format!("创建弹幕文件 {} 失败: {e}", path.display()))?;
+        let flush_every = opts.flush_interval.max(1);
+        let mut w = DmWriter {
+            w: BufWriter::with_capacity(64 * 1024, f),
+            t0: Instant::now(),
+            pending: 0,
+            flush_every,
+            count_dm: 0,
+            count_sc: 0,
+            count_gift: 0,
+            count_guard: 0,
+            opts,
+        };
+        w.write_head(meta)?;
+        Ok(w)
+    }
+
+    fn write_head(&mut self, meta: &RoomMeta) -> Result<(), String> {
+        let head = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+             <?xml-stylesheet type=\"text/xsl\" href=\"#s\"?>\r\n\
+             <i>\r\n  \
+             <!--\nmikufans录播姬 {ver}\nhttps://rec.danmuji.org/user/danmaku/\n\
+             本文件的弹幕信息兼容mikufans主站视频弹幕XML格式\n\
+             本XML自带样式可以在浏览器里打开（推荐使用Chrome）\n\n\
+             sc 为SuperChat\ngift为礼物\nguard为上船\n\n\
+             attribute \"raw\" 为原始数据\n-->\r\n  \
+             <chatserver>chat.bilibili.com</chatserver>\r\n  \
+             <chatid>0</chatid>\r\n  \
+             <mission>0</mission>\r\n  \
+             <maxlimit>1000</maxlimit>\r\n  \
+             <state>0</state>\r\n  \
+             <real_name>0</real_name>\r\n  \
+             <source>0</source>\r\n  \
+             <BililiveRecorder version=\"{ver2}\" />\r\n  \
+             <BililiveRecorderRecordInfo roomid=\"{roomid}\" shortid=\"{shortid}\" name=\"{name}\" title=\"{title}\" areanameparent=\"{ap}\" areanamechild=\"{ac}\" start_time=\"{st}\" />\r\n  \
+             <BililiveRecorderXmlStyle>{style}</BililiveRecorderXmlStyle>\r\n",
+            ver = esc(&meta.version),
+            ver2 = attr(&meta.version),
+            roomid = meta.room_id,
+            shortid = meta.short_id,
+            name = attr(&meta.name),
+            title = attr(&meta.title),
+            ap = attr(&meta.area_parent),
+            ac = attr(&meta.area_child),
+            st = iso_now(),
+            style = STYLE,
+        );
+        self.w
+            .write_all(head.as_bytes())
+            .map_err(|e| format!("写弹幕文件头失败: {e}"))
+    }
+
+    fn ts(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64().max(0.0)
+    }
+
+    /// 处理一条原始 JSON；返回是否写入了内容。
+    pub fn on_json(&mut self, json: &str) -> bool {
+        let evs = parse_events(json);
+        if evs.is_empty() {
+            return false;
+        }
+        let ts = self.ts();
+        // 原始数据：官方把「弹幕的 info 数组 / 其他事件的 data 对象」塞进 raw 属性。
+        // 只在开关打开时多解析一次，平时不付这个成本。
+        let raw_attr = if self.opts.raw {
+            raw_payload(json)
+                .map(|s| format!(" raw=\"{}\"", attr(&s)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut wrote = false;
+        let mut line = String::with_capacity(256);
+        for ev in evs {
+            wrote |= self.push_event(&mut line, ev, ts, &raw_attr);
+        }
+
+        if wrote {
+            if self.w.write_all(line.as_bytes()).is_err() {
+                return false;
+            }
+            self.pending += 1;
+            if self.pending >= self.flush_every {
+                let _ = self.w.flush();
+                self.pending = 0;
+            }
+        }
+        wrote
+    }
+
+    /// 把一条事件追加成一行 XML；开关关掉的不写，返回是否写了。
+    fn push_event(&mut self, line: &mut String, ev: Event, ts: f64, raw_attr: &str) -> bool {
+        let mut wrote = false;
+        match ev {
+            Event::Dm {
+                text,
+                uname,
+                uid,
+                mode,
+                size,
+                color,
+                st,
+                guard,
+            } => {
+                let _ = guard; // C# 版把它写进 p 的第 8 位，这里保持 0，与旧文件兼容
+                line.push_str(&format!(
+                    "  <d p=\"{ts:.3},{mode},{size},{color},{st},0,{uid},0\" user=\"{}\"{raw_attr}>{}</d>\r\n",
+                    attr(&uname),
+                    esc(&text)
+                ));
+                self.count_dm += 1;
+                wrote = true;
+            }
+            Event::Sc {
+                text,
+                uname,
+                uid,
+                price,
+                keep,
+            } => {
+                if self.opts.super_chat {
+                    line.push_str(&format!(
+                        "  <sc ts=\"{ts:.3}\" user=\"{}\" uid=\"{uid}\" price=\"{price}\" time=\"{keep}\"{raw_attr}>{}</sc>\r\n",
+                        attr(&uname),
+                        esc(&text)
+                    ));
+                    self.count_sc += 1;
+                    wrote = true;
+                }
+            }
+            Event::Gift {
+                uname,
+                uid,
+                gift_name,
+                count,
+            } => {
+                if self.opts.gift {
+                    line.push_str(&format!(
+                        "  <gift ts=\"{ts:.3}\" user=\"{}\" uid=\"{uid}\" giftname=\"{}\" giftcount=\"{count}\"{raw_attr} />\r\n",
+                        attr(&uname),
+                        attr(&gift_name)
+                    ));
+                    self.count_gift += 1;
+                    wrote = true;
+                }
+            }
+            Event::Guard {
+                uname,
+                uid,
+                level,
+                count,
+            } => {
+                if self.opts.guard {
+                    line.push_str(&format!(
+                        "  <guard ts=\"{ts:.3}\" user=\"{}\" uid=\"{uid}\" level=\"{level}\" count=\"{count}\"{raw_attr} />\r\n",
+                        attr(&uname)
+                    ));
+                    self.count_guard += 1;
+                    wrote = true;
+                }
+            }
+        }
+        wrote
+    }
+
+    /// 收尾：补上根元素结束标签并落盘。
+    pub fn finish(&mut self) {
+        let _ = self.w.write_all(b"</i>\r\n");
+        let _ = self.w.flush();
+    }
+}
+
+/// 弹幕录制配置，来源是 `/api/config/global` 的那几个 recordDanmaku* 键。
+#[derive(Debug, Clone)]
+pub struct DmCfg {
+    pub enabled: bool,
+    pub super_chat: bool,
+    pub gift: bool,
+    pub guard: bool,
+    pub flush: u32,
+    /// 在 XML 里附带原始 JSON
+    pub raw: bool,
+    pub cookie: String,
+}
+
+impl Default for DmCfg {
+    fn default() -> Self {
+        // 与 /api/config/default 一致：默认不录，SC 与上舰开、礼物关
+        DmCfg {
+            enabled: false,
+            super_chat: true,
+            gift: false,
+            guard: true,
+            flush: 20,
+            raw: false,
+            cookie: String::new(),
+        }
+    }
+}
+
+impl DmCfg {
+    fn write_opts(&self) -> WriteOpts {
+        WriteOpts {
+            super_chat: self.super_chat,
+            gift: self.gift,
+            guard: self.guard,
+            flush_interval: self.flush.max(1),
+            raw: self.raw,
+        }
+    }
+}
+
+/// 当前时间的 Unix 毫秒，用来判断弹幕连接是否还活着。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 一次录制会话里所有共享状态。用 Arc 包起来，录制线程和弹幕线程各持一份。
+struct DmInner {
+    writer: Mutex<Option<DmWriter>>,
+    /// 已经收尾的历史文件累计 (弹幕, SC, 礼物, 上舰)
+    totals: Mutex<(u64, u64, u64, u64)>,
+    stop: AtomicBool,
+    msgs: AtomicU64,
+    connects: AtomicU64,
+    errors: AtomicU64,
+    last_error: Mutex<String>,
+    opts: WriteOpts,
+    /// 当前 WebSocket 是否连着
+    conn_up: AtomicBool,
+    /// 最近一次收到任何包的时间（Unix 毫秒），用来识别“连上但一个字节都不推”的死连接
+    last_activity_ms: AtomicU64,
+}
+
+/// 轻量句柄：能 clone，给录制侧换段用，不持有线程。
+#[derive(Clone)]
+pub struct DmSink(Arc<DmInner>);
+
+impl DmSink {
+    /// 换段：旧文件收尾，新文件开张。
+    pub fn switch_to(&self, path: &Path, meta: &RoomMeta) -> Result<(), String> {
+        let mut g = self.0.writer.lock().map_err(|_| "弹幕写入锁坏了".to_string())?;
+        if let Some(mut old) = g.take() {
+            old.finish();
+            if let Ok(mut t) = self.0.totals.lock() {
+                t.0 += old.count_dm;
+                t.1 += old.count_sc;
+                t.2 += old.count_gift;
+                t.3 += old.count_guard;
+            }
+        }
+        match DmWriter::create(path, meta, self.0.opts.clone()) {
+            Ok(w) => {
+                *g = Some(w);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 全部已收尾文件 + 当前文件的累计 (弹幕, SC, 礼物, 上舰)
+    pub fn totals(&self) -> (u64, u64, u64, u64) {
+        let mut t = self.0.totals.lock().map(|g| *g).unwrap_or((0, 0, 0, 0));
+        if let Ok(g) = self.0.writer.lock() {
+            if let Some(w) = g.as_ref() {
+                t.0 += w.count_dm;
+                t.1 += w.count_sc;
+                t.2 += w.count_gift;
+                t.3 += w.count_guard;
+            }
+        }
+        t
+    }
+
+    /// (消息数, 建连次数, 错误次数, 最后一次错误)
+    pub fn stats(&self) -> (u64, u64, u64, String) {
+        (
+            self.0.msgs.load(Ordering::Relaxed),
+            self.0.connects.load(Ordering::Relaxed),
+            self.0.errors.load(Ordering::Relaxed),
+            self.0.last_error.lock().map(|s| s.clone()).unwrap_or_default(),
+        )
+    }
+
+    /// 当前文件已写入的条数 (弹幕, SC, 礼物, 上舰)
+    pub fn current_counts(&self) -> (u64, u64, u64, u64) {
+        match self.0.writer.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(w) => (w.count_dm, w.count_sc, w.count_gift, w.count_guard),
+                None => (0, 0, 0, 0),
+            },
+            Err(_) => (0, 0, 0, 0),
+        }
+    }
+}
+
+/// 弹幕会话本体：持有后台线程，负责停线程与收尾最后一份文件。
+pub struct DmSession {
+    sink: DmSink,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DmSession {
+    pub fn start(room_id: i64, cfg: DmCfg) -> DmSession {
+        let inner = Arc::new(DmInner {
+            writer: Mutex::new(None),
+            totals: Mutex::new((0, 0, 0, 0)),
+            stop: AtomicBool::new(false),
+            msgs: AtomicU64::new(0),
+            connects: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            last_error: Mutex::new(String::new()),
+            opts: cfg.write_opts(),
+            conn_up: AtomicBool::new(false),
+            last_activity_ms: AtomicU64::new(0),
+        });
+
+        let shared = inner.clone();
+        let cookie = cfg.cookie.clone();
+
+        let handle = std::thread::spawn(move || {
+            let client = crate::bili::client();
+            while !shared.stop.load(Ordering::Relaxed) {
+                let mut conn = match crate::danmaku::DanmakuConn::connect_with_cookie(
+                    &client,
+                    crate::danmaku::DEFAULT_API_HOST,
+                    room_id,
+                    "",
+                    crate::bili::UA,
+                    &cookie,
+                ) {
+                    Ok(c) => {
+                        shared.connects.fetch_add(1, Ordering::Relaxed);
+                        shared.conn_up.store(true, Ordering::Relaxed);
+                        shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                        c
+                    }
+                    Err(e) => {
+                        shared.errors.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut s) = shared.last_error.lock() {
+                            *s = e;
+                        }
+                        // 退避 3 秒，期间随时可以被叫停
+                        for _ in 0..30 {
+                            if shared.stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        continue;
+                    }
+                };
+
+                while !shared.stop.load(Ordering::Relaxed) {
+                    let mut batch: Vec<String> = Vec::new();
+                    match conn.pump(Duration::from_millis(500), &mut |j| batch.push(j.to_string())) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            shared.errors.fetch_add(1, Ordering::Relaxed);
+                            shared.conn_up.store(false, Ordering::Relaxed);
+                            if let Ok(mut s) = shared.last_error.lock() {
+                                *s = e;
+                            }
+                            break;
+                        }
+                    }
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                    shared.msgs.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    // 批量写，减少抢锁次数；文件还没开就先丢掉
+                    if let Ok(mut g) = shared.writer.lock() {
+                        if let Some(dw) = g.as_mut() {
+                            for j in &batch {
+                                dw.on_json(j);
+                            }
+                        }
+                    }
+                }
+                conn.close();
+                shared.conn_up.store(false, Ordering::Relaxed);
+                if !shared.stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            }
+        });
+
+        DmSession {
+            sink: DmSink(inner),
+            handle: Some(handle),
+        }
+    }
+
+    pub fn sink(&self) -> DmSink {
+        self.sink.clone()
+    }
+
+    /// 弹幕此刻算不算“在正常工作”：
+    /// 连接还在，并且 120 秒内收到过东西。光连上不算——新 comet 节点
+    /// 会握手成功但一个字节都不推，只看连接状态会一直显示正常。
+    pub fn is_connected(&self) -> bool {
+        if !self.sink.0.conn_up.load(Ordering::Relaxed) {
+            return false;
+        }
+        let last = self.sink.0.last_activity_ms.load(Ordering::Relaxed);
+        last > 0 && now_ms().saturating_sub(last) < 120_000
+    }
+
+    /// 会话结束：停线程、结束当前文件。
+    pub fn finish(&mut self) {
+        self.sink.0.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = self.sink.0.writer.lock() {
+            if let Some(mut w) = g.take() {
+                w.finish();
+                if let Ok(mut t) = self.sink.0.totals.lock() {
+                    t.0 += w.count_dm;
+                    t.1 += w.count_sc;
+                    t.2 += w.count_gift;
+                    t.3 += w.count_guard;
+                }
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}

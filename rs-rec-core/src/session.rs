@@ -8,77 +8,13 @@
 use crate::bili::StopReason;
 use crate::flv::{
     is_aac_sequence_header, is_avc_sequence_header, is_video_keyframe, write_tag, FlvReader,
+    TsFixer,
     TAG_AUDIO, TAG_SCRIPT, TAG_VIDEO,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-/// 时间戳跳变阈值（毫秒）。与 C# `UpdateTimestampJumpRule` 的 JUMP_THRESHOLD 一致。
-const JUMP_THRESHOLD: i64 = 500;
-/// 视频一帧按 33ms 推进、音频一帧按 22ms 推进（同 C# 的 fallback 值）
-const VIDEO_FRAME_MS: i64 = 33;
-const AUDIO_FRAME_MS: i64 = 22;
-
-/// 时间戳修复器。
-///
-/// B 站部分直播间（赛事、多路拼接）的 FLV 时间戳会突然跳几十万毫秒，
-/// 或者回退，直接写进文件会让 ffprobe 报出 76 小时的时长，播放器也没法 seek。
-///
-/// 策略同 C#：原始时间戳与上一帧差超过 ±500ms 就认为跳变了，
-/// 重算偏移量，把当前帧拉回"上一帧推算出的目标时间"，之后继续按帧时长推进。
-struct TsFixer {
-    offset: i64,
-    last_original: Option<i64>,
-    target: i64,
-    /// 已经写出去的最大时间戳。流时间戳来回抖时偏移量会把若干帧压成同一个值，
-    /// 必须保证严格递增，否则 muxer 会报 non monotonically increasing dts。
-    last_out: i64,
-}
-
-impl TsFixer {
-    fn new() -> Self {
-        Self { offset: 0, last_original: None, target: 0, last_out: -1 }
-    }
-
-    fn reset(&mut self) {
-        *self = Self::new();
-    }
-
-    /// 返回"段内从 0 起算、单调递增、无明显跳变"的时间戳
-    fn fix(&mut self, tag_type: u8, original: u32) -> u32 {
-        // script tag 的时间戳恒为 0，也不参与状态推进
-        if tag_type == TAG_SCRIPT {
-            return 0;
-        }
-        let curr = original as i64;
-        match self.last_original {
-            None => {
-                // 每段第一个音视频 tag 平移到 0
-                self.offset = curr;
-                self.last_original = Some(curr);
-                self.target = 0;
-                self.last_out = 0;
-                0
-            }
-            Some(prev) => {
-                let diff = curr - prev;
-                if diff < -JUMP_THRESHOLD || diff > JUMP_THRESHOLD {
-                    // 跳变：把当前帧接到 target 上
-                    self.offset = curr - self.target;
-                }
-                self.last_original = Some(curr);
-                let raw = (curr - self.offset).max(0);
-                // 严格递增兜底：只在撞车时补 1ms，正常帧不受影响，不会造成漂移累积
-                let out = if raw <= self.last_out { self.last_out + 1 } else { raw };
-                self.last_out = out;
-                self.target = out + if tag_type == TAG_VIDEO { VIDEO_FRAME_MS } else { AUDIO_FRAME_MS };
-                out as u32
-            }
-        }
-    }
-}
 
 /// 分段阈值，全为 None 表示不切
 #[derive(Debug, Clone, Copy, Default)]
@@ -218,15 +154,20 @@ where
             }
         };
 
-        // 先记下重发需要的三个特殊 tag
+        // 先记下重发需要的三个特殊 tag，同时判断音视频头有没有换过。
+        // 换了就必须切新文件：一个 FLV 里只能有一组 SPS/PPS/AAC 头，
+        // 中途换分辨率还往同一文件里写，播放器解到一半就花（官方 HandleNewHeaderRule 同语义）。
+        let mut header_changed = false;
         match h.tag_type {
             TAG_SCRIPT if meta.is_none() => {
                 meta = Some(CachedTag { tag_type: h.tag_type, body: body.clone() })
             }
             TAG_VIDEO if is_avc_sequence_header(&body) => {
+                header_changed = avc_seq.as_ref().is_some_and(|old| old.body != body);
                 avc_seq = Some(CachedTag { tag_type: h.tag_type, body: body.clone() })
             }
             TAG_AUDIO if is_aac_sequence_header(&body) => {
+                header_changed = aac_seq.as_ref().is_some_and(|old| old.body != body);
                 aac_seq = Some(CachedTag { tag_type: h.tag_type, body: body.clone() })
             }
             _ => {}
@@ -235,8 +176,9 @@ where
         // 该不该在这里切？判断的是"到当前为止"的累计，所以切点 tag 会落进新文件。
         // 必须先判断再写，否则切点那个关键帧会留在旧文件尾部，新文件第一帧就不是关键帧。
         // 切段只发生在关键帧上：非关键帧切出去，新文件解不出画面。
-        let mut split_now = false;
-        if file.is_some() && h.tag_type == TAG_VIDEO && is_video_keyframe(&body) {
+        // 唯一不等关键帧的情况是音视频头变了——那个 tag 自己就是新段的开头。
+        let mut split_now = !raw && header_changed && file.is_some();
+        if !split_now && file.is_some() && h.tag_type == TAG_VIDEO && is_video_keyframe(&body) {
             if !limits.is_none() && limits.exceeded(seg_started.elapsed().as_secs_f64(), seg_bytes) {
                 split_now = true;
             } else if cut_by_title
@@ -293,6 +235,11 @@ where
             if cut_by_title {
                 seg_title = Some(title_of());
             }
+        }
+
+        // 因换头而切段：新文件开头已经把新 header 补发过了，当前这个 header tag 不再重复写
+        if split_now && header_changed {
+            continue;
         }
 
         // 时间戳：先修跳变，再平移到段内 0 起点。
@@ -414,5 +361,90 @@ mod tests {
             let want = i * 33;
             assert_eq!(f.fix(TAG_VIDEO, base + i * 33), want, "第 {i} 帧不该漂移");
         }
+    }
+
+    /// 起一个假 HTTP 服务，把给定的 FLV 字节一次性吐完（Connection: close）
+    fn serve_flv(bytes: Vec<u8>) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                use std::io::{Read as _, Write as _};
+                // 先把请求头读干净：不读就写响应，hyper 会判 UnexpectedMessage
+                let mut buf = [0u8; 512];
+                let mut head = Vec::new();
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            head.extend_from_slice(&buf[..n]);
+                            if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = s.write_all(&bytes);
+            }
+        });
+        format!("http://{}/live.flv", addr)
+    }
+
+    #[test]
+    fn header_change_starts_a_new_segment() {
+        let dir = std::env::temp_dir().join(format!("rsses_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 一段流里换 SPS/PPS：头(A) → 关键帧 → 头(B，内容不同) → 关键帧
+        let mut src = Vec::new();
+        src.extend_from_slice(b"FLV");
+        src.push(1);
+        src.push(0x05);
+        src.extend_from_slice(&9u32.to_be_bytes());
+        src.extend_from_slice(&0u32.to_be_bytes());
+        let hdr_a: [u8; 6] = [0x17, 0x00, 0x00, 0x00, 0x00, 0xAA];
+        let hdr_b: [u8; 6] = [0x17, 0x00, 0x00, 0x00, 0x00, 0xBB];
+        write_tag(&mut src, TAG_VIDEO, &hdr_a, 0).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x01, 0x00, 0x11], 40).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &hdr_b, 80).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x01, 0x00, 0x22], 120).unwrap();
+
+        let url = serve_flv(src);
+        let mut idx = 0;
+        let out = record_session(
+            &reqwest::blocking::Client::new(),
+            &url,
+            Limits::default(),
+            &AtomicBool::new(false),
+            false,
+            false,
+            || String::new(),
+            || {
+                idx += 1;
+                dir.join(format!("seg-{idx}.flv"))
+            },
+            |_, _| {},
+            |_| {},
+        )
+        .expect("录制应当成功");
+
+        assert_eq!(out.segments.len(), 2, "换头必须切成两个文件");
+        let second = std::fs::read(&out.segments[1].path).unwrap();
+        assert!(
+            second.windows(6).any(|w| w == &hdr_b[..]),
+            "新文件开头应带新的 SPS/PPS"
+        );
+        assert!(
+            !second.windows(6).any(|w| w == &hdr_a[..]),
+            "新文件里不该再出现旧 SPS/PPS"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
