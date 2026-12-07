@@ -444,7 +444,7 @@ fn main() -> eframe::Result<()> {
                     let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                     println!("找到：{}（{} B）", p.display(), len);
                 }
-                None => println!("没找到：{} 下没有房间 {room_id} 的有内容 flv", dir.display()),
+                None => println!("没找到：{} 下没有房间 {room_id} 的有内容录制文件（flv/mp4）", dir.display()),
             }
             return Ok(());
         }

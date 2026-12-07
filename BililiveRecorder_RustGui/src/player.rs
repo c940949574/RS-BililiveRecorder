@@ -162,6 +162,14 @@ fn is_writing(file: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 是不是 HLS 引擎写出的 fMP4：core 那边固定用 `.mp4`（recorder.rs 里按协议定扩展名）。
+/// fMP4 没有全局索引，`-sseof` 这类"从文件尾往前找"的参数对它不成立，要单独走分支。
+fn is_mp4_file(file: &Path) -> bool {
+    file.extension()
+        .map(|e| e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false)
+}
+
 /// 起播位置：文件还在录就跳到末尾前 2 秒跟播，别让用户从这场直播的第 0 秒看起。
 /// 返回 (跳到的秒数, 是否交给 -sseof)。拿不到时长时第二项为 true。
 fn live_start(ffmpeg: &Path, file: &Path) -> (Option<f64>, bool) {
@@ -456,9 +464,13 @@ impl Player {
         let frame_bytes = fw * fh * 4;
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
+        // fMP4 的时长能靠 moof 里的 tfdt 算出来，正常起播走下面的 -ss（实测 20 帧全出）；
+        // 只有文件刚建、还读不到时长时才会落到 seek_tail，而 fMP4 没有全局索引，
+        // -sseof 会硬读尾部那半片 —— 这种情况下从头顺序读，帧干净且不报 NAL 错误。
+        let is_mp4 = is_mp4_file(&file);
         if offset > 0.5 {
             cmd.args(["-ss", &format!("{offset:.2}")]);
-        } else if seek_tail {
+        } else if seek_tail && !is_mp4 {
             cmd.args(["-sseof", "-2"]);
         }
         cmd.arg("-i")
