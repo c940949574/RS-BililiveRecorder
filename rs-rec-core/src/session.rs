@@ -67,6 +67,115 @@ struct CachedTag {
     body: Vec<u8>,
 }
 
+/// 录制时写进 `onMetaData` 的房间信息。
+///
+/// 对应 C# `StandardRecordTask.Writer_BeforeScriptTagWrite`：默认（`flvWriteMetadata=true`）
+/// 把主播名、直播标题、分区、录制时间等塞进元数据，播放器和归档工具都能直接读到；
+/// 关掉这个开关就保持源站元数据原样，一个字节都不改。
+#[derive(Debug, Clone, Default)]
+pub struct MetaInfo {
+    pub title: String,
+    pub anchor: String,
+    pub room_id: i64,
+    pub area: String,
+    /// 拉流地址里的主机名，写进 Comment 方便回溯当时用的 CDN
+    pub stream_host: String,
+}
+
+/// 北京时间 ISO8601（秒级）：`2026-12-07T14:33:36+08:00`
+fn iso_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local = secs + 8 * 3600;
+    let days = local / 86_400;
+    let rem = local % 86_400;
+    let (y, m, d) = crate::tpl::civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+08:00",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// 覆盖已有键、没有就追加——和 C# 那边 `value["Title"] = ...` 一致
+fn set_kv(kv: &mut Vec<(String, crate::amf::Value)>, key: &str, val: crate::amf::Value) {
+    if let Some(slot) = kv.iter_mut().find(|(k, _)| k == key) {
+        slot.1 = val;
+    } else {
+        kv.push((key.to_string(), val));
+    }
+}
+
+impl MetaInfo {
+    /// 改写一份 script tag body。解析失败就原样返回：
+    /// 宁可少写几个字段，也不能把整段元数据弄丢（播放器靠它取时长）。
+    pub fn inject(&self, body: &[u8]) -> Vec<u8> {
+        use crate::amf::Value;
+        let mut root = match crate::amf::parse_metadata(body) {
+            Some(v) => v,
+            None => return body.to_vec(),
+        };
+        let kv = match &mut root {
+            Value::EcmaArray(kv) | Value::Object(kv) => kv,
+            _ => return body.to_vec(),
+        };
+        let now = iso_now();
+        set_kv(kv, "Title", Value::String(self.title.clone()));
+        set_kv(
+            kv,
+            "Artist",
+            Value::String(format!("{} ({})", self.anchor, self.room_id)),
+        );
+        set_kv(
+            kv,
+            "Comment",
+            Value::String(format!(
+                "mikufans直播间 {} 的直播录像\n主播名: {}\n直播标题: {}\n直播分区: {}\n录制时间: {}\n直播服务器:\n{}\n\n使用 RS录播姬 录制",
+                self.room_id, self.anchor, self.title, self.area, now, self.stream_host
+            )),
+        );
+        set_kv(
+            kv,
+            "BililiveRecorder",
+            Value::EcmaArray(vec![
+                (
+                    "RecordedBy".into(),
+                    Value::String("RS录播姬 (Rust)".into()),
+                ),
+                (
+                    "RecordedFrom".into(),
+                    Value::String(self.stream_host.clone()),
+                ),
+                ("RecorderVersion".into(), Value::String(env!("CARGO_PKG_VERSION").into())),
+                ("StartTime".into(), Value::Date(unix_ms() as f64, 0)),
+                ("RoomId".into(), Value::String(self.room_id.to_string())),
+                ("Name".into(), Value::String(self.anchor.clone())),
+                ("StreamTitle".into(), Value::String(self.title.clone())),
+                ("Area".into(), Value::String(self.area.clone())),
+            ]),
+        );
+
+        let mut out = Vec::with_capacity(body.len() + 1024);
+        if crate::amf::encode_metadata(&mut out, &root).is_err() {
+            return body.to_vec();
+        }
+        out
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// 连上流以后一直录，直到 stop 置位 / 连接断开 / 写盘出错。
 ///
 /// - `next_path`：每开一个新文件调用一次，调用后立刻会 create，所以同名避让能正常工作
@@ -81,6 +190,8 @@ pub fn record_session<F, G, H, I>(
     raw: bool,
     // 直播标题一变就收尾当前段、开新段（对应官方 cuttingByTitle）
     cut_by_title: bool,
+    // 往 onMetaData 注入房间信息；None = flvWriteMetadata 关掉了，保持源站元数据原样
+    meta_info: Option<&MetaInfo>,
     // 取当前直播标题。只在段开头和检查点调用，不是每帧——每帧调会白抢锁
     title_of: I,
     mut next_path: F,
@@ -160,7 +271,11 @@ where
         let mut header_changed = false;
         match h.tag_type {
             TAG_SCRIPT if meta.is_none() => {
-                meta = Some(CachedTag { tag_type: h.tag_type, body: body.clone() })
+                let body = match meta_info {
+                    Some(mi) => mi.inject(&body),
+                    None => body.clone(),
+                };
+                meta = Some(CachedTag { tag_type: h.tag_type, body })
             }
             TAG_VIDEO if is_avc_sequence_header(&body) => {
                 header_changed = avc_seq.as_ref().is_some_and(|old| old.body != body);
@@ -255,6 +370,15 @@ where
             seg_last_ts = rel_ts;
         }
 
+        // 注入只针对 script tag，且原始数据模式不动（那是「一个字节都不改」的承诺）。
+        // 首段是顺序透传，不经过缓存，所以必须在写盘这一层再注入一次。
+        let injected = if h.tag_type == TAG_SCRIPT && raw_bytes.is_none() {
+            meta_info.map(|mi| mi.inject(&body))
+        } else {
+            None
+        };
+        let body: &[u8] = injected.as_deref().unwrap_or(&body);
+
         if let Some(f) = file.as_mut() {
             match &raw_bytes {
                 // 原始模式：11 字节 tag header + body + PreviousTagSize 原样落盘
@@ -315,6 +439,76 @@ fn write_cached(f: &mut std::fs::File, t: Option<&CachedTag>) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// flvWriteMetadata 打开时：原有字段保留、房间字段被写入/覆盖
+    #[test]
+    fn metadata_injection_writes_room_fields() {
+        let mut body = Vec::new();
+        crate::amf::encode_metadata(
+            &mut body,
+            &crate::amf::Value::EcmaArray(vec![
+                ("duration".into(), crate::amf::Value::Number(12.0)),
+                ("Title".into(), crate::amf::Value::String("旧标题".into())),
+            ]),
+        )
+        .unwrap();
+
+        let mi = MetaInfo {
+            title: "新标题".into(),
+            anchor: "主播名".into(),
+            room_id: 26481217,
+            area: "虚拟主播·日常".into(),
+            stream_host: "cdn.example.com".into(),
+        };
+        let out = mi.inject(&body);
+        assert!(out.len() > body.len(), "注入后应变大");
+
+        let crate::amf::Value::EcmaArray(kv) = crate::amf::parse_metadata(&out).unwrap() else {
+            panic!("应当还是 ECMA 数组");
+        };
+        let get = |k: &str| {
+            kv.iter()
+                .find(|(kk, _)| kk == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or(crate::amf::Value::Null)
+        };
+        // 源站字段不能丢：播放器靠 duration 显示时长
+        assert!(matches!(get("duration"), crate::amf::Value::Number(n) if n == 12.0));
+        // Title 被覆盖而不是重复追加
+        assert_eq!(kv.iter().filter(|(k, _)| k == "Title").count(), 1);
+        match get("Title") {
+            crate::amf::Value::String(s) => assert_eq!(s, "新标题"),
+            v => panic!("Title 类型不对: {v:?}"),
+        }
+        match get("Artist") {
+            crate::amf::Value::String(s) => assert_eq!(s, "主播名 (26481217)"),
+            v => panic!("Artist 类型不对: {v:?}"),
+        }
+        match get("Comment") {
+            crate::amf::Value::String(s) => {
+                assert!(s.contains("26481217"));
+                assert!(s.contains("主播名"));
+                assert!(s.contains("虚拟主播·日常"));
+                assert!(s.contains("cdn.example.com"));
+            }
+            v => panic!("Comment 类型不对: {v:?}"),
+        }
+        assert!(matches!(get("BililiveRecorder"), crate::amf::Value::EcmaArray(_)));
+    }
+
+    /// 关掉开关时走的路径：不给 MetaInfo，body 原封不动
+    #[test]
+    fn metadata_injection_leaves_garbage_untouched() {
+        let mi = MetaInfo {
+            title: "t".into(),
+            anchor: "a".into(),
+            room_id: 1,
+            area: String::new(),
+            stream_host: String::new(),
+        };
+        let junk = b"\x00\x01\x02 not a script tag".to_vec();
+        assert_eq!(mi.inject(&junk), junk, "解析不了必须原样返回");
+    }
 
     #[test]
     fn first_tag_is_shifted_to_zero() {
@@ -396,9 +590,89 @@ mod tests {
         format!("http://{}/live.flv", addr)
     }
 
+    /// 端到端：走真实 record_session，确认注入的信息确实落进了磁盘上的文件
     #[test]
-    fn header_change_starts_a_new_segment() {
-        let dir = std::env::temp_dir().join(format!("rsses_{}", std::process::id()));
+    fn record_session_writes_injected_metadata() {
+        let dir = std::env::temp_dir().join(format!("rsses_meta_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut meta_body = Vec::new();
+        crate::amf::encode_metadata(
+            &mut meta_body,
+            &crate::amf::Value::EcmaArray(vec![(
+                "duration".into(),
+                crate::amf::Value::Number(0.0),
+            )]),
+        )
+        .unwrap();
+
+        let mut src = Vec::new();
+        src.extend_from_slice(b"FLV");
+        src.push(1);
+        src.push(0x05);
+        src.extend_from_slice(&9u32.to_be_bytes());
+        src.extend_from_slice(&0u32.to_be_bytes());
+        write_tag(&mut src, TAG_SCRIPT, &meta_body, 0).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x00, 0x00, 0x00, 0x00, 0xAA], 0).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x01, 0x00, 0x11], 40).unwrap();
+
+        let url = serve_flv(src);
+        let out = record_session(
+            &reqwest::blocking::Client::new(),
+            &url,
+            Limits::default(),
+            &AtomicBool::new(false),
+            false,
+            false,
+            Some(&MetaInfo {
+                title: "测试标题".into(),
+                anchor: "测试主播".into(),
+                room_id: 12345,
+                area: "网游·测试".into(),
+                stream_host: "cdn.test".into(),
+            }),
+            || String::new(),
+            || dir.join("meta.flv"),
+            |_, _| {},
+            |_| {},
+        )
+        .expect("录制应当成功");
+
+        let bytes = std::fs::read(&out.segments[0].path).unwrap();
+        // 从 FLV 头后第一个 tag（偏移 13）开始逐个走，找 type=18 的 script tag
+        let mut p = 13usize;
+        let mut body: Option<&[u8]> = None;
+        while p + 11 <= bytes.len() {
+            let t = bytes[p];
+            let size =
+                u32::from_be_bytes([0, bytes[p + 1], bytes[p + 2], bytes[p + 3]]) as usize;
+            if p + 11 + size > bytes.len() {
+                break;
+            }
+            if t == TAG_SCRIPT {
+                body = Some(&bytes[p + 11..p + 11 + size]);
+                break;
+            }
+            p += 11 + size + 4;
+        }
+        let body = body.expect("输出里应当有 script tag");
+        let crate::amf::Value::EcmaArray(kv) = crate::amf::parse_metadata(body).unwrap() else {
+            panic!("元数据应当是 ECMA 数组");
+        };
+        let title = kv
+            .iter()
+            .find(|(k, _)| k == "Title")
+            .map(|(_, v)| v.clone())
+            .expect("必须注入 Title");
+        match title {
+            crate::amf::Value::String(s) => assert_eq!(s, "测试标题"),
+            v => panic!("Title 类型不对: {v:?}"),
+        }
+    }
+
+    #[test]
+    fn header_change_starts_a_new_segment() {        let dir = std::env::temp_dir().join(format!("rsses_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -425,6 +699,7 @@ mod tests {
             &AtomicBool::new(false),
             false,
             false,
+            None,
             || String::new(),
             || {
                 idx += 1;

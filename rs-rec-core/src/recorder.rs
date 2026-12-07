@@ -26,6 +26,13 @@ fn reconnect_delay(cfg: &crate::config_api::ConfigStore) -> Duration {
     Duration::from_millis(if ms <= 0 { 6_000 } else { (ms as u64).clamp(500, 600_000) })
 }
 
+/// 没有匹配到可用画质时的退避：`timingStreamRetryNoQn`（秒，C# 默认 90）。
+/// 注意单位与 `timingStreamRetry` 不同，C# 那边也是 `*1000` 才对。
+fn no_qn_delay(cfg: &crate::config_api::ConfigStore) -> Duration {
+    let s = cfg.i64_opt("timingStreamRetryNoQn");
+    Duration::from_secs(if s <= 0 { 90 } else { (s as u64).clamp(5, 3600) })
+}
+
 /// 把 `titleFilterPatterns` 的多行文本编译成正则表：跳过空行，非法正则静默丢弃
 /// （一条写错不该让进程崩，也不该把其他规则一起废掉）。
 fn compile_title_filters(raw: Option<&str>) -> Vec<regex::Regex> {
@@ -318,7 +325,9 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         let play = match bili::play_url_with(&client, real_id, &wanted) {
             Ok(Some(p)) => p,
             Ok(None) => {
-                let d = { let app = core.lock().unwrap(); reconnect_delay(&app.cfg) };
+                // 没匹配到画质属于「等下一档上架」，用比断流更长的退避，
+                // 否则会以 6 秒一次的频率空打取流接口。
+                let d = { let app = core.lock().unwrap(); no_qn_delay(&app.cfg) };
                 std::thread::sleep(d);
                 continue;
             }
@@ -612,6 +621,30 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 &mut seg_hook,
             )
         } else {
+            // flvWriteMetadata（默认开）：把主播/标题/分区写进 onMetaData，
+            // 关掉就完全保留源站元数据。HLS 是 fMP4 分片，没有 FLV 那套 script tag。
+            let meta_info = {
+                let app = core.lock().unwrap();
+                if app.cfg.bool_opt("flvWriteMetadata") {
+                    let room = app.rooms.iter().find(|r| r.room_id == room_id);
+                    let host = play
+                        .url
+                        .split("://")
+                        .nth(1)
+                        .and_then(|s| s.split('/').next())
+                        .unwrap_or("")
+                        .to_string();
+                    Some(crate::session::MetaInfo {
+                        title: room.and_then(|r| r.live_title.clone()).unwrap_or_default(),
+                        anchor: room.and_then(|r| r.anchor_name.clone()).unwrap_or_default(),
+                        room_id: real_id,
+                        area: room.map(|r| r.area.clone()).unwrap_or_default(),
+                        stream_host: host,
+                    })
+                } else {
+                    None
+                }
+            };
             crate::session::record_session(
                 &stream_client,
                 &play.url,
@@ -619,6 +652,7 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 &stop,
                 raw_mode,
                 cut_by_title,
+                meta_info.as_ref(),
                 title_of,
                 &mut next_path_fn,
                 &mut progress_fn,

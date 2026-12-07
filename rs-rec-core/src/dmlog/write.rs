@@ -233,6 +233,8 @@ pub struct DmCfg {
     /// 在 XML 里附带原始 JSON
     pub raw: bool,
     pub cookie: String,
+    /// 断线后等多久重连，单位毫秒（`timingDanmakuRetry`，C# 默认 9000 且直接用毫秒）
+    pub retry_ms: u64,
 }
 
 impl Default for DmCfg {
@@ -246,6 +248,7 @@ impl Default for DmCfg {
             flush: 20,
             raw: false,
             cookie: String::new(),
+            retry_ms: 9_000,
         }
     }
 }
@@ -372,6 +375,7 @@ impl DmSession {
 
         let shared = inner.clone();
         let cookie = cfg.cookie.clone();
+        let retry = Duration::from_millis(cfg.retry_ms.max(200));
 
         let handle = std::thread::spawn(move || {
             let client = crate::bili::client();
@@ -395,8 +399,9 @@ impl DmSession {
                         if let Ok(mut s) = shared.last_error.lock() {
                             *s = e;
                         }
-                        // 退避 3 秒，期间随时可以被叫停
-                        for _ in 0..30 {
+                        // 退避 `timingDanmakuRetry`，期间随时可以被叫停
+                        let deadline = std::time::Instant::now() + retry;
+                        while std::time::Instant::now() < deadline {
                             if shared.stop.load(Ordering::Relaxed) {
                                 break;
                             }
@@ -436,7 +441,8 @@ impl DmSession {
                 conn.close();
                 shared.conn_up.store(false, Ordering::Relaxed);
                 if !shared.stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_secs(3));
+                    // 正常断开也按配置退避，别用 3 秒打死重连风暴
+                    std::thread::sleep(retry);
                 }
             }
         });

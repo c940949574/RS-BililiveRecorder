@@ -582,6 +582,8 @@ fn dm_cfg_from(store: &crate::config_api::ConfigStore) -> crate::dmlog::DmCfg {
         flush: store.i64_opt("recordDanmakuFlushInterval").clamp(1, 10000) as u32,
         raw: store.bool_opt("recordDanmakuRaw"),
         cookie: store.str_opt("cookie"),
+        // C# Room.cs 是 Task.Delay(TimingDanmakuRetry)，单位就是毫秒，不用换算
+        retry_ms: store.i64_opt("timingDanmakuRetry").clamp(200, 600_000) as u64,
     }
 }
 
