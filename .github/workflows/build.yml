@@ -1,10 +1,18 @@
 name: Build and Test
 
 on:
+  # rust-gui 是 Rust 核心的主开发分支。这里是上游 C# 的整条流水线（WPF + 9 个 CLI RID + docker，
+  # 共 13 个 job），在 rust-gui 上每次 push 都白烧机器时间，也放大了 GitVersion 那类 flaky 的噪音。
+  # 需要跑时用 Actions 页面手动 workflow_dispatch 触发即可。
   push:
     branches:
       - "**"
+      - "!rust-gui"
   pull_request:
+    branches:
+      - "**"
+      - "!rust-gui"
+  workflow_dispatch:
 
 env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
