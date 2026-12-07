@@ -326,6 +326,13 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         {
             c.raw = v;
         }
+        // 过滤规则也能按房间设：某个房间单独屏蔽抽奖弹幕，不影响别的房间
+        if let Some(s) = app
+            .eff_overridden(room_id, "recordDanmakuFilter")
+            .and_then(|v| v.as_str().map(str::to_string))
+        {
+            c.filter_src = s;
+        }
         // 传输方式也可以按房间设：某个房间被网络策略挡了 wss，可以只给它开 tcp
         c.transport = app.eff_i64(room_id, "danmakuTransport");
         c

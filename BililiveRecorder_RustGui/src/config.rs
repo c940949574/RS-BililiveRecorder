@@ -176,14 +176,21 @@ pub const FIELDS: &[Field] = &[
         hint: "",
     },
     Field {
+        key: "optionalRecordDanmakuFilter",
+        default_key: "recordDanmakuFilter",
+        group: "弹幕",
+        label: "过滤弹幕正则",
+        kind: Kind::Multiline,
+        hint: "每行一个正则，命中的不写进弹幕文件，另存为同名的 .dropped.jsonl；# 开头是注释",
+    },
+    Field {
         key: "optionalRecordDanmakuFlushInterval",
         default_key: "recordDanmakuFlushInterval",
         group: "弹幕",
         label: "弹幕写盘间隔",
         kind: Kind::UInt { min: 0, max: 600, step: 1, unit: "秒" },
         hint: "0 表示由核心自己决定",
-    },
-    Field {
+    },    Field {
         key: "optionalDanmakuTransport",
         default_key: "danmakuTransport",
         group: "弹幕",

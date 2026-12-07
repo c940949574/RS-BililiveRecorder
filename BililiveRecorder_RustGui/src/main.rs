@@ -3,6 +3,7 @@ mod audio;
 mod config;
 mod launcher;
 mod player;
+mod dm_overlay;
 mod series;
 mod plot_math;
 mod theme;

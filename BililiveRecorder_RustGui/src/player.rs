@@ -289,6 +289,10 @@ pub struct Player {
     /// 当前这一段解码输出的像素尺寸（随源比例变，不再固定 16:9）
     frame_w: usize,
     frame_h: usize,
+    /// 弹幕层：读同名的 .xml，按 played 对齐显示
+    dm: crate::dm_overlay::DmTrack,
+    /// 弹幕显示开关
+    pub show_danmaku: bool,
 }
 
 impl Player {
@@ -341,6 +345,8 @@ impl Player {
             tail_once: false,
             frame_w: 640,
             frame_h: 360,
+            dm: crate::dm_overlay::DmTrack::new(),
+            show_danmaku: true,
         };
         p.files = p.scan();
         if let Some(s) = start {
@@ -737,6 +743,11 @@ impl Player {
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.pump();
         self.tick_duration();
+        // 弹幕跟着当前这一片走：换片自动重读，内容按 500ms 增量拉
+        if let Some(f) = self.files.get(self.idx).cloned() {
+            self.dm.sync(&f);
+            self.dm.pump();
+        }
         if let Some(buf) = self.pending.take() {
             let (w, h) = (self.frame_w, self.frame_h);
             if w > 0 && h > 0 && buf.len() == w * h * 4 {
@@ -790,6 +801,76 @@ impl Player {
         !self.handle_keys(ctx)
     }
 
+    /// 把当前时间窗里的弹幕画到画面上。
+    ///
+    /// 时间基准是 `played`，而 XML 里的 `p` 也是相对本片开头，两者本来就同一标尺，
+    /// 所以边录边播时画面落后多少、弹幕就跟着落后多少，不用额外校正。
+    fn draw_danmaku(&self, painter: &egui::Painter, rect: egui::Rect) {
+        const LIFE: f64 = 9.0;
+        let now = self.played;
+        if now <= 0.0 || rect.width() < 80.0 || rect.height() < 60.0 {
+            return;
+        }
+        let items = self.dm.window(now - LIFE, now);
+        if items.is_empty() {
+            return;
+        }
+
+        let p = painter.with_clip_rect(rect);
+        let fs = (rect.height() / 28.0).clamp(14.0, 28.0);
+        let line_h = fs * 1.45;
+        // 滚动弹幕只占下半部，上半留给顶部固定弹幕，也不至于糊住人脸
+        let lanes = ((rect.height() * 0.45) / line_h).floor().max(1.0) as usize;
+        let bottom = rect.bottom() - 10.0;
+
+        for it in items {
+            let age = now - it.t;
+            if age < 0.0 || age > LIFE {
+                continue;
+            }
+            let fade = if age > LIFE - 0.8 {
+                ((LIFE - age) / 0.8).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            };
+            let color = it.color.gamma_multiply(fade);
+            // 先描一层黑再画本色，浅色画面里也看得清
+            let shadow = egui::Color32::from_black_alpha((200.0 * fade) as u8);
+            let font = egui::FontId::proportional(fs);
+
+            if it.mode == 4 || it.mode == 5 {
+                // 底部 / 顶部固定弹幕：不横移，原地淡出
+                let y = if it.mode == 5 { rect.top() + line_h } else { bottom };
+                let pos = egui::pos2(rect.center().x, y);
+                p.text(
+                    pos + egui::vec2(1.0, 1.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    &it.text,
+                    font.clone(),
+                    shadow,
+                );
+                p.text(pos, egui::Align2::CENTER_BOTTOM, &it.text, font, color);
+                continue;
+            }
+
+            // 滚动弹幕：9 秒正好走完「屏幕宽 + 自身宽」
+            let tw = estimate_text_width(&it.text, fs);
+            let prog = (age / LIFE) as f32;
+            let x = rect.right() - prog * (rect.width() + tw);
+            let lane = ((it.t * 7.0).abs() as usize) % lanes;
+            let y = bottom - lane as f32 * line_h;
+            let pos = egui::pos2(x, y);
+            p.text(
+                pos + egui::vec2(1.0, 1.0),
+                egui::Align2::LEFT_BOTTOM,
+                &it.text,
+                font.clone(),
+                shadow,
+            );
+            p.text(pos, egui::Align2::LEFT_BOTTOM, &it.text, font, color);
+        }
+    }
+
     /// 画面 + 底部浮层：窗口模式和独立窗口模式共用这一套
     fn draw(&mut self, ui: &mut egui::Ui, overlay_alpha: f32, act: &mut Acts) {
         let ctx = ui.ctx().clone();
@@ -821,6 +902,10 @@ impl Player {
                             egui::FontId::proportional(14.0),
                             egui::Color32::GRAY,
                         );
+                    }
+                    // 弹幕压在画面上：只画播放进度对得上的那一批
+                    if self.show_danmaku {
+                        self.draw_danmaku(painter, rect);
                     }
                     // 状态提示贴右上角：不占底栏的位置，底栏才能在窄窗口里保持一行
                     let hint = match self.state {
@@ -1019,16 +1104,19 @@ impl Player {
             return false;
         }
         let none = egui::Modifiers::default();
-        let (space, left, right, esc) = ctx.input_mut(|i| {
+        let (space, left, right, esc, dm_key) = ctx.input_mut(|i| {
             let space = i.consume_key(none, egui::Key::Space);
             let left = i.consume_key(none, egui::Key::ArrowLeft);
             let right = i.consume_key(none, egui::Key::ArrowRight);
             let esc = i.consume_key(none, egui::Key::Escape);
-            (space, left, right, esc)
+            // D 键开关弹幕：挡视线的时候一把关掉，不用去翻设置
+            let dm_key = i.consume_key(none, egui::Key::D);
+            (space, left, right, esc, dm_key)
         });
         if space { self.toggle_pause(); }
         if left { let t = (self.played - 10.0).max(0.0); self.seek(t); }
         if right { self.seek(self.played + 10.0); }
+        if dm_key { self.show_danmaku = !self.show_danmaku; }
         esc
     }
 
@@ -1054,6 +1142,13 @@ struct Acts {
     new_quality: Option<Quality>,
     seek_to: Option<f64>,
     jump_live: bool,
+}
+
+/// 粗略估文字宽度：中文按一个字宽、ASCII 按 0.55。只用来定滚动起点，不用精确。
+fn estimate_text_width(s: &str, fs: f32) -> f32 {
+    s.chars()
+        .map(|c| if c.is_ascii() { fs * 0.55 } else { fs })
+        .sum()
 }
 
 impl Drop for Player {
@@ -1093,21 +1188,33 @@ mod tests {
 
     /// 播放窗口的布局要能在任意尺寸下画出来不 panic。
     /// 画面吃满整个窗口，控制条是底部浮层：矮窗口（900×200）走精简版分支，高窗口走完整版。
+    /// 这里顺便喂一份真实弹幕 XML，确保画弹幕那条分支也被真正执行到。
     #[test]
     fn player_ui_renders_without_panic() {
+        let dir = std::env::temp_dir().join(format!("rs_player_ui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("x.flv");
+        std::fs::write(&video, b"x").unwrap();
+        std::fs::write(
+            dir.join("x.xml"),
+            "<i>\n  <d p=\"11.5,1,25,16777215,0,0,u,0\" user=\"a\">滚动弹幕</d>\n  <d p=\"11.8,5,25,16711680,0,0,u,0\" user=\"b\">顶部弹幕</d>\n  <d p=\"11.9,4,25,65280,0,0,u,0\" user=\"c\">底部弹幕</d>\n</i>\n",
+        )
+        .unwrap();
+
         let (tx, rx) = sync_channel(1);
         let mut p = Player {
             title: "布局".to_string(),
             state: State::Waiting,
             error: None,
             played: 12.0,
-            files: vec![PathBuf::from("x.flv")],
+            files: vec![video],
             idx: 0,
             proc: None,
             rx,
             tx,
             tex: None,
-            dir: PathBuf::from("."),
+            dir: dir.clone(),
             ids: vec!["1".to_string()],
             ffmpeg: PathBuf::from("ffmpeg.exe"),
             last_scan: Instant::now(),
@@ -1130,8 +1237,13 @@ mod tests {
             tail_once: false,
             frame_w: 1080,
             frame_h: 1920,
+            dm: crate::dm_overlay::DmTrack::new(),
+            show_danmaku: true,
         };
         let ctx = egui::Context::default();
+        // 换片时 sync 会立刻读一次，这一步就是让弹幕真正进内存
+        p.tick(&ctx);
+        assert_eq!(p.dm.len(), 3, "弹幕没读进来，绘制分支其实没跑到");
         for size in [(700.0, 480.0), (240.0, 700.0), (900.0, 200.0)] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(size.0, size.1))),

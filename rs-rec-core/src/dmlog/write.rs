@@ -7,12 +7,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use regex::Regex;
+
 use super::*;
 /// 一个弹幕文件对应一次录制分段。
 pub struct DmWriter {
     w: BufWriter<File>,
+    /// 被过滤掉的弹幕原样落到 `<主文件>.dropped.jsonl`；没配规则时为 None，不建文件
+    dropped: Option<BufWriter<File>>,
     t0: Instant,
     pending: u32,
+    /// dropped 文件自己的攒批计数，跟主文件的 pending 分开
+    pending_dropped: u32,
     flush_every: u32,
     pub count_dm: u64,
     pub count_sc: u64,
@@ -29,6 +35,8 @@ pub struct WriteOpts {
     pub flush_interval: u32,
     /// 给每个元素加 `raw` 属性，塞进原始 JSON（对应官方 recordDanmakuRaw）
     pub raw: bool,
+    /// 弹幕过滤规则（已编译）。命中任一规则的消息不写 XML，改落到 dropped.jsonl
+    pub filter: Vec<Regex>,
 }
 
 impl Default for WriteOpts {
@@ -39,8 +47,25 @@ impl Default for WriteOpts {
             guard: true,
             flush_interval: 20,
             raw: false,
+            filter: Vec::new(),
         }
     }
+}
+
+/// 被过滤弹幕的落盘路径：把主文件的扩展名换成 `.dropped.jsonl`，
+/// 和主文件同目录、同前缀，切片时天然跟着换。
+fn dropped_path(path: &Path) -> std::path::PathBuf {
+    path.with_extension("dropped.jsonl")
+}
+
+/// 每行一个正则；空行和 `#` 开头的注释行跳过，编译失败的行静默丢弃
+/// （和 `titleFilterPatterns` 一个口径：别让一条写错的正则把整场弹幕录死）。
+fn compile_filters(src: &str) -> Vec<Regex> {
+    src.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| Regex::new(l).ok())
+        .collect()
 }
 
 impl DmWriter {
@@ -50,10 +75,28 @@ impl DmWriter {
         }
         let f = File::create(path).map_err(|e| format!("创建弹幕文件 {} 失败: {e}", path.display()))?;
         let flush_every = opts.flush_interval.max(1);
+        // 只有配了过滤规则才建 dropped 文件：没规则就没有“被丢掉的东西”，
+        // 免得每个弹幕文件旁边白多一个空文件
+        let dropped = if opts.filter.is_empty() {
+            None
+        } else {
+            let p = dropped_path(path);
+            match File::create(&p) {
+                Ok(f) => Some(BufWriter::with_capacity(64 * 1024, f)),
+                Err(e) => {
+                    // 建不出来不影响正常录制，丢掉过滤反而会把该丢的弹幕留在主文件里
+                    // ——这里宁可让主文件也不写（filter 已生效），所以只记一笔，不报错
+                    eprintln!("创建过滤弹幕文件 {} 失败: {e}", p.display());
+                    None
+                }
+            }
+        };
         let mut w = DmWriter {
             w: BufWriter::with_capacity(64 * 1024, f),
+            dropped,
             t0: Instant::now(),
             pending: 0,
+            pending_dropped: 0,
             flush_every,
             count_dm: 0,
             count_sc: 0,
@@ -111,6 +154,12 @@ impl DmWriter {
         if evs.is_empty() {
             return false;
         }
+        // 过滤只作用在「本来会写进文件」的消息上：进场、点赞这类本来就不写的事件
+        // 不算被过滤，否则 dropped 里全是噪声，看不出规则到底丢了什么。
+        if !self.opts.filter.is_empty() && self.opts.filter.iter().any(|r| r.is_match(json)) {
+            self.push_dropped(json);
+            return false;
+        }
         let ts = self.ts();
         // 原始数据：官方把「弹幕的 info 数组 / 其他事件的 data 对象」塞进 raw 属性。
         // 只在开关打开时多解析一次，平时不付这个成本。
@@ -138,6 +187,21 @@ impl DmWriter {
             }
         }
         wrote
+    }
+
+    /// 把被过滤掉的消息原样写进 dropped.jsonl（一行一条原始 JSON）。
+    /// 主文件那边不写，这里也不能因为写失败就去写主文件——过滤的语义是「这条不要」。
+    fn push_dropped(&mut self, json: &str) {
+        let Some(d) = self.dropped.as_mut() else { return };
+        let _ = d.write_all(json.as_bytes());
+        let _ = d.write_all(b"\n");
+        self.pending_dropped += 1;
+        if self.pending_dropped >= self.flush_every {
+            if let Some(d) = self.dropped.as_mut() {
+                let _ = d.flush();
+            }
+            self.pending_dropped = 0;
+        }
     }
 
     /// 把一条事件追加成一行 XML；开关关掉的不写，返回是否写了。
@@ -219,6 +283,9 @@ impl DmWriter {
     pub fn finish(&mut self) {
         let _ = self.w.write_all(b"</i>\r\n");
         let _ = self.w.flush();
+        if let Some(mut d) = self.dropped.take() {
+            let _ = d.flush();
+        }
     }
 }
 
@@ -269,6 +336,8 @@ pub struct DmCfg {
     pub flush: u32,
     /// 在 XML 里附带原始 JSON
     pub raw: bool,
+    /// 弹幕过滤规则原文（每行一个正则）。命中即不写 XML，改落 dropped.jsonl
+    pub filter_src: String,
     pub cookie: String,
     /// 断线后等多久重连，单位毫秒（`timingDanmakuRetry`，C# 默认 9000 且直接用毫秒）
     pub retry_ms: u64,
@@ -294,6 +363,7 @@ impl Default for DmCfg {
             guard: true,
             flush: 20,
             raw: false,
+            filter_src: String::new(),
             cookie: String::new(),
             retry_ms: 9_000,
             auth_with_streamer_uid: false,
@@ -313,6 +383,8 @@ impl DmCfg {
             guard: self.guard,
             flush_interval: self.flush.max(1),
             raw: self.raw,
+            // 编译只做一次（会话开始时），之后每条只做匹配
+            filter: compile_filters(&self.filter_src),
         }
     }
 }
@@ -630,5 +702,78 @@ mod cfg_tests {
     #[test]
     fn no_hook_is_a_noop() {
         dispatch_live_events(&[r#"{"cmd":"LIVE","roomid":1}"#.to_string()], &None);
+    }
+
+    fn meta() -> RoomMeta {
+        RoomMeta {
+            room_id: 1,
+            short_id: 0,
+            name: "主播".into(),
+            title: "标题".into(),
+            area_parent: String::new(),
+            area_child: String::new(),
+            version: "test".into(),
+        }
+    }
+
+    fn dm_json(text: &str, uname: &str) -> String {
+        format!(
+            r#"{{"cmd":"DANMU_MSG:4:0","info":[[1,1,25,16777215,1700000000000,0,"",0,0,0,0,"","",0,0,0],"{}",[7,"{}"]]}}"#,
+            text, uname
+        )
+    }
+
+    /// 空行 / 注释 / 写错的正则都要跳过：一条坏规则不能把整场弹幕录死
+    #[test]
+    fn filter_rules_skip_blank_comment_and_broken() {
+        let r = compile_filters("\n   \n# 说明\n抽奖\n[坏正则\n礼物感谢");
+        assert_eq!(r.len(), 2, "只该留下两条能编译的");
+        assert!(r[0].is_match("xx抽奖xx"));
+        assert!(r[1].is_match("礼物感谢老板"));
+    }
+
+    /// 命中的不进 XML，原样落到 dropped.jsonl；没命中的照常写
+    #[test]
+    fn filtered_danmaku_goes_to_dropped_file() {
+        let dir = std::env::temp_dir().join(format!("rs_dm_filter_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = dir.join("a.xml");
+
+        let opts = WriteOpts {
+            filter: compile_filters("抽奖"),
+            ..Default::default()
+        };
+        let mut w = DmWriter::create(&xml, &meta(), opts).unwrap();
+
+        assert!(!w.on_json(&dm_json("来抽奖了", "甲")), "命中过滤不该写主文件");
+        assert!(w.on_json(&dm_json("正常弹幕", "乙")), "没命中照常写");
+        w.finish();
+
+        let xml_text = std::fs::read_to_string(&xml).unwrap();
+        assert!(xml_text.contains("正常弹幕"), "{xml_text}");
+        assert!(!xml_text.contains("来抽奖了"), "被过滤的不该出现在 XML：{xml_text}");
+
+        let dropped = std::fs::read_to_string(dropped_path(&xml)).unwrap();
+        assert!(dropped.contains("来抽奖了"), "{dropped}");
+        assert!(!dropped.contains("正常弹幕"), "{dropped}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没配规则时不该凭空多出一个 dropped.jsonl
+    #[test]
+    fn no_rules_means_no_dropped_file() {
+        let dir = std::env::temp_dir().join(format!("rs_dm_nofilter_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = dir.join("b.xml");
+
+        let mut w = DmWriter::create(&xml, &meta(), WriteOpts::default()).unwrap();
+        assert!(w.on_json(&dm_json("普通", "丙")));
+        w.finish();
+
+        assert!(!dropped_path(&xml).exists(), "没规则不该建 dropped 文件");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

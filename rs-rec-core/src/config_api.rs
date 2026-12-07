@@ -44,6 +44,9 @@ pub fn defaults() -> Value {
         "timingDanmakuRetry": 9000,
         "timingWatchdogTimeout": 10000,
         "recordDanmakuFlushInterval": 20,
+        // Rust 核心独有的扩展（C# 原版没有这个键）：弹幕过滤正则，
+        // 命中的不写 XML，改落到同名 .dropped.jsonl
+        "recordDanmakuFilter": "",
         "danmakuTransport": 3,
         "danmakuAuthenticateWithStreamerUid": false,
         "networkTransportUseSystemProxy": false,
