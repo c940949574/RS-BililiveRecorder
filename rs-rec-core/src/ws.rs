@@ -7,7 +7,7 @@
 //! 支持 7/16/64 位长度和分片（continuation）。
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -67,6 +67,8 @@ pub struct Ws {
     pub host: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    /// 请求的地址族没找到可用地址，实际回落到系统默认（弹幕集群只有 v4 时会这样）
+    pub fell_back: bool,
     closed: bool,
 }
 
@@ -98,11 +100,34 @@ impl Family {
     }
 }
 
-/// 解析 → 按地址族筛选 → 8 秒超时连上，返回裸 TCP。
+/// 按地址族筛选，`kept` 为空且用户指定了族时回落全部地址。
+///
+/// 为什么回落：B 站的弹幕集群（broadcastlv / *-comet）**只有 IPv4 记录**，
+/// 用户把 `networkTransportAllowedAddressFamily` 设成 Ipv6 时一个地址都留不下。
+/// C# 在这种情况下是「参数收了但 Ws/Wss 传输根本没用」——照常走 v4，用户无感；
+/// Rust 若直接报错，弹幕就永久连不上。所以这里回落 + 让上层记一条 Warn，
+/// 既保住可用性，又把「你的配置为啥没生效」写进日志。
+fn filter_addrs(all: &[SocketAddr], family: Family) -> (Vec<SocketAddr>, bool) {
+    if family == Family::Any {
+        return (all.to_vec(), false);
+    }
+    let kept: Vec<_> = all.iter().copied().filter(|a| family.accept(a)).collect();
+    if kept.is_empty() {
+        (all.to_vec(), true)
+    } else {
+        (kept, false)
+    }
+}
+
+/// 解析 → 按地址族筛选 → 8 秒超时连上，返回裸 TCP 与是否发生了地址族回落。
 ///
 /// WebSocket（明文 / TLS）和 `danmakuTransport=Tcp`（2243 裸协议）都走这里，
 /// 保证地址族过滤和超时行为一致，不会出现「ws 看配置、tcp 不看」的分叉。
-pub fn connect_tcp(host: &str, port: u16, family: Family) -> Result<TcpStream, String> {
+pub fn connect_tcp(
+    host: &str,
+    port: u16,
+    family: Family,
+) -> Result<(TcpStream, bool), String> {
     let all: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("解析 {host}:{port} 失败: {e}"))?
@@ -110,21 +135,13 @@ pub fn connect_tcp(host: &str, port: u16, family: Family) -> Result<TcpStream, S
     if all.is_empty() {
         return Err(format!("{host}:{port} 没有可用地址"));
     }
-    // 按地址族筛一遍：用户设了 Ipv4 就该只连 v4，不能因为 v6 先解析出来就用 v6
-    let addrs: Vec<_> = all.iter().copied().filter(|a| family.accept(a)).collect();
-    if addrs.is_empty() {
-        return Err(format!(
-            "{host}:{port} 解析出 {} 个地址，但没有符合地址族配置的（实际解析: {:?}）",
-            all.len(),
-            all
-        ));
-    }
+    let (addrs, fell_back) = filter_addrs(&all, family);
     let mut last_err = String::new();
     for a in &addrs {
         match TcpStream::connect_timeout(a, Duration::from_secs(8)) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
-                return Ok(s);
+                return Ok((s, fell_back));
             }
             Err(e) => last_err = e.to_string(),
         }
@@ -187,7 +204,7 @@ impl Ws {
         family: Family,
         tls: bool,
     ) -> Result<Ws, String> {
-        let tcp = connect_tcp(host, port, family)?;
+        let (tcp, fell_back) = connect_tcp(host, port, family)?;
         let mut stream = if tls {
             let connector = native_tls::TlsConnector::builder()
                 .build()
@@ -263,6 +280,7 @@ impl Ws {
             rx_bytes: 0,
             tx_bytes: 0,
             closed: false,
+            fell_back,
         })
     }
 
@@ -505,5 +523,31 @@ mod tests {
         assert!(Family::Ipv4.accept(&v4) && !Family::Ipv4.accept(&v6));
         assert!(Family::Ipv6.accept(&v6) && !Family::Ipv6.accept(&v4));
         assert!(Family::Any.accept(&v4) && Family::Any.accept(&v6));
+    }
+
+    /// 一个地址都留不下时回落系统默认，并且必须打上标记
+    ///
+    /// B 站弹幕集群只有 IPv4，用户设 Ipv6 时全靠这条回落才不至于弹幕全死；
+    /// 标记必须为真，否则日志里看不出「配置没生效」的原因。
+    #[test]
+    fn family_falls_back_when_nothing_matches() {
+        let v4: std::net::SocketAddr = "1.2.3.4:443".parse().unwrap();
+        let v6: std::net::SocketAddr = "[240e:978:90d:1000::86]:443".parse().unwrap();
+
+        let (kept, fb) = filter_addrs(&[v4, v6], Family::Any);
+        assert_eq!(kept.len(), 2, "Any 不过滤");
+        assert!(!fb, "Any 不算回落");
+
+        let (kept, fb) = filter_addrs(&[v4, v6], Family::Ipv6);
+        assert_eq!(kept, vec![v6], "有 v6 就只留 v6");
+        assert!(!fb, "正常筛到地址不算回落");
+
+        let (kept, fb) = filter_addrs(&[v4], Family::Ipv6);
+        assert_eq!(kept, vec![v4], "全是 v4 时回落全部地址");
+        assert!(fb, "回落必须打标记");
+
+        let (kept, fb) = filter_addrs(&[v6], Family::Ipv4);
+        assert_eq!(kept, vec![v6], "反向同理");
+        assert!(fb);
     }
 }

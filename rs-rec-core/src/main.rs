@@ -579,6 +579,29 @@ fn main() {
     serve(state, port);
 }
 
+/// `networkTransportAllowedAddressFamily` 在磁盘和接口里都是**整数**枚举：
+/// -1 系统决定 / 0 任意 / 1 仅 IPv4 / 2 IPv6（见 configV3.schema.json）。
+///
+/// 早先这里用 `str_opt` 读，数字一律拿不到、退化成空串，于是不管用户设什么
+/// 都变成 Any——配置看着在、实际从未生效。现在数字和名字都认。
+fn family_name(store: &crate::config_api::ConfigStore) -> String {
+    let Some(v) = store.overridden("optionalNetworkTransportAllowedAddressFamily") else {
+        return "Any".to_string();
+    };
+    if let Some(n) = v.as_i64() {
+        return match n {
+            1 => "Ipv4".to_string(),
+            2 => "Ipv6".to_string(),
+            _ => "Any".to_string(),
+        };
+    }
+    match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("ipv4") => "Ipv4".to_string(),
+        Some("ipv6") => "Ipv6".to_string(),
+        _ => "Any".to_string(),
+    }
+}
+
 /// 从全局配置拼出弹幕录制参数（启动时和保存配置时共用，避免两处漂移）
 fn dm_cfg_from(store: &crate::config_api::ConfigStore) -> crate::dmlog::DmCfg {
     crate::dmlog::DmCfg {
@@ -592,7 +615,8 @@ fn dm_cfg_from(store: &crate::config_api::ConfigStore) -> crate::dmlog::DmCfg {
         // C# Room.cs 是 Task.Delay(TimingDanmakuRetry)，单位就是毫秒，不用换算
         retry_ms: store.i64_opt("timingDanmakuRetry").clamp(200, 600_000) as u64,
         auth_with_streamer_uid: store.bool_opt("danmakuAuthenticateWithStreamerUid"),
-        family: store.str_opt("networkTransportAllowedAddressFamily"),
+        family: family_name(store),
+        logger: None,
         // 0=Random 1=Tcp 2=Ws 3=Wss，和 C# 的枚举一致，默认 3
         transport: store.i64_opt("danmakuTransport"),
     }
@@ -1267,5 +1291,32 @@ mod eff_tests {
         assert_eq!(lim.max_secs, Some(300.0), "读回来的 5 分钟要生效，不是全局 100 分钟");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 地址族是整数枚举，不是字符串。早先按字符串读，数字全丢、退化成 Any。
+    #[test]
+    fn family_reads_enum_numbers() {
+        let mut s = crate::config_api::ConfigStore::new();
+        let set = |s: &mut crate::config_api::ConfigStore, v: serde_json::Value| {
+            s.patch(&serde_json::json!({
+                "optionalNetworkTransportAllowedAddressFamily": { "hasValue": true, "value": v }
+            }));
+        };
+        set(&mut s, serde_json::json!(2));
+        assert_eq!(super::family_name(&s), "Ipv6", "2 = IPv6");
+        set(&mut s, serde_json::json!(1));
+        assert_eq!(super::family_name(&s), "Ipv4", "1 = IPv4");
+        set(&mut s, serde_json::json!(0));
+        assert_eq!(super::family_name(&s), "Any", "0 = 任意");
+        set(&mut s, serde_json::json!(-1));
+        assert_eq!(super::family_name(&s), "Any", "-1 = 系统决定，等同不干预");
+        // 手改配置写成名字也认
+        set(&mut s, serde_json::json!("Ipv6"));
+        assert_eq!(super::family_name(&s), "Ipv6");
+        // 没设就是 Any
+        assert_eq!(
+            super::family_name(&crate::config_api::ConfigStore::new()),
+            "Any"
+        );
     }
 }

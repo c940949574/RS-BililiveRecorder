@@ -222,6 +222,20 @@ impl DmWriter {
     }
 }
 
+/// 弹幕线程往主日志打字的通道。
+///
+/// 弹幕线程和录像循环是分开的：录像一旦开始就长时间不回到外层，
+/// 所以「连接成功 / 回落 / 连不上」这些事必须由弹幕线程自己上报，
+/// 靠录像侧轮询取只能取到开录那一瞬间的状态。
+#[derive(Clone)]
+pub struct DmLogger(pub std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>);
+
+impl std::fmt::Debug for DmLogger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<logger>")
+    }
+}
+
 /// 弹幕录制配置，来源是 `/api/config/global` 的那几个 recordDanmaku* 键。
 #[derive(Debug, Clone)]
 pub struct DmCfg {
@@ -241,6 +255,8 @@ pub struct DmCfg {
     pub family: String,
     /// `danmakuTransport`：0=Random 1=Tcp 2=Ws 3=Wss（C# 枚举原值，默认 3）
     pub transport: i64,
+    /// 上报日志用（录像循环长跑，弹幕状态不能指望它来取）
+    pub logger: Option<DmLogger>,
 }
 
 impl Default for DmCfg {
@@ -258,6 +274,7 @@ impl Default for DmCfg {
             auth_with_streamer_uid: false,
             family: "Any".into(),
             transport: 3,
+            logger: None,
         }
     }
 }
@@ -388,6 +405,9 @@ impl DmSession {
         // 主播 uid 只在开关打开时才用来鉴权，否则维持观众身份
         let auth_uid = if cfg.auth_with_streamer_uid { streamer_uid } else { 0 };
         let family = crate::ws::Family::from_cfg(&cfg.family);
+        let family_name = cfg.family.clone();
+        // 弹幕线程自己上报，不等录像循环回来取
+        let logger = cfg.logger.clone();
         // danmakuTransport：0=Random 1=Tcp 2=Ws 3=Wss
         let mode = crate::danmaku::Mode::from_cfg_num(cfg.transport);
 
@@ -409,10 +429,39 @@ impl DmSession {
                         shared.connects.fetch_add(1, Ordering::Relaxed);
                         shared.conn_up.store(true, Ordering::Relaxed);
                         shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                        // 每个会话只在第一次连上时报一条：既让人看见真实连的是哪台机器，
+                        // 也不会在 9 秒一次的重连里刷屏。
+                        if let Some(lg) = logger.as_ref() {
+                            let lg = lg.0.as_ref();
+                            if shared.connects.load(Ordering::Relaxed) == 1 {
+                                if c.fell_back {
+                                    lg(
+                                        "Warn",
+                                        &format!(
+                                            "地址族配置 {} 在 {}:{} 没有可用地址，已回落系统默认（B 站弹幕集群只有 IPv4）",
+                                            family_name, c.host, c.port
+                                        ),
+                                    );
+                                } else {
+                                    lg(
+                                        "Info",
+                                        &format!("已连上 {}:{}（地址族 {}）", c.host, c.port, family_name),
+                                    );
+                                }
+                            }
+                        }
                         c
                     }
                     Err(e) => {
                         shared.errors.fetch_add(1, Ordering::Relaxed);
+                        // 一直连不上时别静默重试：把首次失败原因带出去，
+                        // 否则界面上只看到“未连接”，完全不知道卡在哪一步
+                        if let Some(lg) = logger.as_ref() {
+                            let lg = lg.0.as_ref();
+                            if shared.errors.load(Ordering::Relaxed) == 1 {
+                                lg("Warn", &format!("连接失败：{e}"));
+                            }
+                        }
                         if let Ok(mut s) = shared.last_error.lock() {
                             *s = e;
                         }

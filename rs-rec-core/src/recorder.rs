@@ -303,6 +303,23 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         c.transport = app.eff_i64(room_id, "danmakuTransport");
         c
     };
+    // 录像开始后会长时间待在内层循环，弹幕侧的连接结果、地址族回落、连不上
+    // 都只能由弹幕线程自己往主日志写，等外层轮询取是取不到的
+    let mut dm_cfg = dm_cfg;
+    {
+        let core_dm = core.clone();
+        let rid = room_id;
+        dm_cfg.logger = Some(crate::dmlog::DmLogger(std::sync::Arc::new(
+            move |lvl: &str, msg: &str| {
+                let mut app = core_dm.lock().unwrap();
+                app.log(lvl, format!("房间 {} 弹幕：{}", rid, msg));
+                if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == rid) {
+                    // 与 C# 的 DanmakuConnected 同义：连接是否建立。回落也属于连上了
+                    r.dm_connected = !msg.starts_with("连接失败");
+                }
+            },
+        )));
+    }
     let mut dm: Option<crate::dmlog::DmSession> = None;
 
     // 直播开始/结束这两条事件不按轮次算，所以单独取一份房间信息
@@ -364,23 +381,17 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 app.log(
                     "Info",
                     format!(
-                        "房间 {} 弹幕连接已启动（传输 {}），xml 跟随视频分段",
+                        "房间 {} 弹幕连接已启动（传输 {}，地址族 {}），xml 跟随视频分段",
                         room_id,
-                        crate::danmaku::Mode::from_cfg_num(dm_cfg.transport).as_str()
+                        crate::danmaku::Mode::from_cfg_num(dm_cfg.transport).as_str(),
+                        dm_cfg.family
                     ),
                 );
             }
             dm = Some(s);
         }
-        // 弹幕状态同步给 /api/room：连着且 120 秒内有数据才算真在收，
-        // 避免握手成功但服务端静默时 UI 仍显示“已连接”。
-        if let Some(s) = dm.as_ref() {
-            let up = s.is_connected();
-            let mut app = core.lock().unwrap();
-            if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == room_id) {
-                r.dm_connected = up;
-            }
-        }
+        // 弹幕连接状态由弹幕线程经 logger 实时维护（连接成功/失败都会写一次），
+        // 这里不再用外层轮询覆盖：外层在录制期间根本不回来，覆盖只会把状态写成旧值。
 
         // 画质偏好只认用户显式设置过的值（房间级优先）：默认串是官方那行 avc10000,hevc10000，
         // 照它回落会改变所有人的选流行为（原生逻辑是“qn 最高就行”）。

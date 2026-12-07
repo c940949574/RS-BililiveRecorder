@@ -430,6 +430,8 @@ pub struct DanmakuConn {
     pub host: String,
     pub port: u16,
     pub mode: Mode,
+    /// 地址族配置没找到可用地址、实际走了系统默认（弹幕集群只有 v4 时会为 true）
+    pub fell_back: bool,
     pub stats: ConnStats,
     buf: Vec<u8>,
     last_ping: Instant,
@@ -541,15 +543,17 @@ impl DanmakuConn {
         mode: Mode,
     ) -> Result<DanmakuConn, String> {
         let info = fetch_server_info(c, api_host, room_id, cookie, mode)?;
-        let mut link = match info.mode {
+        let (mut link, fell_back) = match info.mode {
             // 裸 TCP：没有 HTTP 升级、没有帧，连上直接发协议包
-            Mode::Tcp => Link::Raw(
-                crate::ws::connect_tcp(&info.host, info.port, family).map_err(|e| {
-                    format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port)
-                })?,
-            ),
-            Mode::Ws => Link::Ws(
-                Ws::connect_plain(
+            Mode::Tcp => {
+                let (s, fb) =
+                    crate::ws::connect_tcp(&info.host, info.port, family).map_err(|e| {
+                        format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port)
+                    })?;
+                (Link::Raw(s), fb)
+            }
+            Mode::Ws => {
+                let w = Ws::connect_plain(
                     &info.host,
                     info.port,
                     "/sub",
@@ -557,10 +561,12 @@ impl DanmakuConn {
                     "https://live.bilibili.com",
                     family,
                 )
-                .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?,
-            ),
-            _ => Link::Ws(
-                Ws::connect_wss(
+                .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?;
+                let fb = w.fell_back;
+                (Link::Ws(w), fb)
+            }
+            _ => {
+                let w = Ws::connect_wss(
                     &info.host,
                     info.port,
                     "/sub",
@@ -568,8 +574,10 @@ impl DanmakuConn {
                     "https://live.bilibili.com",
                     family,
                 )
-                .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?,
-            ),
+                .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?;
+                let fb = w.fell_back;
+                (Link::Ws(w), fb)
+            }
         };
         let protover: u16 = std::env::var("RS_DM_PROTOVER")
             .ok()
@@ -593,6 +601,7 @@ impl DanmakuConn {
             host: info.host.clone(),
             port: info.port,
             mode: info.mode,
+            fell_back,
             stats: ConnStats::default(),
             buf: Vec::new(),
             last_ping: Instant::now(),
@@ -847,6 +856,11 @@ mod tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(26481217);
+        // 用 RS_PROBE_FAMILY=Ipv6 可以复现「只允许 v6」时的行为
+        let family = crate::ws::Family::from_cfg(
+            &std::env::var("RS_PROBE_FAMILY").unwrap_or_else(|_| "Any".to_string()),
+        );
+        println!("地址族配置: {:?}", family);
         for mode in [Mode::Tcp, Mode::Ws, Mode::Wss, Mode::Random] {
             let r = DanmakuConn::connect_full(
                 &c,
@@ -856,7 +870,7 @@ mod tests {
                 crate::bili::UA,
                 "",
                 0,
-                crate::ws::Family::Any,
+                family,
                 mode,
             );
             match r {
