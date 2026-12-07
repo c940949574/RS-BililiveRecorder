@@ -106,6 +106,8 @@ pub fn spawn(core: Arc<Mutex<App>>) {
         // 对齐 C# Room.cs:99-104：启动错峰 ~1.5 秒后立刻刷一次，之后才按
         // TimingCheckInterval 周期跑。否则默认 180 秒意味着开机三分钟房间名还是空的。
         let mut first_round = true;
+        // 上一次轮询失败的原因，用来「只报一次、恢复再报一条」
+        let mut last_poll_err: Option<String> = None;
         loop {
             // 每轮按当前配置重建：GUI 改了超时/代理/主机，不用重启进程就生效。
             let (poll, client) = {
@@ -133,7 +135,29 @@ pub fn spawn(core: Arc<Mutex<App>>) {
 
             // 网络请求放在锁外面，别卡住 API
             let infos = bili::room_base_info(&client, &ids);
-            let list = infos.unwrap_or_default();
+            // 这里以前是 `unwrap_or_default()`：查询失败等于「所有房间都没开播」，
+            // 界面上只剩房间名空白、什么都不录，完全看不出原因（设错地址族时就是这样）。
+            // 同一条错误只报一次，恢复时再补一条，避免每 180 秒刷一次。
+            let mut poll_recovered = false;
+            let list = match infos {
+                Ok(v) => {
+                    if last_poll_err.take().is_some() {
+                        poll_recovered = true;
+                    }
+                    v
+                }
+                Err(e) => {
+                    if last_poll_err.as_deref() != Some(e.as_str()) {
+                        let mut app = core.lock().unwrap();
+                        app.log(
+                            "Warn",
+                            format!("房间状态查询失败（{} 个房间）：{}", ids.len(), e),
+                        );
+                        last_poll_err = Some(e);
+                    }
+                    Vec::new()
+                }
+            };
 
             // 批量结果里没出现的号，单独解析真实号（老房间会被重定向）
             let got: std::collections::HashSet<i64> = list.iter().map(|i| i.room_id).collect();
@@ -150,6 +174,9 @@ pub fn spawn(core: Arc<Mutex<App>>) {
             }
 
             let mut app = core.lock().unwrap();
+            if poll_recovered {
+                app.log("Info", "房间状态查询已恢复正常");
+            }
             for (cfg_id, real) in resolved {
                 if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == cfg_id) {
                     r.real_id = real;

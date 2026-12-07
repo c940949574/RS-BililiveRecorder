@@ -91,11 +91,38 @@ impl Family {
         }
     }
 
-    fn accept(self, a: &std::net::SocketAddr) -> bool {
+    pub fn accept(self, a: &std::net::SocketAddr) -> bool {
         match self {
             Family::Any => true,
             Family::Ipv4 => a.is_ipv4(),
             Family::Ipv6 => a.is_ipv6(),
+        }
+    }
+
+    /// 与 C# 的 `AllowedAddressFamily` 数值对齐（Any=0 / Ipv4=1 / Ipv6=2），
+    /// 方便放进原子变量里给 HTTP 层的 DNS 解析钩子读。
+    pub fn code(self) -> u8 {
+        match self {
+            Family::Any => 0,
+            Family::Ipv4 => 1,
+            Family::Ipv6 => 2,
+        }
+    }
+
+    pub fn from_code(c: u8) -> Family {
+        match c {
+            1 => Family::Ipv4,
+            2 => Family::Ipv6,
+            _ => Family::Any,
+        }
+    }
+
+    /// 日志/错误信息里用的名字
+    pub fn name(self) -> &'static str {
+        match self {
+            Family::Any => "Any",
+            Family::Ipv4 => "Ipv4",
+            Family::Ipv6 => "Ipv6",
         }
     }
 }

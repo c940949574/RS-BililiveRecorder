@@ -495,6 +495,8 @@ fn main() {
             // 弹幕：默认不录（与 C# 的 /api/config/default 一致），要在 GUI 里勾
             // liveApiHost 允许自建反代；拼 URL 的地方读进程级变量，这里刷一次
             crate::bili::set_api_host(&store.str_opt("liveApiHost"));
+            // 地址族限制同样要落到 HTTP 层，否则只拦弹幕、拉流照样能走另一个栈
+            crate::bili::set_outbound_family(crate::ws::Family::from_cfg(&family_name(&store)));
             app.dm_cfg = dm_cfg_from(&store);
             if app.dm_cfg.enabled {
                 let with_cookie = !app.dm_cfg.cookie.trim().is_empty();
@@ -1028,6 +1030,7 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             app.cutting = app.cfg.cutting_limits();
             // 反代地址同理：改完下一个请求就用新主机
             crate::bili::set_api_host(&app.cfg.str_opt("liveApiHost"));
+            crate::bili::set_outbound_family(crate::ws::Family::from_cfg(&family_name(&app.cfg)));
             // 弹幕同理：GUI 里刚勾上的开关、刚填的 cookie，下一轮录制就该用上
             let dm = dm_cfg_from(&app.cfg);
             app.dm_cfg = dm;

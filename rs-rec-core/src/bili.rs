@@ -8,8 +8,80 @@
 //! 所以这一层没有想象中那么可怕，坑主要在断流重连和地址过期，不在鉴权。
 
 use std::io::{Read, Write};
+use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+/// 出站地址族（`networkTransportAllowedAddressFamily` 的进程级快照）。
+///
+/// 放在进程级而不是塞进 `NetCfg`：client 是按需构造的，配置在运行时能改，
+/// 每次解析都读一次最新值，改完立刻生效，不用重建 client。
+static OUTBOUND_FAMILY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_outbound_family(f: crate::ws::Family) {
+    OUTBOUND_FAMILY.store(f.code(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn outbound_family() -> crate::ws::Family {
+    crate::ws::Family::from_code(OUTBOUND_FAMILY.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// 把地址族限制搬到 getaddrinfo 之后：解析结果里只留符合的地址。
+///
+/// 和弹幕侧 `filter_addrs` 的关键差别是**不回落**：弹幕集群只有 v4，
+/// 不回落等于弹幕永久连不上；而拉流 CDN 的名字通常双栈齐全，用户显式设了
+/// Ipv4 就是要「宁可连不上也不走 v6」，回落会把这个意图直接抹掉。
+struct FamilyResolver;
+
+/// 解析结果按地址族挑选。**不回落**：挑不出就直接报错，
+/// 否则用户设 Ipv4 时依然可能悄悄走 v6，等于配置没生效。
+fn pick_family(
+    all: Vec<std::net::SocketAddr>,
+    fam: crate::ws::Family,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    if fam == crate::ws::Family::Any {
+        return Ok(all);
+    }
+    let kept: Vec<_> = all.iter().copied().filter(|a| fam.accept(a)).collect();
+    if kept.is_empty() {
+        return Err(format!(
+            "解析出 {} 个地址，但没有 {} 的（networkTransportAllowedAddressFamily={}）",
+            all.len(),
+            fam.name(),
+            fam.name()
+        ));
+    }
+    Ok(kept)
+}
+
+impl reqwest::dns::Resolve for FamilyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let fam = outbound_family();
+        Box::pin(async move {
+            // getaddrinfo 是阻塞的，丢到 blocking 池，别卡住 reactor
+            let looked = tokio::task::spawn_blocking({
+                let host = host.clone();
+                move || {
+                    (host.as_str(), 0u16)
+                        .to_socket_addrs()
+                        .map(|it| it.collect::<Vec<std::net::SocketAddr>>())
+                }
+            })
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+
+            let kept = pick_family(looked, fam).map_err(|msg| -> Box<dyn std::error::Error + Send + Sync> {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{host} {msg}"),
+                ))
+            })?;
+            Ok(Box::new(kept.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
 
 
 pub(crate) const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -110,7 +182,10 @@ impl NetCfg {
     fn builder(&self) -> reqwest::blocking::ClientBuilder {
         let b = reqwest::blocking::Client::builder()
             .user_agent(UA)
-            .connect_timeout(self.connect_timeout);
+            .connect_timeout(self.connect_timeout)
+            // 地址族过滤下沉到解析层：URL / Host 头 / 302 跳转一律不用改，
+            // 重定向到 CDN 新域名时会走同一个 resolver，自然还是同一套限制。
+            .dns_resolver(std::sync::Arc::new(FamilyResolver));
         // C# 默认「不用系统代理」，而 reqwest 默认会读 HTTP(S)_PROXY 环境变量。
         // 所以 false 时必须显式 no_proxy，否则两边行为不一致。
         let b = if self.use_system_proxy { b } else { b.no_proxy() };
@@ -150,13 +225,26 @@ pub fn client_with_idle_timeout(idle: Duration) -> reqwest::blocking::Client {
     NetCfg::default().stream_client(idle)
 }
 
+/// reqwest 的错误只 Display 最外层，真正的病因（DNS 解析失败、地址族筛不出、
+/// TLS 握手）全在 source 链里。用户看到「error sending request」根本没法排查。
+fn err_chain(e: &reqwest::Error) -> String {
+    let mut s = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(x) = src {
+        s.push_str(" <- ");
+        s.push_str(&x.to_string());
+        src = std::error::Error::source(x);
+    }
+    s
+}
+
 fn get_json(c: &reqwest::blocking::Client, url: &str) -> Result<serde_json::Value, String> {
     let resp = c
         .get(url)
         .header("Referer", "https://live.bilibili.com/")
         .header("Origin", "https://live.bilibili.com")
         .send()
-        .map_err(|e| format!("请求失败: {e}"))?;
+        .map_err(|e| format!("请求失败: {}", err_chain(&e)))?;
     let status = resp.status();
     let text = resp.text().map_err(|e| format!("读响应失败: {e}"))?;
     if status.as_u16() == 412 {
@@ -725,6 +813,67 @@ mod qn_tests {
     fn empty_candidates() {
         assert!(pick(Vec::new(), &[]).is_none());
         assert!(pick(Vec::new(), &parse_allowed_qn("avc10000")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+    use crate::ws::Family;
+    use std::net::SocketAddr;
+
+    fn v4(n: u8) -> SocketAddr {
+        SocketAddr::from(([1, 2, 3, n], 443))
+    }
+
+    fn v6(n: u8) -> SocketAddr {
+        format!("[240e:978:90d:1000::{n:x}]:443").parse().unwrap()
+    }
+
+    /// 拉流侧与弹幕侧的关键差别：筛不出地址时**不回落**，直接报错。
+    /// 一旦回落，用户设 Ipv4 依然会悄悄走 v6，配置就等于没有。
+    #[test]
+    fn outbound_family_never_falls_back() {
+        assert_eq!(pick_family(vec![v4(1), v6(2)], Family::Any).unwrap().len(), 2);
+
+        // v4 排在前面也不许混进去
+        assert_eq!(pick_family(vec![v4(1), v6(2)], Family::Ipv6).unwrap(), vec![v6(2)]);
+        assert_eq!(pick_family(vec![v6(2), v4(1)], Family::Ipv4).unwrap(), vec![v4(1)]);
+
+        let e = pick_family(vec![v4(1)], Family::Ipv6).unwrap_err();
+        assert!(e.contains("没有 Ipv6"), "错误要说明原因，实际: {e}");
+
+        let e = pick_family(vec![v6(2)], Family::Ipv4).unwrap_err();
+        assert!(e.contains("没有 Ipv4"), "实际: {e}");
+    }
+
+    /// 联网探针：确认 dns_resolver 钩子真的接上了、三种设置都能拿到响应。
+    /// `cargo test --offline live_family_resolver_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_family_resolver_probe() {
+        for f in [Family::Any, Family::Ipv4, Family::Ipv6] {
+            set_outbound_family(f);
+            let c = NetCfg::default().client();
+            let started = std::time::Instant::now();
+            let r = c
+                .get("https://api.live.bilibili.com/room/v1/Room/get_info?room_id=26815357")
+                .send();
+            let ms = started.elapsed().as_millis();
+            match r {
+                Ok(resp) => println!("[{:?}] {} 用时 {} ms", f, resp.status(), ms),
+                Err(e) => {
+                    print!("[{:?}] 失败（{} ms）: {}", f, ms, e);
+                    let mut src = std::error::Error::source(&e);
+                    while let Some(s) = src {
+                        print!(" <- {}", s);
+                        src = std::error::Error::source(s);
+                    }
+                    println!();
+                }
+            }
+        }
+        set_outbound_family(Family::Any);
     }
 }
 

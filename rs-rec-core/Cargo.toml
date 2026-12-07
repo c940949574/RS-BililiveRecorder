@@ -8,6 +8,8 @@ description = "BililiveRecorder 录制核心（Rust）"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
+# 只为了 dns_resolver 里能把阻塞解析丢到 blocking 池，不自己建 runtime
+tokio = { version = "1", features = ["rt"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 native-tls = "0.2"
 base64 = "0.22"
