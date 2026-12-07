@@ -645,6 +645,15 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                     None
                 }
             };
+            // 两个 FLV 切段开关（官方 flvProcessor* 键），默认都关：
+            // 关着就是「只在序列头真的换了才切」，与之前的实测行为一致。
+            let (split_on_script_tag, disable_split_on_annexb) = {
+                let app = core.lock().unwrap();
+                (
+                    app.cfg.bool_opt("flvProcessorSplitOnScriptTag"),
+                    app.cfg.bool_opt("flvProcessorDisableSplitOnH264AnnexB"),
+                )
+            };
             crate::session::record_session(
                 &stream_client,
                 &play.url,
@@ -653,6 +662,8 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 raw_mode,
                 cut_by_title,
                 meta_info.as_ref(),
+                split_on_script_tag,
+                disable_split_on_annexb,
                 title_of,
                 &mut next_path_fn,
                 &mut progress_fn,

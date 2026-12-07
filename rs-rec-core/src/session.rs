@@ -7,9 +7,8 @@
 
 use crate::bili::StopReason;
 use crate::flv::{
-    is_aac_sequence_header, is_avc_sequence_header, is_video_keyframe, write_tag, FlvReader,
-    TsFixer,
-    TAG_AUDIO, TAG_SCRIPT, TAG_VIDEO,
+    has_annexb_sps_pps, is_aac_sequence_header, is_avc_sequence_header, is_video_keyframe, write_tag,
+    FlvReader, TsFixer, TAG_AUDIO, TAG_SCRIPT, TAG_VIDEO,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -192,6 +191,10 @@ pub fn record_session<F, G, H, I>(
     cut_by_title: bool,
     // 往 onMetaData 注入房间信息；None = flvWriteMetadata 关掉了，保持源站元数据原样
     meta_info: Option<&MetaInfo>,
+    // flvProcessorSplitOnScriptTag：收到与首份不同的 script tag 时也切段
+    split_on_script_tag: bool,
+    // flvProcessorDisableSplitOnH264AnnexB：识别出 Annex-B 流后，不再因序列头变化切段
+    disable_split_on_h264_annexb: bool,
     // 取当前直播标题。只在段开头和检查点调用，不是每帧——每帧调会白抢锁
     title_of: I,
     mut next_path: F,
@@ -218,8 +221,13 @@ where
     let flv_header = reader.header.clone();
 
     let mut meta: Option<CachedTag> = None;
+    // 首份 script tag 的**原始**字节，用来判断后续 script tag 是否换了内容
+    let mut meta_raw: Option<Vec<u8>> = None;
     let mut avc_seq: Option<CachedTag> = None;
     let mut aac_seq: Option<CachedTag> = None;
+    // Annex-B 识别：连续命中次数，够了就锁定为「不再因 header 切段」
+    let mut annexb_hits: u32 = 0;
+    let mut annexb_locked = false;
 
     let mut file: Option<std::fs::File> = None;
     let mut cur_path = PathBuf::new();
@@ -269,13 +277,29 @@ where
         // 换了就必须切新文件：一个 FLV 里只能有一组 SPS/PPS/AAC 头，
         // 中途换分辨率还往同一文件里写，播放器解到一半就花（官方 HandleNewHeaderRule 同语义）。
         let mut header_changed = false;
+        let mut script_changed = false;
         match h.tag_type {
             TAG_SCRIPT if meta.is_none() => {
-                let body = match meta_info {
+                meta_raw = Some(body.clone());
+                let injected = match meta_info {
                     Some(mi) => mi.inject(&body),
                     None => body.clone(),
                 };
-                meta = Some(CachedTag { tag_type: h.tag_type, body })
+                meta = Some(CachedTag { tag_type: h.tag_type, body: injected })
+            }
+            // 第二份及以后的 script tag：官方 SplitOnScriptTag 打开时按新元数据切段。
+            // 比较的是**原始** body——注入过的和源站本来就不同，拿它比会一直误判。
+            TAG_SCRIPT => {
+                if meta_raw.as_deref() != Some(body.as_slice()) {
+                    meta_raw = Some(body.clone());
+                    // 缓存也换新的：切段后新文件开头补发的应当是最新元数据
+                    let injected = match meta_info {
+                        Some(mi) => mi.inject(&body),
+                        None => body.clone(),
+                    };
+                    meta = Some(CachedTag { tag_type: h.tag_type, body: injected });
+                    script_changed = true;
+                }
             }
             TAG_VIDEO if is_avc_sequence_header(&body) => {
                 header_changed = avc_seq.as_ref().is_some_and(|old| old.body != body);
@@ -288,11 +312,31 @@ where
             _ => {}
         }
 
+        // Annex-B 检测（官方 HandleNewHeaderRule）：连着两帧关键帧里都带 SPS+PPS 的
+        // 裸流基本可以断定是 Annex-B，这种流会周期性重发同样的头，切段只会把文件切碎，
+        // 所以识别出来之后彻底不再因 header 变化切段。
+        if disable_split_on_h264_annexb
+            && !annexb_locked
+            && h.tag_type == TAG_VIDEO
+            && is_video_keyframe(&body)
+        {
+            if has_annexb_sps_pps(&body) {                annexb_hits += 1;
+                if annexb_hits >= 2 {
+                    annexb_locked = true;
+                }
+            }
+        }
+
+        let header_split = header_changed && !annexb_locked;
+
         // 该不该在这里切？判断的是"到当前为止"的累计，所以切点 tag 会落进新文件。
         // 必须先判断再写，否则切点那个关键帧会留在旧文件尾部，新文件第一帧就不是关键帧。
         // 切段只发生在关键帧上：非关键帧切出去，新文件解不出画面。
         // 唯一不等关键帧的情况是音视频头变了——那个 tag 自己就是新段的开头。
-        let mut split_now = !raw && header_changed && file.is_some();
+        let mut split_now = !raw && header_split && file.is_some();
+        if !split_now && split_on_script_tag && script_changed && file.is_some() {
+            split_now = true;
+        }
         if !split_now && file.is_some() && h.tag_type == TAG_VIDEO && is_video_keyframe(&body) {
             if !limits.is_none() && limits.exceeded(seg_started.elapsed().as_secs_f64(), seg_bytes) {
                 split_now = true;
@@ -352,8 +396,9 @@ where
             }
         }
 
-        // 因换头而切段：新文件开头已经把新 header 补发过了，当前这个 header tag 不再重复写
-        if split_now && header_changed {
+        // 因换头而切段：新文件开头已经把新 header 补发过了，当前这个 header tag 不再重复写。
+        // script 同理——新文件开头补发的是刚刚换上的新元数据，再写一遍就成了两份。
+        if split_now && (header_changed || script_changed) {
             continue;
         }
 
@@ -632,6 +677,8 @@ mod tests {
                 area: "网游·测试".into(),
                 stream_host: "cdn.test".into(),
             }),
+            false,
+            false,
             || String::new(),
             || dir.join("meta.flv"),
             |_, _| {},
@@ -671,6 +718,128 @@ mod tests {
         }
     }
 
+    /// flvProcessorSplitOnScriptTag：第二份内容不同的 script tag 要切出新文件
+    #[test]
+    fn split_on_script_tag_starts_a_new_segment() {
+        let dir = std::env::temp_dir().join(format!("rsses_script_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let enc = |dur: f64| {
+            let mut b = Vec::new();
+            crate::amf::encode_metadata(
+                &mut b,
+                &crate::amf::Value::EcmaArray(vec![(
+                    "duration".into(),
+                    crate::amf::Value::Number(dur),
+                )]),
+            )
+            .unwrap();
+            b
+        };
+
+        let mut src = Vec::new();
+        src.extend_from_slice(b"FLV");
+        src.push(1);
+        src.push(0x05);
+        src.extend_from_slice(&9u32.to_be_bytes());
+        src.extend_from_slice(&0u32.to_be_bytes());
+        write_tag(&mut src, TAG_SCRIPT, &enc(0.0), 0).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x00, 0x00, 0x00, 0x00, 0xAA], 0).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x01, 0x00, 0x11], 40).unwrap();
+        write_tag(&mut src, TAG_SCRIPT, &enc(5.0), 60).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x01, 0x00, 0x22], 80).unwrap();
+
+        let run = |split_script: bool| {
+            let url = serve_flv(src.clone());
+            let mut idx = 0;
+            record_session(
+                &reqwest::blocking::Client::new(),
+                &url,
+                Limits::default(),
+                &AtomicBool::new(false),
+                false,
+                false,
+                None,
+                split_script,
+                false,
+                || String::new(),
+                || {
+                    idx += 1;
+                    dir.join(format!("sc-{}-{}.flv", split_script as u8, idx))
+                },
+                |_, _| {},
+                |_| {},
+            )
+            .expect("录制应当成功")
+        };
+
+        assert_eq!(run(false).segments.len(), 1, "开关关着不该因为新元数据切段");
+        assert_eq!(run(true).segments.len(), 2, "开关打开应当切出一段");
+    }
+
+    /// flvProcessorDisableSplitOnH264AnnexB：识别出 Annex-B 后不再按序列头切段
+    #[test]
+    fn annexb_detection_disables_header_splitting() {
+        let dir = std::env::temp_dir().join(format!("rsses_annexb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 关键帧里自带 SPS(0x67)/PPS(0x68)：连着两帧就能判定成 Annex-B
+        let annexb_key: Vec<u8> = vec![
+            0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x67, 0x00, 0x00, 0x00, 0x01, 0x68,
+            0x00,
+        ];
+        let mut annexb_key2 = annexb_key.clone();
+        annexb_key2.push(0x22);
+
+        let hdr_a: [u8; 6] = [0x17, 0x00, 0x00, 0x00, 0x00, 0xAA];
+        let hdr_b: [u8; 6] = [0x17, 0x00, 0x00, 0x00, 0x00, 0xBB];
+
+        let mut src = Vec::new();
+        src.extend_from_slice(b"FLV");
+        src.push(1);
+        src.push(0x05);
+        src.extend_from_slice(&9u32.to_be_bytes());
+        src.extend_from_slice(&0u32.to_be_bytes());
+        write_tag(&mut src, TAG_VIDEO, &annexb_key, 0).unwrap();        write_tag(&mut src, TAG_VIDEO, &annexb_key2, 40).unwrap();
+        // 之后序列头变了：默认逻辑会切段
+        write_tag(&mut src, TAG_VIDEO, &hdr_a, 80).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &hdr_b, 120).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x01, 0x00, 0x11], 160).unwrap();
+
+        let run = |disable: bool| {
+            let url = serve_flv(src.clone());
+            let mut idx = 0;
+            record_session(
+                &reqwest::blocking::Client::new(),
+                &url,
+                Limits::default(),
+                &AtomicBool::new(false),
+                false,
+                false,
+                None,
+                false,
+                disable,
+                || String::new(),
+                || {
+                    idx += 1;
+                    dir.join(format!("ab-{}-{}.flv", disable as u8, idx))
+                },
+                |_, _| {},
+                |_| {},
+            )
+            .expect("录制应当成功")
+        };
+
+        assert_eq!(run(false).segments.len(), 2, "开关关着：序列头变化仍然切段");
+        assert_eq!(
+            run(true).segments.len(),
+            1,
+            "开关打开：判定成 Annex-B 后不应再切段"
+        );
+    }
+
     #[test]
     fn header_change_starts_a_new_segment() {        let dir = std::env::temp_dir().join(format!("rsses_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -700,6 +869,8 @@ mod tests {
             false,
             false,
             None,
+            false,
+            false,
             || String::new(),
             || {
                 idx += 1;

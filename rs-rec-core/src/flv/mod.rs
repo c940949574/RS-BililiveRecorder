@@ -85,6 +85,32 @@ pub fn is_aac_sequence_header(body: &[u8]) -> bool {
     body.len() >= 2 && (body[0] >> 4) == 10 && body[1] == 0
 }
 
+/// 关键帧里是否同时带 Annex-B 起始码的 SPS(0x67) 与 PPS(0x68)。
+///
+/// 用来识别「裸流」直播间：这种流会周期性重发同一套参数集，
+/// 按序列头变化切段只会把文件切碎，官方 `FlvProcessorDisableSplitOnH264AnnexB` 就是为此。
+/// 只认 00 00 01 前缀，不用 00 00 00 01，避免把普通码流数据误判成起始码。
+pub fn has_annexb_sps_pps(body: &[u8]) -> bool {
+    let (mut sps, mut pps) = (false, false);
+    let mut i = 0;
+    while i + 4 <= body.len() {
+        if body[i] == 0 && body[i + 1] == 0 && body[i + 2] == 1 {
+            match body[i + 3] & 0x1F {
+                7 => sps = true,
+                8 => pps = true,
+                _ => {}
+            }
+            if sps && pps {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// 逐 tag 读 FLV 流
 pub struct FlvReader<R: Read> {
     inner: R,
