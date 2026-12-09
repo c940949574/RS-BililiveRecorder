@@ -76,22 +76,30 @@ impl App {
                 let btns_w = 178.0;
                 let left_w = (ui.available_width() - btns_w).max(70.0);
                 // 录制中会多一个「弹幕」药丸，名字让出这块宽度，避免挤压
-                let pills_w = if room.recording { 106.0 } else { 58.0 };
+                let pills_w = if room.recording { 132.0 } else { 88.0 };
                 let name_w = (left_w - pills_w).max(30.0);
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(left_w, 28.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.set_max_width(name_w);
                         ui.spacing_mut().item_spacing.x = 7.0;
-                        let name = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(room.display_name()).size(15.0).strong().color(self.th.text),
-                            )
-                            .truncate(),
+                        // 名字单独占一格再截断：以前把 set_max_width 打在整个横向布局上，
+                        // 后面的两个药丸会挤进同一段宽度里叠在一起
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(name_w, 26.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(name_w);
+                                let name = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(room.display_name()).size(15.0).strong().color(self.th.text),
+                                    )
+                                    .truncate(),
+                                );
+                                name.on_hover_text(format!("{} · 房间 {}", room.display_area(), room.room_id));
+                            },
                         );
-                        name.on_hover_text(format!("{} · 房间 {}", room.display_area(), room.room_id));
                         self.status_pill(ui, room);
                         self.dm_pill(ui, room);
                     },
@@ -306,8 +314,14 @@ impl App {
     pub(crate) fn status_pill(&self, ui: &mut egui::Ui, room: &Room) {
         let (text, color) = if room.recording {
             ("● 录制中", self.th.up)
+        } else if room.streaming && !room.auto_record_for_this_session {
+            // 直播中但这一场被手动停了：自动录制还开着，下一场照样会录
+            ("⏹ 本场已停", self.th.muted)
         } else if room.streaming {
             ("○ 直播中", self.th.warn)
+        } else if room.auto_record {
+            // 已经点了开始、正等开播：显示成「空闲」会让人以为按钮没反应
+            ("◔ 等待开播", self.th.muted)
         } else {
             ("空闲", self.th.muted)
         };

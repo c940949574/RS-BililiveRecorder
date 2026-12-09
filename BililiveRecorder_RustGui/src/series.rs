@@ -44,6 +44,34 @@ impl Series {
         self.data.clear();
     }
 
+    /// 把尾部「前后都有值、中间单独一个 0」的写盘点插回去。
+    ///
+    /// 换段那一轮核心的总输出字节可能没动（新文件刚开、还没写数据），
+    /// 差分出来就是 0 MB/s，曲线在换段处扎一根到底的针。
+    /// 只补孤立的一个 0：连着两个以上 0 说明是真的停了，得让它掉下去。
+    pub fn smooth_last_dip(&mut self) {
+        let n = self.data.len();
+        if n < 3 {
+            return;
+        }
+        let i = n - 2;
+        let (prev, cur, next) = (
+            self.data[i - 1].disk_mbps,
+            self.data[i].disk_mbps,
+            self.data[i + 1].disk_mbps,
+        );
+        if cur > 0.0 || prev <= 0.0 || next <= 0.0 {
+            return;
+        }
+        let (t0, t1, t2) = (self.data[i - 1].time, self.data[i].time, self.data[i + 1].time);
+        let w = if (t2 - t0).abs() > 1e-6 {
+            ((t1 - t0) / (t2 - t0)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.data[i].disk_mbps = prev + (next - prev) * w;
+    }
+
     pub fn len(&self) -> usize { self.data.len() }
     pub fn is_empty(&self) -> bool { self.data.is_empty() }
 
@@ -113,5 +141,51 @@ impl Series {
         let min = vals[0];
         let max = percentile_sorted(&vals, 0.99);
         (avg, max, min)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(t: f64, disk: f64) -> Sample {
+        Sample { time: t, mbps: 1.0, disk_mbps: disk }
+    }
+
+    /// 换段那轮单独一个 0 要补回前后均值，曲线不能扎针
+    #[test]
+    fn single_zero_dip_is_smoothed() {
+        let mut x = Series::new(10);
+        for (t, d) in [(0.0, 2.0), (2.0, 4.0), (4.0, 0.0), (6.0, 6.0)] {
+            x.push(s(t, d));
+        }
+        x.smooth_last_dip();
+        assert!((x.data[2].disk_mbps - 5.0).abs() < 1e-9, "0 该被插值成 (4+6)/2");
+        // 再推一点，前一个点已经是补好的，不该被反复改动
+        x.push(s(8.0, 6.0));
+        x.smooth_last_dip();
+        assert!((x.data[2].disk_mbps - 5.0).abs() < 1e-9);
+    }
+
+    /// 连续两个 0 是真的停了，不能美化掉
+    #[test]
+    fn two_zeros_stay() {
+        let mut x = Series::new(10);
+        for (t, d) in [(0.0, 2.0), (2.0, 2.0), (4.0, 0.0), (6.0, 0.0), (8.0, 2.0)] {
+            x.push(s(t, d));
+        }
+        x.smooth_last_dip();
+        assert_eq!(x.data[3].disk_mbps, 0.0, "前一个已经是 0，说明真停了");
+    }
+
+    /// 开头就是 0（刚开录）不该被补
+    #[test]
+    fn leading_zero_untouched() {
+        let mut x = Series::new(10);
+        for (t, d) in [(0.0, 0.0), (2.0, 3.0), (4.0, 3.0)] {
+            x.push(s(t, d));
+        }
+        x.smooth_last_dip();
+        assert_eq!(x.data[0].disk_mbps, 0.0);
     }
 }
