@@ -4,6 +4,7 @@ mod config;
 mod launcher;
 mod player;
 mod dm_overlay;
+mod dm_panel;
 mod series;
 mod plot_math;
 mod theme;

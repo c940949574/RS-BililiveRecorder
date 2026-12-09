@@ -182,6 +182,24 @@ impl App {
                                     "播放器里鼠标移上去才弹出的控制条；只作用于背景，文字始终清晰",
                                 ));
 
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("弹幕不透明度");
+                                    let r = ui.add(
+                                        egui::Slider::new(&mut self.cfg.player_dm_alpha, 0.15..=1.0)
+                                            .fixed_decimals(2),
+                                    );
+                                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                                        if let Err(e) = self.save_settings() {
+                                            self.gui_log(&format!("保存弹幕设置失败：{e}"));
+                                        }
+                                    }
+                                });
+                                ui.label(weak_text(
+                                    &self.th,
+                                    "默认 50%：半透明的弹幕看得清又不糊住画面；播放器底栏里的滑块可以临时改",
+                                ));
+
                                 ui.separator();
                                 if ui.button("保存并重连").clicked() {
                                     let old_wd = self.cfg.work_dir.clone();

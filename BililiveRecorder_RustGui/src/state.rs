@@ -27,6 +27,8 @@ pub(crate) struct Config {
     pub(crate) player_geometry: Option<[i32; 4]>,
     /// 播放器底部控制浮层的背景不透明度（0.30–0.95，越小越透）
     pub(crate) player_overlay_alpha: f32,
+    /// 弹幕默认不透明度（0.15–1.0）。默认 0.50：半透明既能看清又不糊画面
+    pub(crate) player_dm_alpha: f32,
     /// 录制文件保存目录；空 = 程序同目录下的「录播文件」
     pub(crate) work_dir: String,
     /// 点关闭按钮时只最小化，录制核心继续跑（从任务栏点回来即可）
@@ -51,6 +53,7 @@ impl Default for Config {
             player_path: String::new(),
             player_geometry: None,
             player_overlay_alpha: 0.70,
+            player_dm_alpha: 0.50,
             work_dir: String::new(),
             minimize_on_close: false,
             theme_mode: "system".into(),

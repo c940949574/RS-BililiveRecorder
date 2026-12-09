@@ -256,6 +256,8 @@ impl App {
                             mbps: r.io_stats.network_mbps,
                             disk_mbps: rate,
                         });
+                        // 换段那轮总字节没动会差分出一个 0，把孤立的单点补回去
+                        s.smooth_last_dip();
                     } else {
                         s.clear();
                     }
@@ -345,13 +347,18 @@ impl App {
         let start = self.find_recording_file(room);
         let title = room.display_name().to_string();
         let ids = vec![room.room_id.to_string(), room.short_id.to_string()];
-        self.player = Some(std::sync::Arc::new(std::sync::Mutex::new(player::Player::start(
-            ffmpeg,
-            self.record_root(),
-            ids,
-            title.clone(),
-            start,
-        ))));
+        self.player = Some(std::sync::Arc::new(std::sync::Mutex::new({
+            let mut p = player::Player::start(
+                ffmpeg,
+                self.record_root(),
+                ids,
+                title.clone(),
+                start,
+            );
+            // 弹幕浓淡跟着设置走（默认 0.50），底栏滑块改了只影响这一场
+            p.dm_alpha = self.cfg.player_dm_alpha.clamp(0.15, 1.0);
+            p
+        })));
         // 每开一个新播放器就换一块新牌子，别让上一场的"已关闭"把这场秒杀
         self.player_close = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.player_born = Instant::now();

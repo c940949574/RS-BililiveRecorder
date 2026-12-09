@@ -293,6 +293,10 @@ pub struct Player {
     dm: crate::dm_overlay::DmTrack,
     /// 弹幕显示开关
     pub show_danmaku: bool,
+    /// 弹幕不透明度（0.1~1.0）。文字和描边一起乘，调低就当半透明水印看
+    pub dm_alpha: f32,
+    /// 右侧弹幕评论栏（带时间戳的列表）是否展开；底栏那个按钮点一下开、再点一下收
+    pub show_dm_list: bool,
 }
 
 impl Player {
@@ -347,6 +351,8 @@ impl Player {
             frame_h: 360,
             dm: crate::dm_overlay::DmTrack::new(),
             show_danmaku: true,
+            dm_alpha: 0.50,
+            show_dm_list: false,
         };
         p.files = p.scan();
         if let Some(s) = start {
@@ -805,7 +811,7 @@ impl Player {
     ///
     /// 时间基准是 `played`，而 XML 里的 `p` 也是相对本片开头，两者本来就同一标尺，
     /// 所以边录边播时画面落后多少、弹幕就跟着落后多少，不用额外校正。
-    fn draw_danmaku(&self, painter: &egui::Painter, rect: egui::Rect) {
+    fn draw_danmaku(&self, painter: &egui::Painter, rect: egui::Rect, bar_reserved: f32) {
         const LIFE: f64 = 9.0;
         let now = self.played;
         if now <= 0.0 || rect.width() < 80.0 || rect.height() < 60.0 {
@@ -819,11 +825,62 @@ impl Player {
         let p = painter.with_clip_rect(rect);
         let fs = (rect.height() / 28.0).clamp(14.0, 28.0);
         let line_h = fs * 1.45;
-        // 滚动弹幕只占下半部，上半留给顶部固定弹幕，也不至于糊住人脸
+        // 滚动弹幕从画面顶部往下排：底部常压着字幕和贴片，顶部的画面最干净。
+        // 第一行留给 mode 5（顶部固定弹幕），滚动从第二行开始。
         let lanes = ((rect.height() * 0.45) / line_h).floor().max(1.0) as usize;
-        let bottom = rect.bottom() - 10.0;
+        let top = rect.top() + 6.0;
+        let scroll_top = top + line_h;
+        // 用户调的透明度，文字和描边一起乘
+        let alpha = self.dm_alpha.clamp(0.05, 1.0);
+
+        // 固定弹幕（mode 4 底部 / 5 顶部）单独画一遍：它们不横移，但同一条时间窗里
+        // 常积着好几条，全画在同一个点上会糊成一坨，所以按「新的贴底、旧的往上顶」排。
+        // 底部这批还要让开控制条浮层（bar_reserved 是浮层此刻实际压住的高度）。
+        let mut fixed: Vec<&crate::dm_overlay::DmItem> = items
+            .iter()
+            .filter(|it| it.mode == 4 || it.mode == 5)
+            .collect();
+        fixed.sort_by(|a, b| b.t.total_cmp(&a.t));
+        let mut nth_bottom = 0usize;
+        let mut nth_top = 0usize;
+        for it in &fixed {
+            let age = now - it.t;
+            let fade = if age > LIFE - 0.8 {
+                ((LIFE - age) / 0.8).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            };
+            let color = it.color.gamma_multiply(fade * alpha);
+            let shadow = egui::Color32::from_black_alpha((200.0 * fade * alpha) as u8);
+            let font = egui::FontId::proportional(fs);
+            let nth = if it.mode == 5 {
+                let n = nth_top.min(lanes.saturating_sub(1));
+                nth_top += 1;
+                n
+            } else {
+                let n = nth_bottom.min(lanes.saturating_sub(1));
+                nth_bottom += 1;
+                n
+            };
+            let pos = egui::pos2(
+                rect.center().x,
+                fixed_danmaku_y(rect, bar_reserved, top, line_h, it.mode, nth),
+            );
+            p.text(
+                pos + egui::vec2(1.0, 1.0),
+                egui::Align2::CENTER_BOTTOM,
+                &it.text,
+                font.clone(),
+                shadow,
+            );
+            p.text(pos, egui::Align2::CENTER_BOTTOM, &it.text, font, color);
+        }
 
         for it in items {
+            // 固定弹幕上面已经画过了
+            if it.mode == 4 || it.mode == 5 {
+                continue;
+            }
             let age = now - it.t;
             if age < 0.0 || age > LIFE {
                 continue;
@@ -833,32 +890,17 @@ impl Player {
             } else {
                 1.0
             };
-            let color = it.color.gamma_multiply(fade);
+            let color = it.color.gamma_multiply(fade * alpha);
             // 先描一层黑再画本色，浅色画面里也看得清
-            let shadow = egui::Color32::from_black_alpha((200.0 * fade) as u8);
+            let shadow = egui::Color32::from_black_alpha((200.0 * fade * alpha) as u8);
             let font = egui::FontId::proportional(fs);
-
-            if it.mode == 4 || it.mode == 5 {
-                // 底部 / 顶部固定弹幕：不横移，原地淡出
-                let y = if it.mode == 5 { rect.top() + line_h } else { bottom };
-                let pos = egui::pos2(rect.center().x, y);
-                p.text(
-                    pos + egui::vec2(1.0, 1.0),
-                    egui::Align2::CENTER_BOTTOM,
-                    &it.text,
-                    font.clone(),
-                    shadow,
-                );
-                p.text(pos, egui::Align2::CENTER_BOTTOM, &it.text, font, color);
-                continue;
-            }
 
             // 滚动弹幕：9 秒正好走完「屏幕宽 + 自身宽」
             let tw = estimate_text_width(&it.text, fs);
             let prog = (age / LIFE) as f32;
             let x = rect.right() - prog * (rect.width() + tw);
             let lane = ((it.t * 7.0).abs() as usize) % lanes;
-            let y = bottom - lane as f32 * line_h;
+            let y = scroll_top + lane as f32 * line_h;
             let pos = egui::pos2(x, y);
             p.text(
                 pos + egui::vec2(1.0, 1.0),
@@ -878,6 +920,32 @@ impl Player {
                 // 画面吃满整个窗口：控制条改成浮在画面底部的半透明层，不再挤压画面高度
                 let full = ui.available_rect_before_wrap();
                 let (rect, _) = ui.allocate_exact_size(full.size(), egui::Sense::hover());
+                // 只在鼠标靠近底部时弹出（不再一进窗口就冒出来）；离开后保持 1.2 秒再淡出，
+                // 免得鼠标从画面中间扫过时控制条乱闪。
+                //
+                // 提前到这里算，是因为底部固定弹幕要让开浮层的高度。`animate_bool_with_time`
+                // 每帧只能推进一次，算两遍动画会走两步，所以下面直接复用这几个值。
+                let compact = rect.height() < 220.0 || rect.width() < 420.0;
+                let bar_h = if compact { 50.0 } else { 66.0 };
+                let hot = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - (bar_h + 70.0)),
+                    rect.max,
+                );
+                let hovered = ctx.pointer_hover_pos().map_or(false, |p| hot.contains(p));
+                let hold_id = egui::Id::new("rs_player_bar_hold");
+                let now = ctx.input(|i| i.time);
+                if hovered {
+                    ctx.memory_mut(|m| m.data.insert_temp(hold_id, now));
+                }
+                let last = ctx.memory(|m| m.data.get_temp::<f64>(hold_id)).unwrap_or(0.0);
+                let keep = now - last < 1.2;
+                let bar_vis = ctx.animate_bool_with_time(
+                    egui::Id::new("rs_player_bar_vis"),
+                    hovered || keep,
+                    0.22,
+                );
+                // 浮层此刻实际压住的高度：完全收起时是 0，弹幕就能贴到底
+                let bar_reserved = bar_h * bar_vis;
                 {
                     let painter = ui.painter();
                     painter.rect_filled(rect, 4.0, egui::Color32::from_gray(18));
@@ -905,7 +973,7 @@ impl Player {
                     }
                     // 弹幕压在画面上：只画播放进度对得上的那一批
                     if self.show_danmaku {
-                        self.draw_danmaku(painter, rect);
+                        self.draw_danmaku(painter, rect, bar_reserved);
                     }
                     // 状态提示贴右上角：不占底栏的位置，底栏才能在窄窗口里保持一行
                     let hint = match self.state {
@@ -931,27 +999,33 @@ impl Player {
                     }
                 }
 
-                // 只在鼠标靠近底部时弹出（不再一进窗口就冒出来）；离开后保持 1.2 秒再淡出，
-                // 免得鼠标从画面中间扫过时控制条乱闪
-                let compact = rect.height() < 220.0 || rect.width() < 420.0;
-                let bar_h = if compact { 50.0 } else { 66.0 };
-                let hot = egui::Rect::from_min_max(
-                    egui::pos2(rect.left(), rect.bottom() - (bar_h + 70.0)),
-                    rect.max,
+                // 右侧弹幕评论栏：和底栏共用同一个不透明度（overlay_alpha）。
+                // 开合动画每帧只能推一次，算完直接给下面用。
+                let list_vis = ctx.animate_bool_with_time(
+                    egui::Id::new("rs_dm_list_vis"),
+                    self.show_dm_list,
+                    0.18,
                 );
-                let hovered = ctx.pointer_hover_pos().map_or(false, |p| hot.contains(p));
-                let hold_id = egui::Id::new("rs_player_bar_hold");
-                let now = ctx.input(|i| i.time);
-                if hovered {
-                    ctx.memory_mut(|m| m.data.insert_temp(hold_id, now));
+                if list_vis > 0.002 {
+                    // 底栏弹出来时把列表底边让上去，免得按钮压着最后几行
+                    let view = crate::dm_panel::View {
+                        track: &self.dm,
+                        played: self.played,
+                        alpha: overlay_alpha,
+                        vis: list_vis,
+                    };
+                    let bottom = rect.bottom() - 6.0 - bar_reserved;
+                    if let Some(t) =
+                        crate::dm_panel::draw(ui, rect, rect.top() + 6.0, bottom, &view)
+                    {
+                        act.seek_to = Some(t);
+                    }
+                    // 动画没走完要继续要帧，不然停下输入后卡片会卡在半透明
+                    if list_vis < 0.999 {
+                        ctx.request_repaint();
+                    }
                 }
-                let last = ctx.memory(|m| m.data.get_temp::<f64>(hold_id)).unwrap_or(0.0);
-                let keep = now - last < 1.2;
-                let bar_vis = ctx.animate_bool_with_time(
-                    egui::Id::new("rs_player_bar_vis"),
-                    hovered || keep,
-                    0.22,
-                );
+
                 if !hovered && (keep || bar_vis > 0.002) {
                     // 保持期靠定时帧续命；保持期结束后淡出动画还没走完也要继续要帧，
                     // 否则没有输入事件时 egui 不会重绘，浮层会卡在半透明状态不消失
@@ -1041,6 +1115,10 @@ impl Player {
                         if ui.button(dm).on_hover_text("弹幕开 / 关").clicked() {
                             self.show_danmaku = !self.show_danmaku;
                         }
+                        let lb = if self.show_dm_list { "栏✓" } else { "栏" };
+                        if ui.button(lb).on_hover_text("弹幕评论栏").clicked() {
+                            self.show_dm_list = !self.show_dm_list;
+                        }
                         if ui.button("⏭").on_hover_text("回到最新").clicked() {
                             act.jump_live = true;
                         }
@@ -1082,6 +1160,28 @@ impl Player {
                     let mut q = self.quality;
                     ui.checkbox(&mut self.show_danmaku, "弹幕")
                         .on_hover_text("按播放进度叠加同名 .xml 里的弹幕（快捷键 D）");
+                    // 一点就开、再点就收，状态就存在 show_dm_list 里
+                    let list_label = if self.show_dm_list { "弹幕栏 ✓" } else { "弹幕栏" };
+                    if ui
+                        .button(list_label)
+                        .on_hover_text("右侧带时间的弹幕评论栏，点一条跳到那一刻")
+                        .clicked()
+                    {
+                        self.show_dm_list = !self.show_dm_list;
+                    }
+                    // 弹幕透明度：调低了弹幕就淡成水印，不挡画面
+                    let mut a = self.dm_alpha;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut a, 0.15..=1.0)
+                                .show_value(false)
+                                .text("弹幕浓度"),
+                        )
+                        .on_hover_text("弹幕不透明度，往左拖更淡")
+                        .changed()
+                    {
+                        self.dm_alpha = a;
+                    }
                     ui.checkbox(&mut self.keep_aspect, "保持比例")
                         .on_hover_text("不勾就跟着窗口比例铺满，勾上按源比例居中（可能留黑边）");
                     egui::ComboBox::from_id_salt("rs_quality")
@@ -1155,6 +1255,33 @@ fn estimate_text_width(s: &str, fs: f32) -> f32 {
     s.chars()
         .map(|c| if c.is_ascii() { fs * 0.55 } else { fs })
         .sum()
+}
+
+/// 固定弹幕（mode 4 底部 / 5 顶部）的基线，配合 `Align2::CENTER_BOTTOM` 用。
+///
+/// 底部固定弹幕原来一律贴在 `rect.bottom() - 10`，而控制条是浮在画面底部的半透明层
+/// （高 50 或 66 像素、在弹幕之后绘制），于是一条也看不见——真聊天恰好全是 mode 4，
+/// 表现就是「弹幕只显示『进来了』」。所以这里把浮层此刻实际占的高度 `bar_reserved`
+/// 减掉，浮层收起时传 0，弹幕就回到贴底位置。
+///
+/// `nth` 是从新往旧数的位置：同一时间窗里常有几条固定弹幕并存，越老的越往上顶（顶部
+/// 那批则往下错开），免得全糊在同一个像素上。
+fn fixed_danmaku_y(
+    rect: egui::Rect,
+    bar_reserved: f32,
+    top: f32,
+    line_h: f32,
+    mode: i64,
+    nth: usize,
+) -> f32 {
+    let nth = nth as f32;
+    if mode == 5 {
+        // 顶部固定：第一行留给它自己，往下堆
+        top + line_h * (1.0 + nth)
+    } else {
+        // 底部固定：贴底 10px，再让开浮层；堆太多时兜住，别跑到画面外
+        (rect.bottom() - 10.0 - bar_reserved - line_h * nth).max(rect.top() + line_h)
+    }
 }
 
 impl Drop for Player {
@@ -1245,6 +1372,8 @@ mod tests {
             frame_h: 1920,
             dm: crate::dm_overlay::DmTrack::new(),
             show_danmaku: true,
+            dm_alpha: 0.50,
+            show_dm_list: false,
         };
         let ctx = egui::Context::default();
         // 换片时 sync 会立刻读一次，这一步就是让弹幕真正进内存
@@ -1992,5 +2121,161 @@ mod tests {
         // 2×8 秒、30fps ≈ 480 帧，只要求 40%
         assert!(written as f64 >= 16.0 * 30.0 * 0.4, "录制帧数太少：{written}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 底部固定弹幕（mode 4）必须让开控制条浮层，多条并存时要错开而不是叠在一起。
+    ///
+    /// 这就是「弹幕只显示『进来了』」「真聊天一条也看不见」那个 bug 的回归测试：
+    /// 真聊天全是 mode 4，原来固定贴在 rect.bottom()-10，正好被浮层整块盖住。
+    #[test]
+    fn fixed_danmaku_avoids_bar_and_stacks() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 450.0));
+        let (top, line_h) = (6.0, 20.0);
+
+        // 浮层收起：贴底 10px
+        let resting = fixed_danmaku_y(rect, 0.0, top, line_h, 4, 0);
+        assert!((resting - (rect.bottom() - 10.0)).abs() < 0.01, "贴底位置不对：{resting}");
+
+        // 浮层弹出 66px：整条上移同样的高度，不能还留在浮层底下
+        let lifted = fixed_danmaku_y(rect, 66.0, top, line_h, 4, 0);
+        assert!(
+            (resting - lifted - 66.0).abs() < 0.01,
+            "没有让开浮层：收起时 {resting}，弹出时 {lifted}"
+        );
+
+        // 第二条（更老的那条）往上顶一行，不能和最新那条重合
+        let older = fixed_danmaku_y(rect, 66.0, top, line_h, 4, 1);
+        assert!(older <= lifted - line_h * 0.9, "旧弹幕没上移：新 {lifted} / 旧 {older}");
+
+        // 挤太多条时兜在画面里，不许画到画外
+        let many = fixed_danmaku_y(rect, 66.0, top, line_h, 4, 999);
+        assert!(many >= rect.top() + line_h - 0.01, "堆过头跑到画面外：{many}");
+
+        // 顶部固定（mode 5）：第一行留给它，也是越老越往下
+        let t0 = fixed_danmaku_y(rect, 66.0, top, line_h, 5, 0);
+        assert!(t0 >= top + line_h - 0.01, "顶部固定弹幕压到第一行了：{t0}");
+        let t1 = fixed_danmaku_y(rect, 66.0, top, line_h, 5, 1);
+        assert!(t1 > t0, "顶部固定弹幕没有往下错开：{t0} / {t1}");
+        // 顶部那批不受底部浮层影响
+        assert!((t0 - fixed_danmaku_y(rect, 0.0, top, line_h, 5, 0)).abs() < 0.01);
+    }
+
+    /// 上面那条只验算式，这条验真画出来落在哪：鼠标压到底部把控制条调出来后，
+    /// mode 4 的文字不能再落在浮层范围内。原来就是贴底画、被浮层整块盖住。
+    #[test]
+    fn bottom_danmaku_is_drawn_above_the_control_bar() {
+        let dir = std::env::temp_dir().join(format!("rs_player_bar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("x.flv");
+        std::fs::write(&video, b"x").unwrap();
+        // 两条 mode 4：验证可见性，顺带验证并存时会错开
+        std::fs::write(
+            dir.join("x.xml"),
+            "<i>\n  <d p=\"11.2,4,25,16777215,0,0,u,0\" user=\"a\">底部弹幕甲</d>\n  <d p=\"11.9,4,25,16777215,0,0,u,0\" user=\"b\">底部弹幕乙</d>\n</i>\n",
+        )
+        .unwrap();
+
+        let (tx, rx) = sync_channel(1);
+        let mut p = Player {
+            title: "浮层遮挡".to_string(),
+            state: State::Waiting,
+            error: None,
+            played: 12.0,
+            files: vec![video],
+            idx: 0,
+            proc: None,
+            rx,
+            tx,
+            tex: None,
+            dir: dir.clone(),
+            ids: vec!["1".to_string()],
+            ffmpeg: PathBuf::from("ffmpeg.exe"),
+            last_scan: Instant::now(),
+            frames: 0,
+            pending: None,
+            eof_at_size: 0,
+            bytes_per_sec: 0.0,
+            last_lag_check: Instant::now(),
+            audio: None,
+            volume: 1.0,
+            quality: Quality::Source,
+            follow_live: false,
+            dur: 60.0,
+            dur_ref_size: 0,
+            dur_tick: Instant::now(),
+            dur_live: false,
+            dur_calibrated: false,
+            fps: DEFAULT_FPS,
+            keep_aspect: true,
+            tail_once: false,
+            frame_w: 1080,
+            frame_h: 1920,
+            dm: crate::dm_overlay::DmTrack::new(),
+            show_danmaku: true,
+            dm_alpha: 0.50,
+            show_dm_list: false,
+        };
+
+        let ctx = egui::Context::default();
+        p.tick(&ctx);
+        assert_eq!(p.dm.len(), 2, "弹幕没读进来");
+
+        // 700×480 走完整控制条（66），鼠标压在底部中心
+        let size = egui::vec2(700.0, 480.0);
+        let bar_h = 66.0;
+        let mut ys: Vec<(String, f32)> = Vec::new();
+        // 多跑几帧：浮层是 0.22 秒的动画，要等它涨到 1 才是「盖住弹幕」的真实状态
+        for _ in 0..30 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: vec![egui::Event::PointerMoved(egui::pos2(size.x * 0.5, size.y - 20.0))],
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                p.ui(ctx, 0.70);
+            });
+            ys.clear();
+            collect_text_ys(&out.shapes, &mut ys);
+        }
+
+        let bottoms: Vec<f32> = ys
+            .iter()
+            .filter(|(t, _)| t.starts_with("底部弹幕"))
+            .map(|(_, y)| *y)
+            .collect();
+        assert!(!bottoms.is_empty(), "底部弹幕一条都没画出来，绘制分支没跑到");
+        let limit = size.y - bar_h - 10.0 + 1.0;
+        for y in &bottoms {
+            assert!(
+                *y <= limit,
+                "底部弹幕仍落在控制条里：y={y} > {limit}（屏幕高 {}）",
+                size.y
+            );
+        }
+        // 两条并存时不能重合（重合就是原来的「糊成一坨」）
+        let mut uniq = bottoms.clone();
+        uniq.sort_by(f32::total_cmp);
+        uniq.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+        assert!(uniq.len() >= 2, "两条底部弹幕叠在同一点：{bottoms:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 递归收出所有文字形状的（正文，基线 y），`Shape::Vec` 也要钻进去
+    fn collect_text_ys(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, f32)>) {
+        fn walk(s: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos.y)),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in shapes {
+            walk(&cs.shape, out);
+        }
     }
 }
