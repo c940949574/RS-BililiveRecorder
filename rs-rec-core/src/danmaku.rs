@@ -187,6 +187,10 @@ pub fn gen_buvid3() -> String {
 /// 服务器下发的真 buvid3 都救不回来。老接口 `/room/v1/Danmu/getConf`
 /// 至今仍然 `code=0`，不需要签名、不需要 cookie，返回的 host_server_list
 /// 与 token 完全够用。先走老接口，失败再退回新接口（万一哪天老接口下线）。
+/// 弹幕接口和握手用的 UA。B 站对明显不是浏览器的 UA 会降级处理，
+/// 取 token 与连服务器时都带上同一个，别让两段链路看到两个身份。
+pub const DM_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 pub fn fetch_server_info(
     c: &reqwest::blocking::Client,
     api_host: &str,
@@ -194,6 +198,16 @@ pub fn fetch_server_info(
     cookie: &str,
     mode: Mode,
 ) -> Result<ServerInfo, String> {
+    // 新接口优先：老接口的匿名 token 只配匿名认证，服务端只推进场/榜单，
+    // DANMU_MSG 一条都不给（2026-12 在 DYS 直播间对拍确认）。新接口要 wbi 签名，
+    // 拿到的是登录态 token，认证再带上登录 uid 和 buvid3 才会进弹幕推送名单。
+    if let Ok(data) = crate::wbi::fetch_danmu_data(c, api_host, room_id, cookie, DM_UA) {
+        if let Ok(si) = server_from_data(&data, mode) {
+            return Ok(si);
+        }
+    }
+
+    // 新接口失败就回落老接口（匿名、不签名）：至少还有进场/榜单，不至于完全空转
     let legacy = format!(
         "{api_host}/room/v1/Danmu/getConf?room_id={room_id}&platform=pc&room_type=0"
     );
@@ -201,9 +215,10 @@ pub fn fetch_server_info(
         .get(&legacy)
         .header("Referer", format!("https://live.bilibili.com/{room_id}"))
         .header("Origin", "https://live.bilibili.com");
-    if !cookie.trim().is_empty() {
-        req = req.header("Cookie", cookie.trim());
-    }
+    // 这里必须匿名请求：带 cookie 拿到的"登录 token"只认带 cookie 的握手和对应 uid，
+    // 我们走的是裸握手，服务端认证后一句话不说直接关连接（uid=0 / uid=登录号实测都被关）。
+    // 匿名 token + uid=0 才是稳定组合，代价是弹幕昵称可能被打码。
+    let _ = cookie;
     let resp = req.send().map_err(|e| format!("请求 getConf 失败: {e}"))?;
     let status = resp.status();
     let text = resp.text().map_err(|e| format!("读 getConf 响应失败: {e}"))?;
@@ -220,6 +235,12 @@ pub fn fetch_server_info(
         ));
     }
     let data = v.get("data").ok_or("getConf 没有 data")?;
+    server_from_data(data, mode)
+}
+
+/// 从接口 data 里挑服务器。新旧接口字段名不同（`host_server_list` / `host_list`），
+/// 但元素结构和 token 位置一样，所以两边共用这一段。
+fn server_from_data(data: &serde_json::Value, mode: Mode) -> Result<ServerInfo, String> {
     let token = data
         .get("token")
         .and_then(|x| x.as_str())
@@ -234,19 +255,12 @@ pub fn fetch_server_info(
         .ok_or("getConf 没有 host_server_list")?;
 
     // 优先挑 wss_port，没有就用 443。
-    // 老 getConf 现在会先返回一批 *-comet.chat.bilibili.com（新版集群），
-    // 实测这些节点对我们的老 token 不推任何数据（连上即静默），
-    // 而列表里的 broadcastlv.chat.bilibili.com 是老集群，老 token 认它。
-    // 所以有老集群就先走老集群，没有再按服务端顺序取第一个。
-    let pick = hosts
-        .iter()
-        .find(|h| {
-            h.get("host")
-                .and_then(|x| x.as_str())
-                .map(|s| s.contains("broadcastlv"))
-                .unwrap_or(false)
-        })
-        .or_else(|| hosts.first());
+    // 老 getConf 返回的列表里前几条是 *-comet.chat.bilibili.com（新集群），
+    // 最后才是 broadcastlv.chat.bilibili.com（老集群）。实测（2026-12）：
+    // 老集群连上后只回一个认证回执，之后一条业务消息都不推，弹幕文件会一直是
+    // 空壳；新集群至少会推 INTERACT_WORD / WATCHED_CHANGE 这些。
+    // 所以先挑 -comet，其次老集群，最后按服务端顺序取第一个。
+    let pick = pick_host(hosts);
     if let Some(h) = pick {
         let host = h.get("host").and_then(|x| x.as_str()).unwrap_or("");
         if !host.is_empty() {
@@ -274,6 +288,24 @@ pub fn fetch_server_info(
         }
     }
     Err("host_server_list 为空".into())
+}
+
+/// host 字段里是否含某段子串（getConf 的 host_server_list 元素）
+fn host_contains(h: &serde_json::Value, needle: &str) -> bool {
+    h.get("host")
+        .and_then(|x| x.as_str())
+        .map(|s| s.contains(needle))
+        .unwrap_or(false)
+}
+
+/// 从 getConf 的 host_server_list 里挑一个：新集群（*-comet）优先，
+/// 其次老集群 broadcastlv，最后按服务端给的顺序取第一个。
+fn pick_host(hosts: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    hosts
+        .iter()
+        .find(|h| host_contains(h, "-comet"))
+        .or_else(|| hosts.iter().find(|h| host_contains(h, "broadcastlv")))
+        .or_else(|| hosts.first())
 }
 
 /// 拼一个协议包。
@@ -368,6 +400,8 @@ pub struct ConnStats {
     pub bytes: u64,
     pub broken: u64,
     pub pings: u64,
+    /// 认证回执（action 8）条数：>0 说明服务端确实认了这条连接
+    pub auth: u64,
 }
 
 /// 弹幕连接底下的一条链路。
@@ -455,6 +489,8 @@ fn auth_packet(
         "uid": uid,
         "roomid": room_id,
         "protover": protover,  // 2=只要 zlib；3=brotli（靠环境变量切换，排查用）
+        // 登录态认证要把 buvid3 一起送上去，服务端拿它做设备指纹；
+        // 只有「主播视角」(streamer_uid > 0) 那支才必须把 key 和 buvid 摘掉
         "buvid": buvid,
         "platform": "web",
         "type": 2,
@@ -587,6 +623,8 @@ impl DanmakuConn {
         // buvid 优先用 cookie 里的，其次用调用方给的，最后本地生成
         let buvid_eff = cookie_get(cookie, "buvid3")
             .unwrap_or_else(|| if buvid.is_empty() { gen_buvid3() } else { buvid.to_string() });
+        // 登录态下用真实 uid：token 是新接口按登录身份签的，认证里的 uid 跟它
+        // 对不上服务端会一句话不说直接关连接。没 cookie 时才退回 0（匿名）。
         let uid = uid_from_cookie(cookie);
 
         let auth = auth_packet(uid, room_id, &buvid_eff, &info.token, protover, streamer_uid);
@@ -653,6 +691,7 @@ impl DanmakuConn {
                         // action 8 是认证回执：body 形如 {"code":0}
                         // 成功就该继续收，只有 code 非 0 才算失败。
                         8 => {
+                            self.stats.auth += 1;
                             let s = String::from_utf8_lossy(&p.body).to_string();
                             let ok = serde_json::from_str::<serde_json::Value>(&s)
                                 .ok()
@@ -691,6 +730,28 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 选节点：新集群（*-comet）优先，老集群兜底，再不行取第一个
+    #[test]
+    fn picks_new_cluster_before_legacy() {
+        let both = vec![
+            serde_json::json!({"host": "broadcastlv.chat.bilibili.com", "wss_port": 443}),
+            serde_json::json!({"host": "zj-cn-live-comet.chat.bilibili.com", "wss_port": 443}),
+        ];
+        assert_eq!(
+            pick_host(&both).unwrap()["host"],
+            "zj-cn-live-comet.chat.bilibili.com",
+            "有 -comet 就必须先选它：老集群连上只回认证回执，一条消息都不推"
+        );
+
+        let only_old = vec![serde_json::json!({"host": "broadcastlv.chat.bilibili.com"})];
+        assert_eq!(pick_host(&only_old).unwrap()["host"], "broadcastlv.chat.bilibili.com");
+
+        let odd = vec![serde_json::json!({"host": "x.example.com"})];
+        assert_eq!(pick_host(&odd).unwrap()["host"], "x.example.com");
+
+        assert!(pick_host(&[]).is_none());
+    }
 
     /// 默认：用观众自己的 uid，key/buvid 都在
     #[test]

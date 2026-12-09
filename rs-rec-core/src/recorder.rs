@@ -13,6 +13,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::bili;
 use crate::App;
 
+/// 这一轮该不该录：长期开关 + 「这一场」开关 + 在播 + 标题没被过滤。
+///
+/// 两个开关分开是为了对齐 C#：手动点停止只关 `auto_session`，`auto_record` 保留，
+/// 下一场开播还按它自动录。
+fn should_record(r: &crate::RoomState) -> bool {
+    r.auto_record && r.auto_session && r.live_status == 1 && !r.title_blocked
+}
+
 /// 轮询间隔：`timingCheckInterval`（秒），C# 默认 180。钳在 2 秒~1 小时——
 /// 设成 0 会把取流接口打爆，设成一天等于不刷新。
 fn poll_interval(cfg: &crate::config_api::ConfigStore) -> Duration {
@@ -114,7 +122,25 @@ pub fn spawn(core: Arc<Mutex<App>>) {
                 let app = core.lock().unwrap();
                 (poll_interval(&app.cfg), bili::NetCfg::from_store(&app.cfg).client())
             };
-            std::thread::sleep(if first_round { Duration::from_millis(1500) } else { poll });
+            // 等下一次轮询。点「开始/停止录制」会把 wake_poll 置位，
+            // 这里每 250ms 看一眼：被叫醒就立刻去查，没叫醒就照常等到周期结束。
+            // 以前是直接 sleep(180s)，用户点了开始要等三分钟才真正开录，看起来像没反应。
+            let wait = if first_round { Duration::from_millis(1500) } else { poll };
+            let deadline = Instant::now() + wait;
+            loop {
+                let woken = {
+                    let app = core.lock().unwrap();
+                    app.wake_poll.swap(false, Ordering::Relaxed)
+                };
+                if woken {
+                    break;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(250)));
+            }
             first_round = false;
 
             let (ids, unresolved): (Vec<i64>, Vec<i64>) = {
@@ -248,7 +274,12 @@ pub fn spawn(core: Arc<Mutex<App>>) {
                         r.live_title.clone().unwrap_or_default(),
                     ));
                 }
-                let should = r.auto_record && r.live_status == 1 && !blocked;
+                // 下播就把「这一场」复位成长期开关的值：手动停过的那一场结束了，
+                // 下一场开播该按 autoRecord 自动录，不能一直停着。
+                if r.live_status != 1 {
+                    r.auto_session = r.auto_record;
+                }
+                let should = should_record(r);
                 if should && !r.recording && r.stop.is_none() {
                     to_start.push(r.room_id);
                 } else if !should && r.stop.is_some() {
@@ -727,6 +758,20 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         };
         let mut progress_fn = |seg_bytes: u64, session_bytes: u64| {
             if last_upd.elapsed().as_millis() < 800 {
+                return;
+            }
+            if session_bytes < last_total {
+                // 换段把「本段已写字节」清零了，这不是速度掉到 0，是计数器重置。
+                // 照常算就会得到 0 Mbps、下一拍又弹回原值，曲线上就是一个坑。
+                // 这一拍只刷文件大小，速度沿用上一次的值。
+                last_upd = Instant::now();
+                last_total = 0;
+                if let Ok(mut app) = core_prog.lock() {
+                    if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == room_id) {
+                        r.file_size = seg_bytes;
+                        r.total_bytes = total_all + session_bytes;
+                    }
+                }
                 return;
             }
             let dt = last_upd.elapsed().as_secs_f64();
@@ -1322,5 +1367,44 @@ mod cover_tests {
         assert_eq!(got.file_name().unwrap(), "a.cover.jpg");
         assert_eq!(std::fs::read(&got).unwrap(), b"\xFF\xD8\xFFfakejpeg");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod session_switch_tests {
+    use super::*;
+
+    /// 手动「停止」只关这一场：autoRecord 不能被带走，下播后下一场照样自动录
+    #[test]
+    fn manual_stop_ends_only_this_session() {
+        let mut r = crate::RoomState::new(1, true);
+        r.live_status = 1;
+        assert!(should_record(&r), "自动录制开着且在播，应该录");
+
+        r.auto_session = false; // 用户点了停止
+        assert!(!should_record(&r), "这一场停了就不该再开录");
+        assert!(r.auto_record, "长期开关不能被动过");
+
+        // 下播：轮询会把「这一场」按长期开关复位
+        r.live_status = 0;
+        if r.live_status != 1 {
+            r.auto_session = r.auto_record;
+        }
+        r.live_status = 1;
+        assert!(should_record(&r), "下一场开播要恢复自动录制");
+    }
+
+    /// 真正关掉自动录制（autoRecord=false）时，这一场也不该录
+    #[test]
+    fn disabling_auto_record_blocks_both() {
+        let mut r = crate::RoomState::new(1, false);
+        r.live_status = 1;
+        r.auto_session = false;
+        assert!(!should_record(&r));
+        // 标题被过滤同样不录，哪怕开关都开着
+        r.auto_record = true;
+        r.auto_session = true;
+        r.title_blocked = true;
+        assert!(!should_record(&r));
     }
 }

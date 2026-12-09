@@ -160,6 +160,65 @@ fn parse_gift_v2(v: &serde_json::Value) -> Vec<Event> {
         .collect()
 }
 
+/// `INTERACT_WORD_V2` / `INTERACT_WORD`：进入直播间、关注、分享这类互动提示。
+///
+/// 解析成普通弹幕事件，文本按 `msg_type` 给（1 进入 / 2 关注 / 3 分享 / 4 特关 / 5 互粉）。
+/// 不进 `Event::Dm` 的话，它既不落盘也不参与过滤，用户配的「进来了」规则永远没命中对象。
+/// 新版走 `data.pb`（protobuf：1 uid / 2 uname / 5 msg_type），老版是 `data` 里的平铺字段。
+fn parse_interact(v: &serde_json::Value) -> Option<Event> {
+    use base64::Engine as _;
+    let d = v.get("data")?;
+    let (uid, uname, ty) = match d.get("pb").and_then(|x| x.as_str()) {
+        Some(pb) => {
+            let raw = base64::engine::general_purpose::STANDARD.decode(pb).ok()?;
+            let mut r = Pb::new(&raw);
+            let mut uid: i64 = 0;
+            let mut uname = String::new();
+            let mut ty: u64 = 1;
+            while !r.done() {
+                let Some((f, wt)) = r.tag() else { break };
+                match (f, wt) {
+                    (1, 0) => uid = r.varint().unwrap_or(0) as i64,
+                    (2, 2) => uname = r.str().unwrap_or_default(),
+                    (5, 0) => ty = r.varint().unwrap_or(1),
+                    _ => {
+                        if r.skip(wt).is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            (uid, uname, ty)
+        }
+        None => (
+            d.get("uid").and_then(|x| x.as_i64()).unwrap_or(0),
+            d.get("uname").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            d.get("msg_type").and_then(|x| x.as_u64()).unwrap_or(1),
+        ),
+    };
+    if uname.is_empty() {
+        return None;
+    }
+    let text = match ty {
+        2 => "关注了主播",
+        3 => "分享了直播间",
+        4 => "特别关注了主播",
+        5 => "互粉了",
+        _ => "进来了",
+    };
+    Some(Event::Dm {
+        text: text.to_string(),
+        uname,
+        uid,
+        // 当成滚动弹幕处理：mode 1、字号 25、白色，播放器里就是一条普通飘屏
+        mode: 1,
+        size: 25,
+        color: 0xFF_FFFF,
+        st: 0,
+        guard: 0,
+    })
+}
+
 /// 按 `cmd` 分发。认不出来的返回 None（B 站消息类型几十种，绝大部分不需要落盘）。
 /// 注意：`SEND_GIFT_V2` 一条消息可能有多件礼物，这个函数返回不了多条，
 /// 写盘那条路请用 [`parse_events`]。
@@ -202,6 +261,8 @@ pub fn parse_event(json: &str) -> Option<Event> {
                 guard,
             })
         }
+        "INTERACT_WORD_V2" => parse_interact(&v),
+        "INTERACT_WORD" => parse_interact(&v),
         "SEND_GIFT" => {
             let d = v.get("data")?;
             Some(Event::Gift {
@@ -334,5 +395,45 @@ mod live_tests {
             let json = format!(r#"{{"cmd":"{cmd}","data":{{}}}}"#);
             assert!(parse_event(&json).is_none(), "{cmd} 不该被当成可写事件");
         }
+    }
+
+    fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    /// INTERACT_WORD_V2 的 pb 按 1 uid / 2 uname / 5 msg_type 解，文本随类型变
+    #[test]
+    fn parses_interact_word_v2_pb() {
+        use base64::Engine as _;
+        for (ty, want) in [(1u64, "进来了"), (2, "关注了主播"), (5, "互粉了")] {
+            let mut raw = vec![0x08];
+            put_varint(&mut raw, 91412430);
+            raw.push(0x12);
+            put_varint(&mut raw, "阿甲".len() as u64);
+            raw.extend_from_slice("阿甲".as_bytes());
+            raw.push(0x28);
+            put_varint(&mut raw, ty);
+            let pb = base64::engine::general_purpose::STANDARD.encode(&raw);
+            let json = format!(r#"{{"cmd":"INTERACT_WORD_V2","data":{{"dmscore":10,"pb":"{pb}"}}}}"#);
+            match parse_event(&json) {
+                Some(Event::Dm { text, uname, uid, .. }) => {
+                    assert_eq!(text, want, "msg_type {ty} 的文本不对");
+                    assert_eq!(uname, "阿甲");
+                    assert_eq!(uid, 91412430);
+                }
+                o => panic!("msg_type {ty} 解析成了 {o:?}"),
+            }
+        }
+        // 老版 JSON 平铺字段也要认
+        let old = r#"{"cmd":"INTERACT_WORD","data":{"uid":1,"uname":"乙","msg_type":1}}"#;
+        assert!(matches!(parse_event(old), Some(Event::Dm { ref text, .. }) if text == "进来了"));
     }
 }

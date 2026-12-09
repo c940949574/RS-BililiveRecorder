@@ -28,14 +28,17 @@ mod cli;
 mod config_api;
 mod danmaku;
 mod dmlog;
+mod dmprobe;
 mod flv;
 mod hls;
 mod httpc;
+mod md5;
 mod postproc;
 mod recorder;
 mod session;
 mod sha1;
 mod tpl;
+mod wbi;
 mod webhook;
 mod ws;
 
@@ -132,6 +135,9 @@ pub(crate) struct RoomState {
     /// 批量查开播状态只认真实号，否则永远查不到这个房间。
     pub real_id: i64,
     pub auto_record: bool,
+    /// 「这一场」要不要录：手动点停止只把这一场关掉，`auto_record` 不动。
+    /// 下播后自动按 `auto_record` 复位，对应 C# 的 AutoRecordForThisSession。
+    pub auto_session: bool,
     pub recording: bool,
     pub live_title: Option<String>,
     pub anchor_name: Option<String>,
@@ -169,6 +175,7 @@ impl RoomState {
             room_id,
             real_id: room_id,
             auto_record,
+            auto_session: auto_record,
             recording: false,
             live_title: None,
             anchor_name: None,
@@ -239,6 +246,9 @@ pub(crate) struct App {
     pub cfg: crate::config_api::ConfigStore,
     /// config.json 的实际路径，保存配置时写回这里
     pub config_path: PathBuf,
+    /// 「现在立刻查一次房间状态」：点开始/停止录制时置位，
+    /// 轮询线程看到就把这一轮 180 秒的等待打断，马上查一次并开录。
+    pub wake_poll: std::sync::Arc<std::sync::atomic::AtomicBool>,
     logs: VecDeque<LogEntry>,
 }
 
@@ -319,7 +329,7 @@ impl App {
                     recording: r.recording,
                     streaming: r.live_status == 1,
                     danmaku_connected: r.dm_connected,
-                    auto_record_for_this_session: r.auto_record,
+                    auto_record_for_this_session: r.auto_session,
                     recording_stats: stats,
                     io_stats: io,
                 }
@@ -352,6 +362,12 @@ fn main() {
             }
         }
         return;
+    }
+
+    // 弹幕链路探针：独立进程按 C# 流程连一次，只统计不落盘，不碰录制
+    //   rs-rec-core.exe dmprobe 545068 75
+    if args.first().map(|s| s.as_str()) == Some("dmprobe") {
+        std::process::exit(dmprobe::run(&args[1..]));
     }
 
     // B 站接口自检：rs-rec-core.exe bili 1743783069,26481217
@@ -478,6 +494,7 @@ fn main() {
         postproc: crate::postproc::PostProc::new("", std::sync::Arc::new(|_m: String| {})),
         cfg: crate::config_api::ConfigStore::new(),
         config_path: config_path.clone(),
+        wake_poll: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         logs: VecDeque::new(),
     };
 
@@ -1061,6 +1078,8 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                             }
                         }
                         room.auto_record = b;
+                        // 长期开关跟着改「这一场」：关掉就别再录，打开就允许马上开录
+                        room.auto_session = b;
                     }
                     for (k, v) in obj {
                         if k.starts_with("optional") {
@@ -1110,14 +1129,23 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
         ("POST", ["api", "room", key, action]) => {
             let mut app = state.lock().unwrap();
             let mut known = false;
+            // 手动点了「开始」：这一轮 180 秒的等待要立刻打断，不能让他干等
+            let mut manual_start = false;
             // refresh 要发 HTTP，不能攥着 App 锁做，先记下房间号
             let mut refresh_id: Option<(i64, i64)> = None;
             if let Some(room) = app.rooms.iter_mut().find(|r| r.room_id.to_string() == *key) {
                 known = true;
                 match *action {
-                    "start" => room.auto_record = true,
+                    "start" => {
+                        // 手动开始：长期开关和「这一场」一起打开
+                        room.auto_record = true;
+                        room.auto_session = true;
+                        manual_start = true;
+                    }
                     "stop" => {
-                        room.auto_record = false;
+                        // 对齐 C#：停止只停这一场，autoRecord 不动。
+                        // 下播后轮询会按 autoRecord 把「这一场」复位，下一场照常自动录。
+                        room.auto_session = false;
                         // 立刻掐流
                         if let Some(s) = room.stop.take() {
                             s.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1139,6 +1167,15 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             }
             if !known {
                 app.log("Warn", format!("对不存在的房间 {} 执行了 {}", key, action));
+            }
+            if manual_start {
+                // 叫醒轮询线程：正常情况下它会立刻查一次开播状态，
+                // 在播就直接开录，没播就落到「等待开播」，而不是傻等下一个 180 秒
+                app.wake_poll.store(true, std::sync::atomic::Ordering::Relaxed);
+                app.log(
+                    "Info",
+                    format!("房间 {} 手动开始录制，立即检查开播状态", key),
+                );
             }
             // refresh：起后台线程拉一次房间信息，别把 HTTP 请求压在路由线程上
             if let Some((rid, real_id)) = refresh_id {
@@ -1361,6 +1398,7 @@ mod eff_tests {
             postproc: crate::postproc::PostProc::new("", Arc::new(|_| {})),
             cfg: store,
             config_path: PathBuf::new(),
+            wake_poll: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             logs: std::collections::VecDeque::new(),
         }
     }

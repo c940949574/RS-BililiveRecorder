@@ -150,6 +150,14 @@ impl DmWriter {
 
     /// 处理一条原始 JSON；返回是否写入了内容。
     pub fn on_json(&mut self, json: &str) -> bool {
+        if std::env::var("RS_WS_DEBUG").is_ok() {
+            let cmd = json
+                .split("\"cmd\":\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap_or("?");
+            eprintln!("[dm] cmd={cmd}");
+        }
         let evs = parse_events(json);
         if evs.is_empty() {
             return false;
@@ -635,17 +643,53 @@ impl DmSession {
                     }
                 };
 
+                let mut last_report = std::time::Instant::now();
+                if let Some(lg) = logger.as_ref() {
+                    let lg = lg.0.as_ref();
+                    lg("Info", "弹幕收包循环开始");
+                }
                 while !shared.stop.load(Ordering::Relaxed) {
                     let mut batch: Vec<String> = Vec::new();
                     match conn.pump(Duration::from_millis(500), &mut |j| batch.push(j.to_string())) {
                         Ok(_) => {}
                         Err(e) => {
-                            shared.errors.fetch_add(1, Ordering::Relaxed);
+                            let n = shared.errors.fetch_add(1, Ordering::Relaxed) + 1;
                             shared.conn_up.store(false, Ordering::Relaxed);
+                            if n <= 3 {
+                                if let Some(lg) = logger.as_ref() {
+                                    lg.0.as_ref()("Warn", &format!("弹幕收包中断：{e}"));
+                                }
+                            }
                             if let Ok(mut s) = shared.last_error.lock() {
                                 *s = e;
                             }
                             break;
+                        }
+                    }
+                    // 每 30 秒报一次底层收包情况：分清“房间没人说话”和“一个包都没收到”
+                    if last_report.elapsed() >= Duration::from_secs(30) {
+                        last_report = std::time::Instant::now();
+                        if let Some(lg) = logger.as_ref() {
+                            let lg = lg.0.as_ref();
+                            let dm_written = shared
+                                .writer
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|dw| dw.count_dm))
+                                .unwrap_or(0);
+                            lg(
+                                "Info",
+                                &format!(
+                                    "弹幕收包统计：字节 {}、业务包 {}、认证回执 {}、心跳 {}、拆包异常 {}、已写弹幕 {}、空闲 {:.0}s",
+                                    conn.stats.bytes,
+                                    conn.stats.msgs,
+                                    conn.stats.auth,
+                                    conn.stats.pings,
+                                    conn.stats.broken,
+                                    dm_written,
+                                    conn.idle_for().as_secs_f64()
+                                ),
+                            );
                         }
                     }
                     if batch.is_empty() {

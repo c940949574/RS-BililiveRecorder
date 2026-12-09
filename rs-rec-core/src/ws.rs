@@ -268,6 +268,9 @@ impl Ws {
              User-Agent: {ua}\r\n\
              \r\n"
         );
+        if std::env::var("RS_WS_DEBUG").is_ok() {
+            eprintln!("[ws] 握手请求 {host}:{port}\n{req}");
+        }
         stream
             .write_all(req.as_bytes())
             .map_err(|e| format!("发送握手请求失败: {e}"))?;
@@ -321,6 +324,9 @@ impl Ws {
                 Ok(false)
             }
             Ok(n) => {
+                if std::env::var("RS_WS_DEBUG").is_ok() {
+                    eprintln!("[ws] 收到 {n} 字节: {:02x?}", &tmp[..n.min(40)]);
+                }
                 self.rx_bytes += n as u64;
                 self.buf.extend_from_slice(&tmp[..n]);
                 Ok(true)
