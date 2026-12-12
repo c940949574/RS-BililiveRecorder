@@ -349,44 +349,81 @@ pub const FIELDS: &[Field] = &[
     },
 ];
 
-/// Rust 核心**不读**的配置项：键 → 一句话说明。
+/// Rust 核心**真的不读**的配置项：键 → 一句话说明。
 ///
 /// 这些字段仍然能存能读（保证和官方 config.json 互通、GUI 不会报错），
-/// 但核心侧不会产生任何效果。设置界面会把它们标成灰色并附上原因，
+/// 但核心侧不会产生任何效果。设置界面会把它们标成灰并附上原因，
 /// 免得用户改了半天空转。
+///
+/// 核心这几年把原来「暂不支持」的项一条条补上了，这张表跟着缩到只剩脚本：
+/// 标题切段（recorder.rs 读 `cuttingByTitle`）、封面（`save_cover_file`）、
+/// 画质偏好（`parse_allowed_qn` + `play_url_with`）、FLV 三个开关
+/// （`record_session` 的 split_on_script_tag / metadata）、弹幕原始行、
+/// 传输模式与登录态认证、apiHost / 系统代理 / 绑定地址 / 地址族、
+/// 以及全部 timing* 项，核心里都有对应读取点。**以后再补一个，就从这里删一条**。
 pub const UNSUPPORTED: &[(&str, &str)] = &[
-    // 录制
-    ("optionalCuttingByTitle", "Rust 核心暂不支持按标题切段"),
-    ("optionalRecordingQuality", "Rust 核心固定请求原画（qn=10000）"),
-    ("optionalSaveStreamCover", "Rust 核心暂不保存封面"),
-    ("optionalFlvProcessorSplitOnScriptTag", "Rust 核心没有 FLV 修复器，此项无效"),
-    ("optionalFlvProcessorDisableSplitOnH264AnnexB", "同上"),
-    ("optionalFlvWriteMetadata", "Rust 核心原样转发流里的 metadata，此项无效"),
-    ("optionalTitleFilterPatterns", "Rust 核心暂不按标题过滤"),
-    // 弹幕
-    ("optionalRecordDanmakuRaw", "Rust 核心不保存原始弹幕"),
-    ("optionalDanmakuTransport", "Rust 核心固定走 WSS"),
-    ("optionalDanmakuAuthenticateWithStreamerUid", "Rust 核心不支持"),
-    // 网络
-    ("optionalLiveApiHost", "Rust 核心的接口地址写死在代码里"),
-    ("optionalNetworkTransportUseSystemProxy", "Rust 核心不走系统代理"),
-    ("optionalNetworkTransportAllowedAddressFamily", "Rust 核心不做地址族限制"),
-    ("optionalNetworkTransportBindAddress", "Rust 核心不支持绑定地址"),
-    // 时序
-    ("optionalTimingCheckInterval", "Rust 核心固定 2 秒轮询开播状态"),
-    ("optionalTimingApiTimeout", "Rust 核心请求超时固定 10 秒"),
-    ("optionalTimingStreamRetry", "Rust 核心用 3→6→12→24 秒指数退避"),
-    ("optionalTimingStreamRetryNoQn", "Rust 核心不支持"),
-    ("optionalTimingStreamConnect", "Rust 核心不支持"),
-    ("optionalTimingDanmakuRetry", "Rust 核心固定 3 秒重连"),
-    ("optionalTimingWatchdogTimeout", "Rust 核心不做看门狗"),
-    // 脚本
+    // 脚本：C# 核心内置 Jint 跑 JS，Rust 核心没有 JS 运行时
     ("optionalUserScript", "Rust 核心没有 JS 运行时，脚本不会执行；请改用「录制后处理命令」"),
 ];
 
 /// 该字段在 Rust 核心下是否无效；返回原因
 pub fn unsupported_reason(key: &str) -> Option<&'static str> {
     UNSUPPORTED.iter().find(|(k, _)| *k == key).map(|(_, why)| *why)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{unsupported_reason, FIELDS, UNSUPPORTED};
+
+    /// 表里的键必须都是真字段，否则那行黄字永远不会出现（写错的死配置）
+    #[test]
+    fn unsupported_keys_exist_in_fields() {
+        for (k, _) in UNSUPPORTED {
+            assert!(
+                FIELDS.iter().any(|f| f.key == *k),
+                "UNSUPPORTED 里的 {k} 不是真实字段"
+            );
+        }
+    }
+
+    /// 核心已经读了的项不许再挂「不生效」——这张表曾经把 21 条已经实现的项
+    /// 全标成无效，用户按提示以为改了没用，实际早就生效了。
+    #[test]
+    fn implemented_keys_are_not_marked_unsupported() {
+        // 每一条都能在 rs-rec-core 里找到读取点，注释里写了文件名
+        let implemented = [
+            "optionalCuttingByTitle",                      // recorder: eff_bool("cuttingByTitle")
+            "optionalSaveStreamCover",                     // recorder: save_cover_file
+            "optionalRecordingQuality",                    // recorder: parse_allowed_qn
+            "optionalFlvProcessorSplitOnScriptTag",        // recorder: split_on_script_tag
+            "optionalFlvProcessorDisableSplitOnH264AnnexB",
+            "optionalFlvWriteMetadata",                    // recorder: meta_info
+            "optionalTitleFilterPatterns",                 // recorder: 标题黑名单
+            "optionalRecordDanmakuRaw",                    // recorder: eff_overridden("recordDanmakuRaw")
+            "optionalDanmakuTransport",                    // recorder: eff_i64("danmakuTransport")
+            "optionalDanmakuAuthenticateWithStreamerUid",  // main: DmCfg.auth_with_streamer_uid
+            "optionalLiveApiHost",                         // main: bili::set_api_host
+            "optionalNetworkTransportUseSystemProxy",      // bili: use_system_proxy
+            "optionalNetworkTransportBindAddress",         // bili: str_opt("networkTransportBindAddress")
+            "optionalNetworkTransportAllowedAddressFamily",// main: address_family 快照
+            "optionalTimingCheckInterval",                 // recorder: check_interval
+            "optionalTimingApiTimeout",                    // bili: api_timeout
+            "optionalTimingStreamRetry",                   // recorder: stream_retry
+            "optionalTimingStreamRetryNoQn",               // recorder: no_qn_delay
+            "optionalTimingStreamConnect",                 // bili: connect_timeout
+            "optionalTimingDanmakuRetry",                  // main: retry_ms
+            "optionalTimingWatchdogTimeout",               // recorder: watchdog
+        ];
+        for k in implemented {
+            assert!(
+                unsupported_reason(k).is_none(),
+                "{k} 核心已经实现了，不该再挂黄字"
+            );
+        }
+        // 只剩 JS 脚本一条：C# 内置 Jint，Rust 核心没有 JS 运行时
+        assert_eq!(UNSUPPORTED.len(), 1, "又有项被标成不生效了，先确认核心里真的没读");
+        assert!(unsupported_reason("optionalUserScript").is_some());
+    }
 }
 
 pub fn find(key: &str) -> Option<&'static Field> {
