@@ -8,7 +8,9 @@ mod media;
 use std::time::Instant;
 
 fn clip() -> Option<std::path::PathBuf> {
-    let p = std::env::var("RS_TEST_CLIP").unwrap_or_else(|_| r"D:\temp\rstest\avc.flv".to_string());
+    // 这个测试的判据是"1080p60 这种最贵的源，转换也别比解码贵"，
+    // 所以固定吃大素材，不跟随 RS_TEST_CLIP（那是给播放链路测试用的）。
+    let p = std::env::var("RS_TP_CLIP").unwrap_or_else(|_| r"D:\temp\rstest\avc.flv".to_string());
     let path = std::path::PathBuf::from(p);
     if path.is_file() { Some(path) } else { None }
 }

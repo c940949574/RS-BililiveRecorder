@@ -59,6 +59,18 @@ jobs:
           }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      - name: 取独立 ffmpeg（ffmpeg.exe + ffprobe.exe）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'ff.zip'
+          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'ff') -Force
+          $bin = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'ff') -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $bin) { throw '下载的 ffmpeg 包里没有 ffmpeg.exe' }
+          "RS_FFMPEG_DIR=$($bin.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $bin.FullName -version | Select-Object -First 1
+
       - name: 打包（核心 CLI + GUI + 使用说明）
         id: pack
         shell: pwsh

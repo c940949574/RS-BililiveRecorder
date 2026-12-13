@@ -1141,10 +1141,20 @@ impl Playback {
             return Err("文件里还没有视频帧".into());
         }
         let (sw, sh) = st.probe_size()?;
+        // 纯软解有上限。按像素率（宽×高×帧率）算，720p60 是这台机器能稳住的量级；
+        // 再高就得靠 ffmpeg 的多线程/硬解，否则就是「音频正常、画面卡成 PPT」。
+        let fps_now = st.fps();
+        let px_rate = (sw * sh) as f64 * fps_now;
+        const RUST_MAX_PX_RATE: f64 = 1280.0 * 720.0 * 60.0;
+        if px_rate > RUST_MAX_PX_RATE {
+            return Err(format!(
+                "源是 {sw}x{sh}@{fps_now:.0}，纯 Rust 软解陪不起（上限 720p60），已交给 ffmpeg"
+            ));
+        }
         let start = st.keyframe_at(offset);
         let start_pts = st.frames[start].pts;
         let (width, height) = scaled_size(sw, sh, max_h);
-        let fps = st.fps();
+        let fps = fps_now;
         let duration = st.duration();
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -1248,7 +1258,8 @@ fn play_loop(
             if st.idle() >= IDLE_DONE {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(40));
+            // 轮询要密：30 帧的片子每帧只有 33ms，睡 40ms 会把节奏拖成 25 帧
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     for y in dec.flush() {

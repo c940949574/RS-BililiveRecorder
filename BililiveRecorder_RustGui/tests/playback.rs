@@ -165,7 +165,10 @@ fn stream_polls_only_complete_tags() {
 /// 文件一边长一边播：起播只写了一半，补齐后播放器得继续出帧，而且不能自行判"播完"。
 #[test]
 fn keeps_playing_while_file_grows() {
-    let src = std::path::Path::new(r"D:\temp\rstest\small6s.flv");
+    let src = std::env::var("RS_TEST_CLIP")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(r"D:\temp\rstest\clip720.flv"));
+    let src = src.as_path();
     if !src.is_file() {
         eprintln!("没有增长测试素材，跳过");
         return;
@@ -206,4 +209,19 @@ fn keeps_playing_while_file_grows() {
         "文件变长后没有继续播：{before} -> {got}"
     );
     assert!(still_playing, "文件还在写，不该判定播完");
+}
+
+/// 太大的源就别硬撑：1080p60 直接拒掉交给 ffmpeg，否则就是用户看到的那种"卡爆"。
+#[test]
+fn rejects_source_above_cap() {
+    let p = std::path::Path::new(r"D:\temp\rstest\avc.flv");
+    if !p.is_file() {
+        eprintln!("没有 1080p 素材，跳过");
+        return;
+    }
+    let (tx, _rx) = sync_channel(2);
+    match media::Playback::start(p.to_path_buf(), 0.0, Some(360), tx) {
+        Ok(_) => panic!("1080p60 不该被纯 Rust 软解接住"),
+        Err(e) => assert!(e.contains("陪不起"), "错误要说明原因，实际：{e}"),
+    }
 }

@@ -2,7 +2,9 @@
 # 用法：pwsh tools\package.ps1 [-OutDir <目录>] [-SkipCli]
 param(
     [string]$OutDir = "E:\AI-models\RS录播姬",
-    [switch]$SkipCli
+    [switch]$SkipCli,
+    # 独立 ffmpeg/ffprobe 所在目录。留空则依次找：环境变量 RS_FFMPEG_DIR → 程序目录\ffmpeg\bin → 本机常见路径
+    [string]$FFmpegDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +40,25 @@ if ($LASTEXITCODE -ne 0) { throw 'GUI 编译失败' }
 
 Copy-Item (Join-Path $guiRoot 'target\release\bililiverecorder-rustgui.exe') (Join-Path $dist 'RS录播姬.exe') -Force
 
+# 独立的 ffmpeg.exe / ffprobe.exe：跟录制核心一样是「包里自带的外部 exe」，
+# 不让用户再去满世界找 ffmpeg，也不把解码库静态焊进 GUI。
+$cand = @()
+if ($FFmpegDir) { $cand += $FFmpegDir }
+if ($env:RS_FFMPEG_DIR) { $cand += $env:RS_FFMPEG_DIR }
+$cand += (Join-Path $guiRoot 'ffmpeg\bin')
+$cand += 'F:\ffmpeg-9.1-full_build\bin'
+$ffSrc = $null
+foreach ($c in $cand) {
+    if ($c -and (Test-Path (Join-Path $c 'ffmpeg.exe'))) { $ffSrc = $c; break }
+}
+if ($ffSrc) {
+    Write-Host "== 带上独立 ffmpeg（$ffSrc）=="
+    Copy-Item (Join-Path $ffSrc 'ffmpeg.exe') $dist -Force
+    Copy-Item (Join-Path $ffSrc 'ffprobe.exe') $dist -Force
+} else {
+    Write-Warning '没找到 ffmpeg.exe，发布包里不含播放/探测用的 ffmpeg（用户需自己放）'
+}
+
 # 清掉试跑留下的运行时文件，发布包里不要带日志和个人设置
 foreach ($junk in @('cli\logs', 'data', '录播文件')) {
     $p = Join-Path $dist $junk
@@ -68,8 +89,9 @@ RS 录播姬
   查找房间：工具栏搜索框支持标题、主播名、房间号；右侧可切排序与状态筛选
   日志：底部表格按级别着色，可只看某个级别，点「复制」把当前列表复制到剪贴板
   播放已录/正在录的文件：房间卡片右侧「⏵ 播放」在程序内直接播放（可选原始/720p/360p，
-      可拖进度条回看、「回到最新」追上直播）；需要同目录的 ffmpeg.exe 与 ffprobe.exe，
-      或在「设置 → 播放」里指向 ffmpeg 所在目录（填目录、ffmpeg.exe、ffplay.exe 都认）
+      可拖进度条回看、「回到最新」追上直播）；播放器会自己找同目录的 ffmpeg.exe 与
+      ffprobe.exe（发布包已自带这两个独立 exe），也可在「设置 → 播放」里另指目录
+      注意：1080p 以上的源默认交给 ffmpeg 解码，纯 Rust 软解只接 720p 档位，避免画面卡顿
   修改保存目录：设置 → 连接与界面 → 录制文件保存目录（保存后核心会自动重启）
   修改录制行为：设置 → 常用录制（录制模式、分段、弹幕、文件名模板、Webhook），
       设置 → 高级录制（网络、时序、用户脚本）。每个选项勾上才覆盖默认值。
