@@ -211,17 +211,31 @@ fn keeps_playing_while_file_grows() {
     assert!(still_playing, "文件还在写，不该判定播完");
 }
 
-/// 太大的源就别硬撑：1080p60 直接拒掉交给 ffmpeg，否则就是用户看到的那种"卡爆"。
+/// 1080p60 必须由纯 Rust 链路接住：转 RGBA 拆到独立线程后才敢接这个规格。
 #[test]
-fn rejects_source_above_cap() {
+fn accepts_1080p60() {
     let p = std::path::Path::new(r"D:\temp\rstest\avc.flv");
     if !p.is_file() {
-        eprintln!("没有 1080p 素材，跳过");
+        eprintln!("没有 1080p60 素材，跳过");
         return;
     }
-    let (tx, _rx) = sync_channel(2);
-    match media::Playback::start(p.to_path_buf(), 0.0, Some(360), tx) {
-        Ok(_) => panic!("1080p60 不该被纯 Rust 软解接住"),
-        Err(e) => assert!(e.contains("陪不起"), "错误要说明原因，实际：{e}"),
+    let (tx, rx) = sync_channel(8);
+    let mut pb = match media::Playback::start(p.to_path_buf(), 0.0, Some(720), tx) {
+        Ok(pb) => pb,
+        Err(e) => panic!("1080p60 应该接住，实际拒绝：{e}"),
+    };
+    assert_eq!(
+        (pb.width, pb.height),
+        (1280, 720),
+        "选了 720 档就得输出 720"
+    );
+    let t = Instant::now();
+    let mut got = 0usize;
+    while got < 20 && t.elapsed() < Duration::from_secs(10) {
+        if rx.recv_timeout(Duration::from_millis(300)).is_ok() {
+            got += 1;
+        }
     }
+    pb.stop();
+    assert!(got >= 20, "1080p60 只出了 {got} 帧");
 }

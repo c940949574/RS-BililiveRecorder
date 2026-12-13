@@ -1128,6 +1128,8 @@ impl Playback {
         tx: SyncSender<Vec<u8>>,
     ) -> Result<Self, String> {
         let mut st = FlvStream::open(&file)?;
+        // 先把定时器精度提上来，sleep 才不会按 15.6ms 一跳
+        raise_timer_resolution();
         st.poll()?;
         // 正在录的文件刚开播时可能还没有视频帧，等一小会儿（最多 3 秒）
         let t = Instant::now();
@@ -1141,14 +1143,15 @@ impl Playback {
             return Err("文件里还没有视频帧".into());
         }
         let (sw, sh) = st.probe_size()?;
-        // 纯软解有上限。按像素率（宽×高×帧率）算，720p60 是这台机器能稳住的量级；
-        // 再高就得靠 ffmpeg 的多线程/硬解，否则就是「音频正常、画面卡成 PPT」。
         let fps_now = st.fps();
         let px_rate = (sw * sh) as f64 * fps_now;
-        const RUST_MAX_PX_RATE: f64 = 1280.0 * 720.0 * 60.0;
+        // 纯软解的上限。1080p60 解码是 14ms/帧，帧预算 16.7ms，靠边但能长期跑；
+        // 再往上（4K、1080p120）就真的陪不起了，交给 ffmpeg 多线程/硬解。
+        // 留一点余量：探测出来的帧率是 (帧数-1)/时长，59.94 会算成 60.03
+        const RUST_MAX_PX_RATE: f64 = 1920.0 * 1080.0 * 63.0;
         if px_rate > RUST_MAX_PX_RATE {
             return Err(format!(
-                "源是 {sw}x{sh}@{fps_now:.0}，纯 Rust 软解陪不起（上限 720p60），已交给 ffmpeg"
+                "源是 {sw}x{sh}@{fps_now:.0}，纯 Rust 软解陪不起（上限 1080p60），已交给 ffmpeg"
             ));
         }
         let start = st.keyframe_at(offset);
@@ -1193,6 +1196,26 @@ impl Drop for Playback {
 
 /// 起播后一直跟着文件走：播到当前末尾就等，文件长了就接着播。
 /// 只有文件 10 秒没再变长，才认为这段录完了。
+/// 把系统定时器精度提到 1ms。
+/// Windows 默认 15.6ms，`sleep(6ms)` 实际会睡 15.6ms —— 按帧排节拍的播放器
+/// 会被这个粒度直接拖掉三分之一帧率（HEVC 1080p60 只有 48 帧就是这么来的）。
+#[cfg(windows)]
+fn raise_timer_resolution() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(uperiod: u32) -> u32;
+        }
+        unsafe {
+            timeBeginPeriod(1);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn raise_timer_resolution() {}
+
 fn play_loop(
     mut st: FlvStream,
     start: usize,
@@ -1217,7 +1240,30 @@ fn play_loop(
     if !st.config.is_empty() {
         let _ = dec.push(&st.config, 0);
     }
-    let mut rgba = vec![0u8; ow * oh * 4];
+    // 转 RGBA 单独一条线程。1080p60 是解码 14ms + 转换 3ms，串在一根线程上 17ms，
+    // 比 16.7ms 的帧预算还长 —— 那就一定会越播越落后，看起来就是「卡」。
+    // 拆开之后解码线程只付解码那一段，落后的时间能自己收回来。
+    // 队列给两格：转换几乎总是跟得上，只有真的忙不过来才反压解码，绝不悄悄丢帧。
+    let (ytx, yrx) = std::sync::mpsc::sync_channel::<Yuv>(2);
+    let conv_stop = Arc::new(AtomicBool::new(false));
+    let converter = {
+        let conv_stop = Arc::clone(&conv_stop);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut rgba = vec![0u8; ow * oh * 4];
+            while let Ok(y) = yrx.recv() {
+                if conv_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                to_rgba_scaled(&y, &mut rgba, ow, oh);
+                // 不丢帧：节拍已经在按 pts 限速，这里再丢就是白白少显示一帧。
+                // 队列满只会反压解码线程，而解码线程本来就等着下一帧的时间点。
+                if tx.send(rgba.clone()).is_err() {
+                    break;
+                }
+            }
+        })
+    };
     let base = st.frames[start].pts;
     let t0 = Instant::now();
     let mut i = start;
@@ -1225,29 +1271,30 @@ fn play_loop(
     const IDLE_DONE: Duration = Duration::from_secs(10);
     loop {
         if stop.load(Ordering::Relaxed) {
-            return;
+            break;
         }
         if st.poll().is_err() {
             break;
         }
         while i < st.frames.len() {
             if stop.load(Ordering::Relaxed) {
-                return;
+                break;
             }
             let fr = st.frames[i];
             // 按帧自己的时间戳排节拍：快就等，慢就直接送（不补帧、不积压）
             let target = Duration::from_secs_f64((fr.pts - base).max(0.0));
-            if let Some(rest) = target.checked_sub(t0.elapsed()) {
-                if rest > Duration::from_millis(5) {
-                    std::thread::sleep(rest - Duration::from_millis(2));
-                }
+            let now = t0.elapsed();
+            if target > now + Duration::from_millis(2) {
+                std::thread::sleep(target - now - Duration::from_millis(1));
+            }
+            // 最后一毫秒自旋对齐：sleep 再准也有 1ms 抖动，60 帧攒下来就是肉眼可见的顿
+            while t0.elapsed() < target {
+                std::hint::spin_loop();
             }
             if let Ok(raw) = st.read_frame(i) {
                 if let Ok(frames) = dec.push(&raw, (fr.pts * 1000.0) as i64) {
                     for y in frames {
-                        to_rgba_scaled(&y, &mut rgba, ow, oh);
-                        // 队列满就丢，宁可掉帧也不让解码线程堵住
-                        let _ = tx.try_send(rgba.clone());
+                        let _ = ytx.send(y);
                     }
                 }
             }
@@ -1263,9 +1310,11 @@ fn play_loop(
         }
     }
     for y in dec.flush() {
-        to_rgba_scaled(&y, &mut rgba, ow, oh);
-        let _ = tx.try_send(rgba.clone());
+        let _ = ytx.send(y);
     }
+    drop(ytx);
+    conv_stop.store(true, Ordering::Relaxed);
+    let _ = converter.join();
     done.store(true, Ordering::Relaxed);
 }
 
