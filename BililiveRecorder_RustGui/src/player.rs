@@ -212,6 +212,90 @@ pub enum State {
     Failed,
 }
 
+/// 这台机器能不能用 N 卡硬解。
+///
+/// 只看 `ffmpeg -hwaccels` 里有没有 cuda 是不够的：那个列表是编译期写死的，
+/// 纯 A 卡的机器照样会列出来，真跑起来才报 `Cannot load nvcuda.dll`。
+/// 所以先确认有 NVIDIA 显卡，再让 ffmpeg 真建一次 CUDA 设备并上传一帧。
+fn hw_decode_ready(ffmpeg: &Path) -> bool {
+    // 单测不碰显卡：测试机可能没有 N 卡，也不该为了跑测试去初始化 CUDA
+    if cfg!(test) {
+        return false;
+    }
+    let smi = Command::new("nvidia-smi")
+        .arg("-L")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !matches!(smi, Ok(s) if s.success()) {
+        return false;
+    }
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner", "-loglevel", "error",
+        "-init_hw_device", "cuda",
+        "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
+        "-vf", "format=nv12,hwupload_cuda",
+        "-f", "null", "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    matches!(cmd.status(), Ok(s) if s.success())
+}
+
+/// 把「源尺寸 / 画质档 / 帧率 / 有没有 N 卡」翻成 ffmpeg 参数，
+/// 返回 (解码前参数, 滤镜串, 输出宽, 输出高)。
+///
+/// 规则来自 1080p60 实测（单位：核·秒/秒视频）：
+/// - 缩到 720p：软解 0.58，硬解+GPU 缩放 0.26，硬解+CPU 缩放 0.45；
+/// - 源尺寸：软解 0.45，硬解 0.49，硬解+`scale_cuda` 反而 1.34（同尺寸时最差）。
+///
+/// 所以只在「要缩小」时上硬解 + `scale_cuda`；源尺寸保持软解，
+/// 因为那时硬解没有收益，只会多一次显存拷贝。
+fn build_chain(
+    src: Option<(usize, usize)>,
+    target_h: Option<usize>,
+    fps: f64,
+    hw: bool,
+) -> (Vec<&'static str>, String, usize, usize) {
+    let fps_txt = format!("fps={fps}");
+    match (target_h, src) {
+        (Some(h), Some((w, sh))) if w > 0 && sh > 0 => {
+            // 宽度取偶数：YUV420 的色度平面按 2 采样，奇数宽会被 ffmpeg 报错
+            let w2 = ((w * h / sh) / 2) * 2;
+            if hw {
+                (
+                    vec!["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+                    format!("scale_cuda={w2}:{h},{fps_txt},hwdownload,format=nv12,format=rgba"),
+                    w2,
+                    h,
+                )
+            } else {
+                (Vec::new(), format!("scale={w2}:{h},{fps_txt}"), w2, h)
+            }
+        }
+        (None, Some((w, sh))) if w > 0 && sh > 0 => {
+            (Vec::new(), format!("scale={w}:{sh},{fps_txt}"), w, sh)
+        }
+        // 拿不到源分辨率：退回固定 16:9 补边，至少能播
+        _ => (
+            Vec::new(),
+            format!(
+                "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,{fps_txt}"
+            ),
+            640,
+            360,
+        ),
+    }
+}
+
 /// 找 ffmpeg：设置里填的 ffmpeg.exe / ffplay.exe / 目录 → 程序目录 → PATH
 pub fn find_ffmpeg(exe_dir: &Path, player_path: &str) -> Option<PathBuf> {
     let p = player_path.trim_matches('"').trim();
@@ -268,6 +352,8 @@ pub struct Player {
     pub volume: f32,
     /// 画质档
     pub quality: Quality,
+    /// 能不能用 N 卡硬解；第一次起播时真探一次，之后沿用（None 表示还没探过）
+    hw_decode: Option<bool>,
     /// 起播时是否跳到正在录制文件的实时位置（只生效一次）
     follow_live: bool,
     /// 当前文件已录制总长（秒），进度条用；拿不到就是 0
@@ -338,6 +424,7 @@ impl Player {
             audio,
             volume: 1.0,
             quality,
+            hw_decode: None,
             follow_live: !cfg!(test),
             dur: 0.0,
             dur_ref_size: 0,
@@ -483,29 +570,19 @@ impl Player {
         // 输出尺寸跟着源走：竖屏就是竖的，不再塞进 16:9 画布，
         // 否则 1080 宽被压到 202 再放大，画面自然糊。
         let (sw, sh) = probe_size(&self.ffmpeg, &file).unwrap_or((0, 0));
-        let (vf, fw, fh) = match (self.quality.target_height(), sw, sh) {
-            (Some(h), w, sh) if w > 0 && sh > 0 => {
-                let w2 = ((w * h / sh) / 2) * 2;
-                (format!("scale={w2}:{h},fps={}", self.fps), w2, h)
-            }
-            (None, w, sh) if w > 0 && sh > 0 => {
-                (format!("scale={w}:{sh},fps={}", self.fps), w, sh)
-            }
-            // 拿不到源分辨率：退回固定 16:9 补边，至少能播
-            _ => (
-                format!(
-                    "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,fps={}",
-                    self.fps
-                ),
-                640,
-                360,
-            ),
-        };
+        // 硬解只在「要缩小」时才划算，判断交给 build_chain；这里先把可用性探出来
+        let hw = *self
+            .hw_decode
+            .get_or_insert_with(|| hw_decode_ready(&self.ffmpeg));
+        let src = if sw > 0 && sh > 0 { Some((sw, sh)) } else { None };
+        let (hw_args, vf, fw, fh) = build_chain(src, self.quality.target_height(), self.fps, hw);
         self.frame_w = fw;
         self.frame_h = fh;
         let frame_bytes = fw * fh * 4;
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
+        // -hwaccel 必须放在 -i 之前才生效
+        cmd.args(&hw_args);
         // fMP4 的时长能靠 moof 里的 tfdt 算出来，正常起播走下面的 -ss（实测 20 帧全出）；
         // 只有文件刚建、还读不到时长时才会落到 seek_tail，而 fMP4 没有全局索引，
         // -sseof 会硬读尾部那半片 —— 这种情况下从头顺序读，帧干净且不报 NAL 错误。
@@ -1300,6 +1377,55 @@ fn fit(max_w: f32, max_h: f32, src_w: f32, src_h: f32) -> (f32, f32) {
 mod tests {
     use super::*;
 
+    /// 画质档 + 显卡能力 → ffmpeg 参数。规则由实测得出，这里把它钉住：
+    /// 源尺寸时硬解没有收益（0.45 → 0.49），同尺寸套 scale_cuda 反而贵三倍（1.34）。
+    #[test]
+    fn build_chain_picks_hw_only_when_downscaling() {
+        // 源画质：即使有 N 卡也不带 -hwaccel
+        let (pre, vf, w, h) = build_chain(Some((1920, 1080)), None, 60.0, true);
+        assert!(pre.is_empty(), "源画质不该带硬解参数：{pre:?}");
+        assert_eq!((w, h), (1920, 1080));
+        assert!(!vf.contains("cuda"), "源画质不该出现 cuda：{vf}");
+        assert!(vf.contains("fps=60"), "帧率要带进滤镜：{vf}");
+
+        // 720p 档 + 有 N 卡：硬解 + 显卡缩放 + 回读转 RGBA
+        let (pre, vf, w, h) = build_chain(Some((1920, 1080)), Some(720), 60.0, true);
+        assert_eq!(pre, vec!["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+        assert_eq!((w, h), (1280, 720));
+        assert!(vf.starts_with("scale_cuda=1280:720"), "实际 {vf}");
+        assert!(vf.contains("hwdownload,format=nv12"), "回读必须显式写：{vf}");
+        assert!(vf.ends_with("format=rgba"), "实际 {vf}");
+
+        // 同一档位但没有 N 卡：退回纯 CPU 缩放，绝不能残留 cuda 参数
+        let (pre, vf, ..) = build_chain(Some((1920, 1080)), Some(720), 60.0, false);
+        assert!(pre.is_empty());
+        assert!(!vf.contains("cuda"), "没有 N 卡不能出现 cuda：{vf}");
+        assert!(vf.starts_with("scale=1280:720"));
+    }
+
+    /// 宽度必须取偶：YUV420 的色度平面按 2 采样，奇数宽会让 ffmpeg 直接报错
+    #[test]
+    fn build_chain_keeps_width_even() {
+        // 1080×1920 竖屏缩到高 720：1080*720/1920 = 405 → 404
+        let (_, vf, w, h) = build_chain(Some((1080, 1920)), Some(720), 30.0, false);
+        assert_eq!(w % 2, 0, "宽度必须是偶数，实际 {w}");
+        assert_eq!(h, 720);
+        assert!(vf.contains("scale=404:720"), "实际 {vf}");
+
+        // 3840×2160 缩到 360：3840*360/2160 = 640，本来就是偶数
+        let (_, _, w2, _) = build_chain(Some((3840, 2160)), Some(360), 60.0, false);
+        assert_eq!(w2, 640);
+    }
+
+    /// 探不到源分辨率时不能算出 0 尺寸：frame_bytes 会变 0，读帧线程就会空转
+    #[test]
+    fn build_chain_falls_back_when_probe_fails() {
+        let (pre, vf, w, h) = build_chain(None, Some(720), 60.0, true);
+        assert!(pre.is_empty(), "探不到尺寸时不该硬解");
+        assert_eq!((w, h), (640, 360));
+        assert!(vf.contains("pad=640:360"), "实际 {vf}");
+    }
+
     /// 落后秒数必须跟码率走，不能是固定字节数：
     /// 同样是 4MB，在 1.4Mbps 的流上是 24 秒，在 8Mbps 的 4K 上只有 4 秒。
     #[test]
@@ -1359,6 +1485,7 @@ mod tests {
             audio: None,
             volume: 1.0,
             quality: Quality::Source,
+            hw_decode: None,
             follow_live: false,
             dur: 60.0,
             dur_ref_size: 0,
@@ -2200,6 +2327,7 @@ mod tests {
             audio: None,
             volume: 1.0,
             quality: Quality::Source,
+            hw_decode: None,
             follow_live: false,
             dur: 60.0,
             dur_ref_size: 0,
