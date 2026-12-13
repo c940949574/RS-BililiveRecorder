@@ -212,14 +212,45 @@ pub enum State {
     Failed,
 }
 
-/// 这台机器能不能用 N 卡硬解。
+/// 解码后端。核显本或把独显关掉时没有 cuda，但 d3d11va 通常还在。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HwBackend {
+    /// 纯软解
+    None,
+    /// N 卡：NVDEC 解码 + `scale_cuda` 在显存里缩放
+    Cuda,
+    /// 核显/独显的 DX11 硬解：只省解码，缩放仍走 CPU（像素与软解逐字节一致）
+    D3d11,
+}
+
+/// 显式指定后端，绕过自动探测。
 ///
-/// 只看 `ffmpeg -hwaccels` 里有没有 cuda 是不够的：那个列表是编译期写死的，
-/// 纯 A 卡的机器照样会列出来，真跑起来才报 `Cannot load nvcuda.dll`。
-/// 所以先确认有 NVIDIA 显卡，再让 ffmpeg 真建一次 CUDA 设备并上传一帧。
-fn hw_decode_ready(ffmpeg: &Path) -> bool {
-    // 单测不碰显卡：测试机可能没有 N 卡，也不该为了跑测试去初始化 CUDA
-    if cfg!(test) {
+/// 用途有两个：一是让真实解码测试能跑在硬解上（平时测试不该碰驱动），
+/// 二是用户想钉死某块卡时（比如带出去只走核显）可以直接指定。
+/// `RS_HW_BACKEND=cuda` / `d3d11` / `none`；写 `auto` 表示照常自动探测
+/// （只是允许测试环境去碰驱动），认不出来的值当作没设置。
+fn forced_backend() -> Option<HwBackend> {
+    let v = std::env::var("RS_HW_BACKEND").ok()?;
+    match v.trim().to_ascii_lowercase().as_str() {
+        "cuda" => Some(HwBackend::Cuda),
+        "d3d11" | "dx11" => Some(HwBackend::D3d11),
+        "none" | "off" | "soft" => Some(HwBackend::None),
+        _ => None,
+    }
+}
+
+/// 测试环境要不要真去碰显卡：只在有人显式设了 RS_HW_BACKEND 时才允许
+fn probe_allowed() -> bool {
+    !cfg!(test) || std::env::var_os("RS_HW_BACKEND").is_some()
+}
+
+/// 驱动在不在：独显被关掉时 nvidia-smi 会返回失败。
+///
+/// 只看 `ffmpeg -hwaccels` 里有没有 cuda 不够：那个列表是编译期写死的，
+/// A 卡机也会列出来，真跑起来才报 `Cannot load nvcuda.dll`。
+/// 这一层只是省掉一次没必要的 ffmpeg 启动，能不能解由 `backend_can_decode` 兜底。
+fn cuda_driver_present() -> bool {
+    if !probe_allowed() {
         return false;
     }
     let smi = Command::new("nvidia-smi")
@@ -228,20 +259,33 @@ fn hw_decode_ready(ffmpeg: &Path) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    if !matches!(smi, Ok(s) if s.success()) {
+    matches!(smi, Ok(s) if s.success())
+}
+
+/// 真正拿这个文件试解一帧。
+///
+/// 设备能建起来不等于能解：独显被厂商软件断电、码流是这张卡不支持的编码
+/// （比如老卡遇到 AV1），都会在这一步才暴露。解不出来就换下一个后端。
+fn backend_can_decode(
+    ffmpeg: &Path,
+    file: &Path,
+    backend: HwBackend,
+    src: Option<(usize, usize)>,
+    target_h: Option<usize>,
+    fps: f64,
+) -> bool {
+    if backend == HwBackend::None || !probe_allowed() {
         return false;
     }
+    let (pre, vf, _, _) = build_chain(src, target_h, fps, backend);
     let mut cmd = Command::new(ffmpeg);
-    cmd.args([
-        "-hide_banner", "-loglevel", "error",
-        "-init_hw_device", "cuda",
-        "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
-        "-vf", "format=nv12,hwupload_cuda",
-        "-f", "null", "-",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    cmd.args(&pre);
+    cmd.arg("-i").arg(file);
+    cmd.args(["-an", "-sn", "-frames:v", "1", "-vf", &vf, "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -250,35 +294,68 @@ fn hw_decode_ready(ffmpeg: &Path) -> bool {
     matches!(cmd.status(), Ok(s) if s.success())
 }
 
-/// 把「源尺寸 / 画质档 / 帧率 / 有没有 N 卡」翻成 ffmpeg 参数，
+/// 选后端：N 卡优先，没有就退核显 DX11，都不行才软解。
+///
+/// 判定只用「拿真文件试解一帧」这一条：设备建得起来 ≠ 解得动。
+fn pick_backend(
+    ffmpeg: &Path,
+    file: &Path,
+    src: Option<(usize, usize)>,
+    target_h: Option<usize>,
+    fps: f64,
+) -> HwBackend {
+    // 显式指定就照办，不做二次判断：用户点名要核显/软解时别再自作主张
+    if let Some(b) = forced_backend() {
+        return b;
+    }
+    for backend in [HwBackend::Cuda, HwBackend::D3d11] {
+        // N 卡先过一道驱动检查，省掉一次没必要的 ffmpeg 启动
+        if backend == HwBackend::Cuda && !cuda_driver_present() {
+            continue;
+        }
+        if backend_can_decode(ffmpeg, file, backend, src, target_h, fps) {
+            return backend;
+        }
+    }
+    HwBackend::None
+}
+
+/// 把「源尺寸 / 画质档 / 帧率 / 后端」翻成 ffmpeg 参数，
 /// 返回 (解码前参数, 滤镜串, 输出宽, 输出高)。
 ///
-/// 规则来自 1080p60 实测（单位：核·秒/秒视频）：
-/// - 缩到 720p：软解 0.58，硬解+GPU 缩放 0.26，硬解+CPU 缩放 0.45；
-/// - 源尺寸：软解 0.45，硬解 0.49，硬解+`scale_cuda` 反而 1.34（同尺寸时最差）。
+/// 规则来自 1080p60 实测（核·秒/秒视频，越低越省）：
+/// - 缩到 720p：软解 0.72，CUDA+`scale_cuda` 0.30，DX11+CPU 缩放 0.44；
+/// - 源尺寸：软解 0.58，DX11 0.62（更差），同尺寸 `scale_cuda` 也不赚。
+/// AV1 4K60 → 1080p 差距最大：软解 1.42，CUDA 0.50，DX11+CPU 缩放 1.02。
 ///
-/// 所以只在「要缩小」时上硬解 + `scale_cuda`；源尺寸保持软解，
-/// 因为那时硬解没有收益，只会多一次显存拷贝。
+/// 所以只在「要缩小」时上硬解；源尺寸保持软解，因为全尺寸帧回读到内存太贵。
 fn build_chain(
     src: Option<(usize, usize)>,
     target_h: Option<usize>,
     fps: f64,
-    hw: bool,
+    backend: HwBackend,
 ) -> (Vec<&'static str>, String, usize, usize) {
     let fps_txt = format!("fps={fps}");
     match (target_h, src) {
         (Some(h), Some((w, sh))) if w > 0 && sh > 0 => {
             // 宽度取偶数：YUV420 的色度平面按 2 采样，奇数宽会被 ffmpeg 报错
             let w2 = ((w * h / sh) / 2) * 2;
-            if hw {
-                (
+            match backend {
+                HwBackend::Cuda => (
                     vec!["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
                     format!("scale_cuda={w2}:{h},{fps_txt},hwdownload,format=nv12,format=rgba"),
                     w2,
                     h,
-                )
-            } else {
-                (Vec::new(), format!("scale={w2}:{h},{fps_txt}"), w2, h)
+                ),
+                // DX11 没有可用的 GPU 缩放（scale_d3d11 在这版 ffmpeg 建不了帧，
+                // scale_d3d12 的画质只有 25 dB），所以只借它解码，缩放留给 CPU
+                HwBackend::D3d11 => (
+                    vec!["-hwaccel", "d3d11va"],
+                    format!("scale={w2}:{h},{fps_txt}"),
+                    w2,
+                    h,
+                ),
+                HwBackend::None => (Vec::new(), format!("scale={w2}:{h},{fps_txt}"), w2, h),
             }
         }
         (None, Some((w, sh))) if w > 0 && sh > 0 => {
@@ -352,8 +429,8 @@ pub struct Player {
     pub volume: f32,
     /// 画质档
     pub quality: Quality,
-    /// 能不能用 N 卡硬解；第一次起播时真探一次，之后沿用（None 表示还没探过）
-    hw_decode: Option<bool>,
+    /// 解码后端：第一次起播时探一次（N 卡 → 核显 DX11 → 软解），之后沿用
+    hw_decode: Option<HwBackend>,
     /// 起播时是否跳到正在录制文件的实时位置（只生效一次）
     follow_live: bool,
     /// 当前文件已录制总长（秒），进度条用；拿不到就是 0
@@ -570,12 +647,19 @@ impl Player {
         // 输出尺寸跟着源走：竖屏就是竖的，不再塞进 16:9 画布，
         // 否则 1080 宽被压到 202 再放大，画面自然糊。
         let (sw, sh) = probe_size(&self.ffmpeg, &file).unwrap_or((0, 0));
-        // 硬解只在「要缩小」时才划算，判断交给 build_chain；这里先把可用性探出来
-        let hw = *self
-            .hw_decode
-            .get_or_insert_with(|| hw_decode_ready(&self.ffmpeg));
+        // 硬解只在「要缩小」时才划算，判断交给 build_chain；这里先把后端探出来：
+        // N 卡优先，没有就退核显 DX11，都不行才软解。探一次就缓存，起播不再等
         let src = if sw > 0 && sh > 0 { Some((sw, sh)) } else { None };
-        let (hw_args, vf, fw, fh) = build_chain(src, self.quality.target_height(), self.fps, hw);
+        let target_h = self.quality.target_height();
+        let hw = match self.hw_decode {
+            Some(b) => b,
+            None => {
+                let b = pick_backend(&self.ffmpeg, &file, src, target_h, self.fps);
+                self.hw_decode = Some(b);
+                b
+            }
+        };
+        let (hw_args, vf, fw, fh) = build_chain(src, target_h, self.fps, hw);
         self.frame_w = fw;
         self.frame_h = fh;
         let frame_bytes = fw * fh * 4;
@@ -1377,19 +1461,19 @@ fn fit(max_w: f32, max_h: f32, src_w: f32, src_h: f32) -> (f32, f32) {
 mod tests {
     use super::*;
 
-    /// 画质档 + 显卡能力 → ffmpeg 参数。规则由实测得出，这里把它钉住：
-    /// 源尺寸时硬解没有收益（0.45 → 0.49），同尺寸套 scale_cuda 反而贵三倍（1.34）。
+    /// 画质档 + 后端 → ffmpeg 参数。规则由实测得出，这里把它钉住：
+    /// 源尺寸时硬解没有收益（0.58 → 0.62），同尺寸套 scale_cuda 也不赚。
     #[test]
     fn build_chain_picks_hw_only_when_downscaling() {
         // 源画质：即使有 N 卡也不带 -hwaccel
-        let (pre, vf, w, h) = build_chain(Some((1920, 1080)), None, 60.0, true);
+        let (pre, vf, w, h) = build_chain(Some((1920, 1080)), None, 60.0, HwBackend::Cuda);
         assert!(pre.is_empty(), "源画质不该带硬解参数：{pre:?}");
         assert_eq!((w, h), (1920, 1080));
         assert!(!vf.contains("cuda"), "源画质不该出现 cuda：{vf}");
         assert!(vf.contains("fps=60"), "帧率要带进滤镜：{vf}");
 
         // 720p 档 + 有 N 卡：硬解 + 显卡缩放 + 回读转 RGBA
-        let (pre, vf, w, h) = build_chain(Some((1920, 1080)), Some(720), 60.0, true);
+        let (pre, vf, w, h) = build_chain(Some((1920, 1080)), Some(720), 60.0, HwBackend::Cuda);
         assert_eq!(pre, vec!["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
         assert_eq!((w, h), (1280, 720));
         assert!(vf.starts_with("scale_cuda=1280:720"), "实际 {vf}");
@@ -1397,33 +1481,91 @@ mod tests {
         assert!(vf.ends_with("format=rgba"), "实际 {vf}");
 
         // 同一档位但没有 N 卡：退回纯 CPU 缩放，绝不能残留 cuda 参数
-        let (pre, vf, ..) = build_chain(Some((1920, 1080)), Some(720), 60.0, false);
+        let (pre, vf, ..) = build_chain(Some((1920, 1080)), Some(720), 60.0, HwBackend::None);
         assert!(pre.is_empty());
         assert!(!vf.contains("cuda"), "没有 N 卡不能出现 cuda：{vf}");
         assert!(vf.starts_with("scale=1280:720"));
+    }
+
+    /// 核显兜底：只借 d3d11va 解码，缩放留给 CPU。
+    /// 不能用 scale_d3d11（这版 ffmpeg 建不了帧）也不能用 scale_d3d12（画质 25dB）。
+    #[test]
+    fn build_chain_d3d11_decodes_only() {
+        let (pre, vf, w, h) = build_chain(Some((1920, 1080)), Some(720), 60.0, HwBackend::D3d11);
+        assert_eq!(pre, vec!["-hwaccel", "d3d11va"]);
+        assert_eq!((w, h), (1280, 720));
+        assert!(vf.starts_with("scale=1280:720"), "缩放要用 CPU 的 scale：{vf}");
+        assert!(!vf.contains("d3d11"), "滤镜链里不该出现 d3d11 缩放：{vf}");
+        assert!(!vf.contains("cuda"), "不能混进 cuda 参数：{vf}");
+        assert!(vf.ends_with("fps=60"), "实际 {vf}");
+
+        // 源尺寸下 d3d11va 更费 CPU（0.58 → 0.62），所以同样只在缩小时启用
+        let (pre, vf, ..) = build_chain(Some((1920, 1080)), None, 60.0, HwBackend::D3d11);
+        assert!(pre.is_empty(), "源尺寸不该带 d3d11va：{pre:?}");
+        assert!(!vf.contains("d3d11va"));
     }
 
     /// 宽度必须取偶：YUV420 的色度平面按 2 采样，奇数宽会让 ffmpeg 直接报错
     #[test]
     fn build_chain_keeps_width_even() {
         // 1080×1920 竖屏缩到高 720：1080*720/1920 = 405 → 404
-        let (_, vf, w, h) = build_chain(Some((1080, 1920)), Some(720), 30.0, false);
+        let (_, vf, w, h) = build_chain(Some((1080, 1920)), Some(720), 30.0, HwBackend::None);
         assert_eq!(w % 2, 0, "宽度必须是偶数，实际 {w}");
         assert_eq!(h, 720);
         assert!(vf.contains("scale=404:720"), "实际 {vf}");
 
         // 3840×2160 缩到 360：3840*360/2160 = 640，本来就是偶数
-        let (_, _, w2, _) = build_chain(Some((3840, 2160)), Some(360), 60.0, false);
+        let (_, _, w2, _) = build_chain(Some((3840, 2160)), Some(360), 60.0, HwBackend::None);
         assert_eq!(w2, 640);
     }
 
     /// 探不到源分辨率时不能算出 0 尺寸：frame_bytes 会变 0，读帧线程就会空转
     #[test]
     fn build_chain_falls_back_when_probe_fails() {
-        let (pre, vf, w, h) = build_chain(None, Some(720), 60.0, true);
+        let (pre, vf, w, h) = build_chain(None, Some(720), 60.0, HwBackend::Cuda);
         assert!(pre.is_empty(), "探不到尺寸时不该硬解");
         assert_eq!((w, h), (640, 360));
         assert!(vf.contains("pad=640:360"), "实际 {vf}");
+    }
+
+    /// 后端探测在测试里必须直接返回 None：跑测试不该去初始化显卡驱动
+    #[test]
+    fn pick_backend_is_inert_in_tests() {
+        let ff = Path::new("ffmpeg");
+        assert_eq!(
+            pick_backend(ff, Path::new("x.flv"), Some((1920, 1080)), Some(720), 60.0),
+            HwBackend::None
+        );
+        assert!(!cuda_driver_present());
+        assert!(!backend_can_decode(ff, Path::new("x.flv"), HwBackend::Cuda, Some((1920, 1080)), Some(720), 60.0));
+        assert!(!backend_can_decode(ff, Path::new("x.flv"), HwBackend::D3d11, Some((1920, 1080)), Some(720), 60.0));
+    }
+
+    /// 真实链路：按选中的后端解 30 帧 720p，输出字节数必须精确等于 frame_bytes × 帧数。
+    /// 读帧线程是按 frame_bytes 做 read_exact 的，尺寸或像素格式差一点就会错位。
+    #[test]
+    #[ignore = "真实解码：需要 RS_TEST_FFMPEG（素材可自动生成）"]
+    fn hw_chain_produces_exact_frames() {
+        let ff = ffmpeg_path_required();
+        let src = clip_or_make(&ff, "RS_TEST_CLIP_A", "fixture_chain.flv", 6, 1920, 1080, 0);
+        let (sw, sh) = probe_size(&ff, &src).unwrap();
+        let backend = pick_backend(&ff, &src, Some((sw, sh)), Some(720), 60.0);
+        let (pre, vf, w, h) = build_chain(Some((sw, sh)), Some(720), 60.0, backend);
+        eprintln!("后端={backend:?} 解码前参数={pre:?} 滤镜={vf}");
+        let out = std::env::temp_dir().join("rs_test_chain.rgba");
+        let _ = std::fs::remove_file(&out);
+        let mut cmd = Command::new(&ff);
+        cmd.args(["-hide_banner", "-loglevel", "error"])
+            .args(&pre)
+            .arg("-i")
+            .arg(&src)
+            .args(["-an", "-sn", "-vf", &vf, "-frames:v", "30", "-f", "rawvideo", "-pix_fmt", "rgba"])
+            .arg(&out);
+        let st = cmd.status().unwrap();
+        assert!(st.success(), "{backend:?} 链路直接失败");
+        let len = std::fs::metadata(&out).unwrap().len() as usize;
+        assert_eq!(len, w * h * 4 * 30, "{backend:?} 输出字节数不对（{w}x{h}）");
+        let _ = std::fs::remove_file(&out);
     }
 
     /// 落后秒数必须跟码率走，不能是固定字节数：
