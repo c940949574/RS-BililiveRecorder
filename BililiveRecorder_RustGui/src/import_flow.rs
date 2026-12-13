@@ -21,17 +21,24 @@ impl App {
         let value: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(e) => {
-                self.status = format!("{} 不是合法的 JSON：{e}", path.file_name().unwrap_or_default().to_string_lossy());
+                self.status = format!(
+                    "{} 不是合法的 JSON：{e}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
                 return;
             }
         };
 
-        let kind = if value.get("Global").is_some() || value.get("Rooms").is_some()
-            || value.get("global").is_some() || value.get("rooms").is_some()
+        let kind = if value.get("Global").is_some()
+            || value.get("Rooms").is_some()
+            || value.get("global").is_some()
+            || value.get("rooms").is_some()
         {
             ImportKind::Core
-        } else if value.get("baseUrl").is_some() || value.get("themeMode").is_some()
-            || value.get("pollMs").is_some() || value.get("minimizeOnClose").is_some()
+        } else if value.get("baseUrl").is_some()
+            || value.get("themeMode").is_some()
+            || value.get("pollMs").is_some()
+            || value.get("minimizeOnClose").is_some()
         {
             ImportKind::Gui
         } else {
@@ -53,7 +60,9 @@ impl App {
                     .and_then(|g| g.as_object())
                     .map(|o| o.len())
                     .unwrap_or(0);
-                format!("核心配置：{rooms} 个房间、{globals} 项全局设置；导入后会覆盖 data\\config.json 并重启录制核心")
+                format!(
+                    "核心配置：{rooms} 个房间、{globals} 项全局设置；导入后会覆盖 data\\config.json 并重启录制核心"
+                )
             }
             ImportKind::Gui => {
                 let keys = value.as_object().map(|o| o.len()).unwrap_or(0);
@@ -61,7 +70,11 @@ impl App {
             }
         };
 
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let file_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         self.import_preview = Some(ImportPreview {
             path,
             file_name,
@@ -74,7 +87,9 @@ impl App {
     /// 真正执行导入：先备份现有文件，再覆盖，必要时重启核心。
     /// `rooms_only` 只对核心配置有意义：只把房间合并进来，保留现有的全局设置。
     pub(crate) fn apply_import(&mut self, rooms_only: bool) {
-        let Some(p) = self.import_preview.take() else { return };
+        let Some(p) = self.import_preview.take() else {
+            return;
+        };
         let data_dir = self.data_dir();
         if let Err(e) = std::fs::create_dir_all(&data_dir) {
             self.status = format!("创建 {} 失败：{e}", data_dir.display());
@@ -109,7 +124,11 @@ impl App {
                 "已从 {} 导入 {added} 个房间（跳过 {skipped} 个）{}{}",
                 p.file_name,
                 backup_note,
-                if running { "，录制核心正在重启…" } else { "" }
+                if running {
+                    "，录制核心正在重启…"
+                } else {
+                    ""
+                }
             );
             return;
         }
@@ -141,7 +160,11 @@ impl App {
                     p.file_name,
                     p.summary,
                     backup_note,
-                    if running { "，录制核心正在重启…" } else { "" }
+                    if running {
+                        "，录制核心正在重启…"
+                    } else {
+                        ""
+                    }
                 );
             }
             ImportKind::Gui => {
@@ -179,5 +202,4 @@ impl App {
             }
         }
     }
-
 }

@@ -1,9 +1,9 @@
 //! 配置字段编辑控件：布尔、数字、枚举、字符串。
+use crate::FieldState;
 use crate::config::{self, Kind};
 use crate::theme::Theme;
-use crate::FieldState;
 use eframe::egui;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// 未覆盖默认值时，展示核心当前的默认值
 pub(crate) fn field_preview(kind: Kind, value: &Value) -> String {
@@ -35,7 +35,12 @@ pub(crate) fn render_editor(ui: &mut egui::Ui, field: &config::Field, state: &mu
                 state.value = json!(value);
             }
         }
-        Kind::UInt { min, max, step, unit } => {
+        Kind::UInt {
+            min,
+            max,
+            step,
+            unit,
+        } => {
             let mut value = state.value.as_u64().unwrap_or(min as u64) as u32;
             if ui
                 .add(
@@ -121,4 +126,3 @@ pub(crate) fn render_field_row(
         }
     }
 }
-

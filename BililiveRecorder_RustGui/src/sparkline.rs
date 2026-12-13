@@ -1,8 +1,8 @@
 //! 手绘码率折线：Y 轴刻度、时间刻度、渐变尾迹。
+use crate::App;
 use crate::plot_math::*;
 use crate::series::Series;
 use crate::util::*;
-use crate::App;
 use eframe::egui;
 
 impl App {
@@ -39,7 +39,10 @@ impl App {
         let dec = if step < 1.0 { 1 } else { 0 };
         for i in 0..=4 {
             let y = plot.top() + plot.height() * i as f32 / 4.0;
-            painter.line_segment([egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)], grid);
+            painter.line_segment(
+                [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+                grid,
+            );
             let v = y_max * (1.0 - i as f64 / 4.0);
             painter.text(
                 egui::pos2(plot.left() - 4.0, y),
@@ -79,7 +82,10 @@ impl App {
         let map = |t: f64, v: f64| {
             let fx = ((t - x0) / (x1 - x0)).clamp(0.0, 1.0) as f32;
             let fy = (v / y_max).clamp(0.0, 1.0) as f32;
-            egui::pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
+            egui::pos2(
+                plot.left() + fx * plot.width(),
+                plot.bottom() - fy * plot.height(),
+            )
         };
 
         // 样本全集：均线要用窗口外的历史才能从左边一直画到头，不能只取窗口内的点
@@ -104,8 +110,10 @@ impl App {
 
         if recording && pts.len() >= 2 {
             // 切角平滑：每帧 X 轴都在滑动，折线必须是圆润的，否则看着一顿一顿
-            let filled: Vec<egui::Pos2> =
-                chaikin(&fill_pts, 2).iter().map(|&(t, v)| map(t, v)).collect();
+            let filled: Vec<egui::Pos2> = chaikin(&fill_pts, 2)
+                .iter()
+                .map(|&(t, v)| map(t, v))
+                .collect();
             // 面积：逐段四边形填，避免非凸多边形填充出错。
             // 两端各做一段透明度渐隐，否则色块垂直收口的那条边（尤其贴着最右侧时）
             // 会形成一条明显的竖线，看着像图表被框了一道边
@@ -125,8 +133,7 @@ impl App {
                     w[1],
                     egui::pos2(w[1].x, base_l),
                 ];
-                let fill =
-                    egui::Color32::from_rgba_unmultiplied(ar, ag, ab, (aa as f32 * k) as u8);
+                let fill = egui::Color32::from_rgba_unmultiplied(ar, ag, ab, (aa as f32 * k) as u8);
                 painter.add(egui::Shape::convex_polygon(quad, fill, egui::Stroke::NONE));
             }
             // 主线只画真实采样点，末端那一小截用淡出补到边界，不留一条假的红线
@@ -170,5 +177,4 @@ impl App {
             );
         }
     }
-
 }

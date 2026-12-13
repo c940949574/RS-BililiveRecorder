@@ -3,9 +3,9 @@
 //! 顶栏只有一行，空间很紧：长文字一律截断 + `.truncate()`，
 //! 否则在高 DPI / 大字号下会把右边的「日志 / 缩放 / 设置 / 退出」压住。
 
+use crate::App;
 use crate::launcher;
 use crate::widgets::weak_text;
-use crate::App;
 use eframe::egui;
 
 /// 按字符数截断，超长补省略号（中文一个字算一个）
@@ -35,10 +35,15 @@ impl App {
             ui.horizontal(|ui| {
                 ui.set_height(30.0);
                 ui.add(egui::Label::new(
-                    egui::RichText::new("录播姬").size(18.0).strong().color(self.th.text),
+                    egui::RichText::new("录播姬")
+                        .size(18.0)
+                        .strong()
+                        .color(self.th.text),
                 ));
                 ui.separator();
-                ui.add(egui::Label::new(egui::RichText::new(core_text).color(core_color)).truncate());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(core_text).color(core_color)).truncate(),
+                );
                 if rooms_len > 0 {
                     ui.label(format!("{rooms_len} 个房间"));
                 }
@@ -47,7 +52,11 @@ impl App {
                     ui.add(egui::Label::new(weak_text(&self.th, &status)).truncate());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("退出").on_hover_text("停止录制并退出程序").clicked() {
+                    if ui
+                        .button("退出")
+                        .on_hover_text("停止录制并退出程序")
+                        .clicked()
+                    {
                         self.shutting_down = true;
                         self.gui_log("用户点击退出：停止录制核心并保存设置");
                         self.launcher.stop();
@@ -75,19 +84,22 @@ impl App {
                             self.cfg.theme_mode == "light",
                             self.cfg.theme_mode == "dark",
                         );
-                        if ui.selectable_label(is_auto, "🔄")
+                        if ui
+                            .selectable_label(is_auto, "🔄")
                             .on_hover_text("跟随系统：系统换深浅色，界面跟着换")
                             .clicked()
                         {
                             self.set_theme_mode("system", ctx);
                         }
-                        if ui.selectable_label(is_light, "☀")
+                        if ui
+                            .selectable_label(is_light, "☀")
                             .on_hover_text("固定浅色（不再跟随系统）")
                             .clicked()
                         {
                             self.set_theme_mode("light", ctx);
                         }
-                        if ui.selectable_label(is_dark, "🌙")
+                        if ui
+                            .selectable_label(is_dark, "🌙")
                             .on_hover_text("固定深色（不再跟随系统）")
                             .clicked()
                         {

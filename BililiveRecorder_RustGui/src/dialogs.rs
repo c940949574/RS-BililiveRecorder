@@ -1,7 +1,7 @@
 //! 弹窗：单房间设置、删除确认、批量关闭自动录制。
+use crate::App;
 use crate::config;
 use crate::config_edit::render_field_row;
-use crate::App;
 use eframe::egui;
 use serde_json::Value;
 
@@ -33,14 +33,20 @@ impl App {
                     }
 
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("房间 {}", dialog.room_id)).small().color(th.muted));
+                        ui.label(
+                            egui::RichText::new(format!("房间 {}", dialog.room_id))
+                                .small()
+                                .color(th.muted),
+                        );
                         ui.separator();
                         ui.checkbox(&mut dialog.auto_record, "开播时自动录制");
                     });
                     ui.label(
-                        egui::RichText::new("勾选的项覆盖全局设置；不勾选就跟随全局（右边灰字是当前全局值）。")
-                            .small()
-                            .color(th.muted),
+                        egui::RichText::new(
+                            "勾选的项覆盖全局设置；不勾选就跟随全局（右边灰字是当前全局值）。",
+                        )
+                        .small()
+                        .color(th.muted),
                     );
                     ui.separator();
 
@@ -49,25 +55,35 @@ impl App {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for group in ["录制", "弹幕"] {
-                                egui::CollapsingHeader::new(group)
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        for field in config::room_fields().filter(|f| f.group == group) {
-                                            let Some(state) = dialog.fields.get_mut(field.key) else { continue };
+                                egui::CollapsingHeader::new(group).default_open(true).show(
+                                    ui,
+                                    |ui| {
+                                        for field in
+                                            config::room_fields().filter(|f| f.group == group)
+                                        {
+                                            let Some(state) = dialog.fields.get_mut(field.key)
+                                            else {
+                                                continue;
+                                            };
                                             let default = dialog
                                                 .defaults
                                                 .get(field.key)
                                                 .cloned()
                                                 .unwrap_or(Value::Null);
                                             render_field_row(ui, field, state, &default, &th);
-                                            if let Some(why) = config::unsupported_reason(field.key) {
+                                            if let Some(why) = config::unsupported_reason(field.key)
+                                            {
                                                 ui.colored_label(
                                                     th.warn,
-                                                    egui::RichText::new(format!("· Rust 核心不生效：{why}")).size(10.5),
+                                                    egui::RichText::new(format!(
+                                                        "· Rust 核心不生效：{why}"
+                                                    ))
+                                                    .size(10.5),
                                                 );
                                             }
                                         }
-                                    });
+                                    },
+                                );
                             }
                         });
 
@@ -123,7 +139,10 @@ impl App {
                             .color(self.th.muted),
                     );
                     ui.horizontal(|ui| {
-                        if ui.button(egui::RichText::new("删除").color(self.th.bad)).clicked() {
+                        if ui
+                            .button(egui::RichText::new("删除").color(self.th.bad))
+                            .clicked()
+                        {
                             confirm = true;
                         }
                         if ui.button("取消").clicked() {

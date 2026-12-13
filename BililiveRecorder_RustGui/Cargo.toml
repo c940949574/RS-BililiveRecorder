@@ -14,11 +14,42 @@ serde_json = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
 cpal = "0.18.2"
+# AAC 解码：只留需要的两个特性，别把整套容器/元数据都拖进来
+symphonia = { version = "0.5", default-features = false, features = ["aac"] }
+
+# 纯 Rust 解码：H.264 / H.265 / AV1。默认关掉 asm，由下面的开关统一决定，
+# 否则零件的默认特性会把汇编一直带着，关不干净。
+rusty_h264 = { version = "=0.17.4", default-features = false }
+rusty_h265 = "=1.0.0"
+rusty_av1d = { version = "=1.3.0", default-features = false }
+
+[features]
+# 默认开汇编加速：H.264 快 20~25%，AV1 差到 4 倍，必须开。
+default = ["asm"]
+asm = [
+    "rusty_h264/asm",
+    "rusty_h264/std",
+    "rusty_h264/global-alloc",
+    "rusty_av1d/asm",
+    "rusty_av1d/bitdepth_8",
+    "rusty_av1d/bitdepth_16",
+]
+noasm = [
+    "rusty_h264/std",
+    "rusty_h264/global-alloc",
+    "rusty_av1d/bitdepth_8",
+    "rusty_av1d/bitdepth_16",
+]
 
 [profile.release]
 opt-level = "s"
 lto = true
 strip = true
+
+# 界面用 opt-level="s" 换体积没问题，但解码库必须按 -O3 编，
+# 否则解码速度会掉一大截（汇编内核的循环展开对优化级别很敏感）。
+[profile.release.package."*"]
+opt-level = 3
 
 [target."cfg(windows)".dependencies]
 winreg = "0.52"

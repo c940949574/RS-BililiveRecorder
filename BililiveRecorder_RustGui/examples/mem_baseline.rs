@@ -17,9 +17,5 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]),
         ..Default::default()
     };
-    eframe::run_native(
-        "mem-baseline",
-        opts,
-        Box::new(|_cc| Ok(Box::new(Probe))),
-    )
+    eframe::run_native("mem-baseline", opts, Box::new(|_cc| Ok(Box::new(Probe))))
 }

@@ -131,10 +131,18 @@ impl App {
             .send()
             .and_then(|r| r.json::<Value>())
             .ok()
-            .and_then(|v| v.pointer("/data/info/uname").and_then(Value::as_str).map(str::to_string))
+            .and_then(|v| {
+                v.pointer("/data/info/uname")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .unwrap_or_default();
 
-        RoomProbe::Valid { room_id: real, uname, live }
+        RoomProbe::Valid {
+            room_id: real,
+            uname,
+            live,
+        }
     }
 
     /// 校验 → 去重 → 调核心添加，结果写进状态栏
@@ -144,10 +152,17 @@ impl App {
         let mut note = String::new();
         match Self::probe_room(id) {
             RoomProbe::Invalid(msg) => return Err(msg),
-            RoomProbe::Valid { room_id, uname, live } => {
+            RoomProbe::Valid {
+                room_id,
+                uname,
+                live,
+            } => {
                 real = room_id;
                 if !uname.is_empty() {
-                    note = format!("，主播 {uname}{}", if live == 0 { "（未开播）" } else { "" });
+                    note = format!(
+                        "，主播 {uname}{}",
+                        if live == 0 { "（未开播）" } else { "" }
+                    );
                 }
                 if real != id {
                     note.push_str(&format!("，短号 {id} 对应 {real}"));
@@ -155,7 +170,11 @@ impl App {
             }
             RoomProbe::Unknown(e) => note = format!("，未能校验（{e}）"),
         }
-        if self.rooms.iter().any(|r| r.room_id == real || r.room_id == id) {
+        if self
+            .rooms
+            .iter()
+            .any(|r| r.room_id == real || r.room_id == id)
+        {
             return Err(format!("房间 {real} 已经在列表里了"));
         }
         self.client
@@ -196,7 +215,18 @@ impl App {
 
         match self.sort_mode {
             1 => list.sort_by_key(|r| r.room_id),
-            2 => list.sort_by_key(|r| (if r.recording { 0 } else if r.streaming { 1 } else { 2 }, r.room_id)),
+            2 => list.sort_by_key(|r| {
+                (
+                    if r.recording {
+                        0
+                    } else if r.streaming {
+                        1
+                    } else {
+                        2
+                    },
+                    r.room_id,
+                )
+            }),
             _ => {}
         }
         list
@@ -214,10 +244,18 @@ impl App {
             let res = match action {
                 "refresh_all" => self.client.refresh(&key),
                 "start_all" => {
-                    if room.recording { Ok(()) } else { self.client.start(&key) }
+                    if room.recording {
+                        Ok(())
+                    } else {
+                        self.client.start(&key)
+                    }
                 }
                 "stop_all" => {
-                    if room.recording { self.client.stop(&key) } else { Ok(()) }
+                    if room.recording {
+                        self.client.stop(&key)
+                    } else {
+                        Ok(())
+                    }
                 }
                 "auto_on" => self.client.set_auto_record(room.room_id, true),
                 "auto_off" => self.client.set_auto_record(room.room_id, false),
@@ -247,7 +285,9 @@ impl App {
     pub(crate) fn poll(&mut self) {
         match self.client.get_rooms() {
             Ok(rooms) => {
-                if self.poll_error.is_some() { self.poll_error = None; }
+                if self.poll_error.is_some() {
+                    self.poll_error = None;
+                }
                 self.rooms = rooms;
                 // 写盘速度按两次轮询之间「总写入字节」的增量算：
                 // 核心给的 diskMBps 是瞬时值（1MB 写在毫秒级里完成，会飙到几百 MB/s），看着不像人话。
@@ -258,21 +298,29 @@ impl App {
                 for r in &self.rooms {
                     let key = r.key();
                     let bytes = r.recording_stats.total_output_bytes;
-                    let rate = self.disk_seen.get(&key).and_then(|(pb, pt)| {
-                        let dt = now.duration_since(*pt).as_secs_f64();
-                        if bytes >= *pb && dt > 0.3 {
-                            Some((bytes - *pb) as f64 / dt / 1048576.0)
-                        } else {
-                            None
-                        }
-                    // 还没攒到两轮样本时用网络码率顶上，比核心的毫秒级瞬时值靠谱
-                    }).unwrap_or(r.io_stats.network_mbps);
+                    let rate = self
+                        .disk_seen
+                        .get(&key)
+                        .and_then(|(pb, pt)| {
+                            let dt = now.duration_since(*pt).as_secs_f64();
+                            if bytes >= *pb && dt > 0.3 {
+                                Some((bytes - *pb) as f64 / dt / 1048576.0)
+                            } else {
+                                None
+                            }
+                            // 还没攒到两轮样本时用网络码率顶上，比核心的毫秒级瞬时值靠谱
+                        })
+                        .unwrap_or(r.io_stats.network_mbps);
                     rates.insert(key.clone(), rate);
-                    if r.recording { seen_now.push((key, bytes)); }
+                    if r.recording {
+                        seen_now.push((key, bytes));
+                    }
                 }
                 for r in &mut self.rooms {
                     if r.recording {
-                        if let Some(v) = rates.get(&r.key()) { r.io_stats.disk_mbps = *v; }
+                        if let Some(v) = rates.get(&r.key()) {
+                            r.io_stats.disk_mbps = *v;
+                        }
                     } else {
                         r.io_stats.disk_mbps = 0.0;
                     }
@@ -280,7 +328,10 @@ impl App {
                 for r in &self.rooms {
                     let key = r.key();
                     let rate = rates.get(&key).copied().unwrap_or(0.0);
-                    let s = self.series.entry(key).or_insert_with(|| Series::new(self.cfg.max_points));
+                    let s = self
+                        .series
+                        .entry(key)
+                        .or_insert_with(|| Series::new(self.cfg.max_points));
                     if r.recording {
                         s.push(Sample {
                             time: now_secs(),
@@ -298,7 +349,9 @@ impl App {
                 }
                 let keys: Vec<String> = self.series.keys().cloned().collect();
                 for k in keys {
-                    if !self.rooms.iter().any(|r| r.key() == k) { self.series.remove(&k); }
+                    if !self.rooms.iter().any(|r| r.key() == k) {
+                        self.series.remove(&k);
+                    }
                 }
                 // 调试用：设了 RS_AUTO_PLAY 就自动打开第一个在录房间的播放窗口。
                 // 值写 720 / 360 / src 可以顺带指定起播档位（不写就按默认的原始分辨率），
@@ -347,7 +400,10 @@ impl App {
             match self.client.get_workdir() {
                 Ok(wd) if !wd.trim().is_empty() => {
                     self.api_workdir = Some(wd);
-                    self.gui_log(&format!("录制核心工作目录：{}", self.api_workdir.as_deref().unwrap_or("")));
+                    self.gui_log(&format!(
+                        "录制核心工作目录：{}",
+                        self.api_workdir.as_deref().unwrap_or("")
+                    ));
                 }
                 _ => {
                     let warn = "连接的录制核心是旧版本（没有工作目录接口）——「播放」可能找不到正在录的文件。请关闭它并重启本程序以使用自带核心。";
@@ -359,7 +415,9 @@ impl App {
             }
         }
         if self.show_logs {
-            if let Ok(logs) = self.client.fetch_logs() { self.logs = logs; }
+            if let Ok(logs) = self.client.fetch_logs() {
+                self.logs = logs;
+            }
         }
     }
 
@@ -373,8 +431,12 @@ impl App {
             _ => Ok(()),
         };
         let label = match action {
-            "start" => "开始录制", "stop" => "停止录制", "split" => "切片",
-            "refresh" => "刷新", "delete" => "删除房间", _ => action,
+            "start" => "开始录制",
+            "stop" => "停止录制",
+            "split" => "切片",
+            "refresh" => "刷新",
+            "delete" => "删除房间",
+            _ => action,
         };
         self.status = match result {
             Ok(()) => format!("{label}成功"),
@@ -382,7 +444,6 @@ impl App {
         };
         self.last_poll = Instant::now() - Duration::from_secs(10);
     }
-
 
     /// 打开内嵌播放器。播放列表、解码、切片衔接都在 player 模块里，
     /// 这里只负责确定保存目录和起播文件。
@@ -395,10 +456,14 @@ impl App {
     pub(crate) fn play_current_q(&mut self, room: &Room, quality: Option<player::Quality>) {
         // 每次点播放前刷新一次真实工作目录（本地缓存失效也无妨，localhost 调用很快）
         if let Ok(wd) = self.client.get_workdir() {
-            if !wd.trim().is_empty() { self.api_workdir = Some(wd); }
+            if !wd.trim().is_empty() {
+                self.api_workdir = Some(wd);
+            }
         }
         let Some(ffmpeg) = player::find_ffmpeg(&self.exe_dir, &self.cfg.player_path) else {
-            self.status = "没有找到 ffmpeg.exe：放到程序目录，或在「设置 → 播放」里指向 ffmpeg 所在目录".into();
+            self.status =
+                "没有找到 ffmpeg.exe：放到程序目录，或在「设置 → 播放」里指向 ffmpeg 所在目录"
+                    .into();
             return;
         };
         let start = self.find_recording_file(room);
@@ -425,7 +490,8 @@ impl App {
 
     /// 实际录制目录：核心报告的工作目录优先，其次界面设置里的保存目录
     pub(crate) fn record_root(&self) -> PathBuf {
-        self.api_workdir.as_deref()
+        self.api_workdir
+            .as_deref()
             .map(|s| s.trim_matches('"').trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
@@ -460,10 +526,16 @@ mod tests {
     #[test]
     fn auto_play_spec_picks_room_and_quality() {
         assert_eq!(auto_play_spec("720"), (None, Some(player::Quality::P720)));
-        assert_eq!(auto_play_spec(" P360 "), (None, Some(player::Quality::P360)));
+        assert_eq!(
+            auto_play_spec(" P360 "),
+            (None, Some(player::Quality::P360))
+        );
         assert_eq!(auto_play_spec("src"), (None, Some(player::Quality::Source)));
         // 房间号:档位 —— 测渲染开销时用来钉死同一份录播
-        assert_eq!(auto_play_spec("1743783069:720"), (Some(1743783069), Some(player::Quality::P720)));
+        assert_eq!(
+            auto_play_spec("1743783069:720"),
+            (Some(1743783069), Some(player::Quality::P720))
+        );
         assert_eq!(auto_play_spec("1743783069"), (Some(1743783069), None));
         // 纯数字且不是档位：当作房间号（找不到这个房间就不会起播，安全）
         assert_eq!(auto_play_spec("1"), (Some(1), None));
@@ -472,4 +544,3 @@ mod tests {
         assert_eq!(auto_play_spec("abc"), (None, None));
     }
 }
-

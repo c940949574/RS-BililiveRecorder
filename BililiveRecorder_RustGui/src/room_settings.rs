@@ -24,7 +24,11 @@ impl App {
             let (enabled, value) = config::read_field(&cfg, f);
             let default = config::read_default(&defaults, f);
             // 没覆盖时直接拿默认值做初始值：既用于展示，用户勾上「覆盖」后也从默认值开始改
-            let value = if enabled && !value.is_null() { value } else { default.clone() };
+            let value = if enabled && !value.is_null() {
+                value
+            } else {
+                default.clone()
+            };
             fields.insert(f.key, FieldState { enabled, value });
             default_map.insert(f.default_key, default);
         }
@@ -75,12 +79,16 @@ impl App {
     }
 
     pub(crate) fn load_room_settings(&mut self) {
-        let Some(room_id) = self.room_dialog.as_ref().map(|d| d.room_id) else { return };
+        let Some(room_id) = self.room_dialog.as_ref().map(|d| d.room_id) else {
+            return;
+        };
         let cfg = self.client.get_room_config(room_id);
         let global = self.client.get_global_config().unwrap_or(Value::Null);
         let defaults_raw = self.client.get_default_config().unwrap_or(Value::Null);
 
-        let Some(dialog) = self.room_dialog.as_mut() else { return };
+        let Some(dialog) = self.room_dialog.as_mut() else {
+            return;
+        };
         let cfg = match cfg {
             Ok(v) => v,
             Err(e) => {
@@ -95,7 +103,11 @@ impl App {
         for field in config::room_fields() {
             let (enabled, value) = config::read_field(&cfg, field);
             let inherited = config::effective_global(&global, &defaults_raw, field);
-            let value = if enabled && !value.is_null() { value } else { inherited.clone() };
+            let value = if enabled && !value.is_null() {
+                value
+            } else {
+                inherited.clone()
+            };
             fields.insert(field.key, FieldState { enabled, value });
             defaults.insert(field.key, inherited);
         }
@@ -110,7 +122,9 @@ impl App {
     }
 
     pub(crate) fn save_room_settings(&mut self) {
-        let Some(dialog) = self.room_dialog.as_ref() else { return };
+        let Some(dialog) = self.room_dialog.as_ref() else {
+            return;
+        };
         let mut items = Vec::new();
         for field in config::room_fields() {
             if let Some(state) = dialog.fields.get(field.key) {

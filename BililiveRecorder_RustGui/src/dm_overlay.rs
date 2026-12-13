@@ -167,7 +167,8 @@ mod tests {
 
     #[test]
     fn parses_time_mode_and_color() {
-        let line = r#"  <d p="12.345,1,25,16711680,1700000000000,0,abc,0" user="甲">你好 &amp; hi</d>"#;
+        let line =
+            r#"  <d p="12.345,1,25,16711680,1700000000000,0,abc,0" user="甲">你好 &amp; hi</d>"#;
         let it = parse_line(line.as_bytes()).unwrap();
         assert!((it.t - 12.345).abs() < 1e-9);
         assert_eq!(it.mode, 1);

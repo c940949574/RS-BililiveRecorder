@@ -8,8 +8,8 @@
 //! 网格用逐行 `horizontal_top` 排布而不是 `egui::Grid`：Grid 会在首行先留一行空高，
 //! 导致工具栏和第一行卡片之间凭空多出一条空白。
 
-use crate::widgets::weak_text;
 use crate::App;
+use crate::widgets::weak_text;
 use eframe::egui;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,8 @@ impl App {
             ui.label("添加房间:");
             let input = ui.add_sized(
                 egui::vec2(210.0, 26.0),
-                egui::TextEdit::singleline(&mut self.add_room_input).hint_text("房间号或直播间链接"),
+                egui::TextEdit::singleline(&mut self.add_room_input)
+                    .hint_text("房间号或直播间链接"),
             );
             let submitted = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("添加").clicked() || submitted {
@@ -88,7 +89,10 @@ impl App {
                 self.confirm_auto_off = true;
             }
             let shown = self.visible_rooms().len();
-            ui.label(weak_text(&self.th, &format!("显示 {shown} / 共 {}", self.rooms.len())));
+            ui.label(weak_text(
+                &self.th,
+                &format!("显示 {shown} / 共 {}", self.rooms.len()),
+            ));
         });
 
         ui.separator();

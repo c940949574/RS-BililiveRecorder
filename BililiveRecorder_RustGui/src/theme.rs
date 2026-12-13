@@ -102,7 +102,9 @@ pub fn read_system_dark() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn read_system_dark() -> bool { true }
+pub fn read_system_dark() -> bool {
+    true
+}
 
 /// 按设置决定深色/浅色：手动选过就听用户的，只有 system（或空值）才跟系统
 pub fn theme_dark_for(mode: &str) -> bool {
@@ -140,11 +142,14 @@ pub fn apply_style(ctx: &egui::Context, th: &Theme) {
     v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, th.text);
     v.widgets.hovered.bg_fill = th.hover;
     v.widgets.hovered.weak_bg_fill = th.hover;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(0.5, if th.dark {
-        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 50)
-    });
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(
+        0.5,
+        if th.dark {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 50)
+        },
+    );
     // strong()/weak() 文本不走 override_text_color，分别取 active/inactive 的字色
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, th.text);
     v.widgets.active.bg_fill = th.hover;
@@ -162,14 +167,16 @@ pub fn apply_style(ctx: &egui::Context, th: &Theme) {
 /// 安装中文字体：优先用程序目录 `fonts/` 里自带的字体，其次系统字体。
 /// 不硬编码用户名，换机器、换安装位置都能找到字体。
 pub fn install_chinese_font(ctx: &egui::Context) {
-    let exe_dir = std::env::current_exe().ok()
+    let exe_dir = std::env::current_exe()
+        .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let mut candidates: Vec<PathBuf> = Vec::new();
 
     // 1) 随包分发的字体：fonts/ 下的 ttf/ttc/otf，按文件名排序保证结果稳定
     if let Ok(entries) = std::fs::read_dir(exe_dir.join("fonts")) {
-        let mut bundled: Vec<PathBuf> = entries.flatten()
+        let mut bundled: Vec<PathBuf> = entries
+            .flatten()
             .map(|e| e.path())
             .filter(|p| p.is_file() && is_font_file(p))
             .collect();
@@ -182,15 +189,26 @@ pub fn install_chinese_font(ctx: &egui::Context) {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
         .join("Fonts");
-    for name in ["msyh.ttc", "msyhbd.ttc", "msyhl.ttc", "simhei.ttf", "deng.ttf", "simsun.ttc"] {
+    for name in [
+        "msyh.ttc",
+        "msyhbd.ttc",
+        "msyhl.ttc",
+        "simhei.ttf",
+        "deng.ttf",
+        "simsun.ttc",
+    ] {
         candidates.push(fonts_dir.join(name));
     }
 
     // 3) 用户自己装的字体目录（MiSans 等）
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let dir = Path::new(&local).join("Microsoft").join("Windows").join("Fonts");
+        let dir = Path::new(&local)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts");
         if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut user: Vec<PathBuf> = entries.flatten()
+            let mut user: Vec<PathBuf> = entries
+                .flatten()
                 .map(|e| e.path())
                 .filter(|p| is_font_file(p))
                 .collect();
@@ -206,8 +224,16 @@ pub fn install_chinese_font(ctx: &egui::Context) {
                 "chinese".to_owned(),
                 egui::FontData::from_owned(bytes).into(),
             );
-            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "chinese".to_owned());
-            fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "chinese".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "chinese".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, "chinese".to_owned());
             ctx.set_fonts(fonts);
             return;
         }
@@ -222,4 +248,3 @@ pub fn is_font_file(p: &Path) -> bool {
         })
         .unwrap_or(false)
 }
-

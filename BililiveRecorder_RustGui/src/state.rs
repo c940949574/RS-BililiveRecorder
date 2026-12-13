@@ -6,8 +6,8 @@
 use crate::api;
 use crate::util::DEFAULT_PORT;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use serde_json::Value;
+use std::path::PathBuf;
 
 /// 持久化到 data/gui-settings.json 的设置
 #[derive(Clone, Serialize, Deserialize)]
@@ -121,7 +121,11 @@ pub(crate) enum ImportKind {
 /// 添加房间前的探测结果
 pub(crate) enum RoomProbe {
     /// 房间存在：真实房间号、主播名、开播状态
-    Valid { room_id: i64, uname: String, live: i64 },
+    Valid {
+        room_id: i64,
+        uname: String,
+        live: i64,
+    },
     /// B 站明确说没有这个房间
     Invalid(String),
     /// 网络等问题，无法判断：只提示，不拦添加

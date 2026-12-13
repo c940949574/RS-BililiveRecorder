@@ -7,9 +7,9 @@
 //! 文件模板可能是「主播名-房间号」也可能是「房间号-主播名」，
 //! 还可能是文件直接躺在保存目录根下，所以匹配和查找都放在这里。
 
+use crate::App;
 use crate::api::Room;
 use crate::series::Series;
-use crate::App;
 use std::path::{Path, PathBuf};
 
 impl App {
@@ -24,7 +24,9 @@ impl App {
     /// 所以按 - _ 空格切段，只要有一段正好等于房间号（或短号）就算命中。
     pub(crate) fn name_matches_room(name: &str, ids: &[String]) -> bool {
         let name = name.trim();
-        if ids.iter().any(|id| name == id) { return true; }
+        if ids.iter().any(|id| name == id) {
+            return true;
+        }
         name.split(|c: char| c == '-' || c == '_' || c.is_whitespace())
             .filter(|s| !s.is_empty())
             .any(|seg| ids.iter().any(|id| seg == id))
@@ -38,16 +40,26 @@ impl App {
     }
 
     /// 收集目录下的录制文件：模板可能再带年/月子目录，最多下钻 3 层
-    pub(crate) fn collect_recordings(dir: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, u64, PathBuf)>) {
-        if depth > 3 { return; }
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+    pub(crate) fn collect_recordings(
+        dir: &Path,
+        depth: usize,
+        out: &mut Vec<(std::time::SystemTime, u64, PathBuf)>,
+    ) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
                 Self::collect_recordings(&path, depth + 1, out);
             } else if Self::is_record_file(&path) {
-                if let Ok(mtime) = meta.modified() { out.push((mtime, meta.len(), path)); }
+                if let Ok(mtime) = meta.modified() {
+                    out.push((mtime, meta.len(), path));
+                }
             }
         }
     }
@@ -81,9 +93,14 @@ impl App {
             }
         }
         found.sort_by(|a, b| b.0.cmp(&a.0));
-        found.iter()
+        found
+            .iter()
             .find(|(mtime, len, _)| {
-                *len > 0 && now.duration_since(*mtime).map(|d| d.as_secs() < 30).unwrap_or(false)
+                *len > 0
+                    && now
+                        .duration_since(*mtime)
+                        .map(|d| d.as_secs() < 30)
+                        .unwrap_or(false)
             })
             .or_else(|| found.iter().find(|(_, len, _)| *len > 0))
             .map(|(_, _, p)| p.clone())

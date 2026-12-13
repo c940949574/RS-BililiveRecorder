@@ -5,7 +5,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -61,12 +61,20 @@ fn ffprobe_path(ffmpeg: &Path) -> Option<PathBuf> {
     if let Some(dir) = ffmpeg.parent() {
         for name in ["ffprobe.exe", "ffprobe"] {
             let c = dir.join(name);
-            if c.is_file() { return Some(c); }
+            if c.is_file() {
+                return Some(c);
+            }
         }
     }
     // ffmpeg 从 PATH 找到时同目录里没有 ffprobe，再试一次 PATH
-    let ok = Command::new("ffprobe").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if ok.map(|s| s.success()).unwrap_or(false) { return Some(PathBuf::from("ffprobe")); }
+    let ok = Command::new("ffprobe")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if ok.map(|s| s.success()).unwrap_or(false) {
+        return Some(PathBuf::from("ffprobe"));
+    }
     None
 }
 
@@ -74,11 +82,19 @@ fn ffprobe_path(ffmpeg: &Path) -> Option<PathBuf> {
 pub fn probe_size(ffmpeg: &Path, file: &Path) -> Option<(usize, usize)> {
     let probe = ffprobe_path(ffmpeg)?;
     let mut cmd = Command::new(probe);
-    cmd.args(["-v", "error", "-select_streams", "v:0", "-show_entries",
-        "stream=width,height", "-of", "csv=s=x:p=0"])
-        .arg(file)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "csv=s=x:p=0",
+    ])
+    .arg(file)
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -96,10 +112,17 @@ pub fn probe_size(ffmpeg: &Path, file: &Path) -> Option<(usize, usize)> {
 pub fn probe_duration(ffmpeg: &Path, file: &Path) -> Option<f64> {
     let probe = ffprobe_path(ffmpeg)?;
     let mut cmd = Command::new(probe);
-    cmd.args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
-        .arg(file)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(file)
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -107,7 +130,11 @@ pub fn probe_duration(ffmpeg: &Path, file: &Path) -> Option<f64> {
     }
     let out = cmd.output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    text.trim().trim_end_matches(',').parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0)
+    text.trim()
+        .trim_end_matches(',')
+        .parse::<f64>()
+        .ok()
+        .filter(|d| d.is_finite() && *d > 0.0)
 }
 
 /// 探一个文件/流里视频轨的真实帧率。
@@ -117,9 +144,14 @@ fn probe_stream_fps(ffmpeg: &Path, file: &Path) -> Option<f64> {
     let probe = ffprobe_path(ffmpeg)?;
     let mut cmd = Command::new(probe);
     cmd.args([
-        "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=avg_frame_rate,r_frame_rate",
-        "-of", "default=nw=1",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=avg_frame_rate,r_frame_rate",
+        "-of",
+        "default=nw=1",
     ])
     .arg(file)
     .stdin(Stdio::null())
@@ -196,7 +228,9 @@ fn live_start(ffmpeg: &Path, file: &Path) -> (Option<f64>, bool) {
 }
 
 fn live_start_if(ffmpeg: &Path, file: &Path, writing: bool) -> (Option<f64>, bool) {
-    if !writing { return (None, false); }
+    if !writing {
+        return (None, false);
+    }
     match probe_duration(ffmpeg, file) {
         Some(d) if d > 4.0 => (Some((d - 2.0).max(0.0)), false),
         _ => (None, true),
@@ -282,10 +316,20 @@ fn backend_can_decode(
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     cmd.args(&pre);
     cmd.arg("-i").arg(file);
-    cmd.args(["-an", "-sn", "-frames:v", "1", "-vf", &vf, "-f", "null", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args([
+        "-an",
+        "-sn",
+        "-frames:v",
+        "1",
+        "-vf",
+        &vf,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -379,21 +423,35 @@ pub fn find_ffmpeg(exe_dir: &Path, player_path: &str) -> Option<PathBuf> {
     if !p.is_empty() {
         let path = Path::new(p);
         let mut dirs: Vec<&Path> = Vec::new();
-        if path.is_dir() { dirs.push(path); }
-        if let Some(dir) = path.parent() { dirs.push(dir); }
+        if path.is_dir() {
+            dirs.push(path);
+        }
+        if let Some(dir) = path.parent() {
+            dirs.push(dir);
+        }
         for dir in dirs {
             for name in ["ffmpeg.exe", "ffmpeg"] {
                 let c = dir.join(name);
-                if c.is_file() { return Some(c); }
+                if c.is_file() {
+                    return Some(c);
+                }
             }
         }
     }
     for name in ["ffmpeg.exe", "ffmpeg"] {
         let c = exe_dir.join(name);
-        if c.is_file() { return Some(c); }
+        if c.is_file() {
+            return Some(c);
+        }
     }
-    let probe = Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if probe.map(|s| s.success()).unwrap_or(false) { return Some(PathBuf::from("ffmpeg")); }
+    let probe = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if probe.map(|s| s.success()).unwrap_or(false) {
+        return Some(PathBuf::from("ffmpeg"));
+    }
     None
 }
 
@@ -406,6 +464,8 @@ pub struct Player {
     files: Vec<PathBuf>,
     idx: usize,
     proc: Option<Child>,
+    /// 纯 Rust 解码播放任务；走这条时 `proc` 为 None
+    rust: Option<crate::media::Playback>,
     rx: Receiver<Vec<u8>>,
     tx: SyncSender<Vec<u8>>,
     tex: Option<egui::TextureHandle>,
@@ -463,7 +523,13 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn start(ffmpeg: PathBuf, dir: PathBuf, ids: Vec<String>, title: String, start: Option<PathBuf>) -> Self {
+    pub fn start(
+        ffmpeg: PathBuf,
+        dir: PathBuf,
+        ids: Vec<String>,
+        title: String,
+        start: Option<PathBuf>,
+    ) -> Self {
         Self::start_with(ffmpeg, dir, ids, title, start, Quality::Source)
     }
 
@@ -477,7 +543,11 @@ impl Player {
     ) -> Self {
         let (tx, rx) = sync_channel(4);
         // 单元测试里不占音频设备，免得出声或和别的进程抢独占
-        let audio = if cfg!(test) { None } else { crate::audio::Audio::new(ffmpeg.clone()) };
+        let audio = if cfg!(test) {
+            None
+        } else {
+            crate::audio::Audio::new(ffmpeg.clone())
+        };
         let mut p = Self {
             title,
             state: State::Waiting,
@@ -486,6 +556,7 @@ impl Player {
             files: Vec::new(),
             idx: 0,
             proc: None,
+            rust: None,
             rx,
             tx,
             tex: None,
@@ -520,7 +591,11 @@ impl Player {
         };
         p.files = p.scan();
         if let Some(s) = start {
-            p.idx = p.files.iter().position(|f| f == &s).unwrap_or_else(|| p.files.len().saturating_sub(1));
+            p.idx = p
+                .files
+                .iter()
+                .position(|f| f == &s)
+                .unwrap_or_else(|| p.files.len().saturating_sub(1));
         } else {
             p.idx = p.files.len().saturating_sub(1);
         }
@@ -533,6 +608,9 @@ impl Player {
     }
 
     fn kill_proc(&mut self) {
+        if let Some(mut r) = self.rust.take() {
+            r.stop();
+        }
         if let Some(mut c) = self.proc.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -552,7 +630,9 @@ impl Player {
     /// 该房间的所有 flv，按修改时间升序
     fn scan(&self) -> Vec<PathBuf> {
         let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
         for e in rd.flatten() {
             let path = e.path();
             let Ok(meta) = e.metadata() else { continue };
@@ -561,10 +641,15 @@ impl Player {
                 if Self::matches(&name, &self.ids) {
                     Self::walk(&path, 0, &mut found);
                 }
-            } else if path.extension().map(|x| x.eq_ignore_ascii_case("flv")).unwrap_or(false)
+            } else if path
+                .extension()
+                .map(|x| x.eq_ignore_ascii_case("flv"))
+                .unwrap_or(false)
                 && Self::matches(&name, &self.ids)
             {
-                if let Ok(t) = meta.modified() { found.push((t, path)); }
+                if let Ok(t) = meta.modified() {
+                    found.push((t, path));
+                }
             }
         }
         found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -573,40 +658,57 @@ impl Player {
 
     fn matches(name: &str, ids: &[String]) -> bool {
         let name = name.trim();
-        if ids.iter().any(|i| name == i) { return true; }
+        if ids.iter().any(|i| name == i) {
+            return true;
+        }
         name.split(|c: char| c == '-' || c == '_' || c.is_whitespace())
             .filter(|s| !s.is_empty())
             .any(|seg| ids.iter().any(|i| seg == i))
     }
 
     fn walk(dir: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
-        if depth > 3 { return; }
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        if depth > 3 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
         for e in rd.flatten() {
             let p = e.path();
             let Ok(m) = e.metadata() else { continue };
             if m.is_dir() {
                 Self::walk(&p, depth + 1, out);
-            } else if p.extension().map(|x| x.eq_ignore_ascii_case("flv")).unwrap_or(false) {
-                if let Ok(t) = m.modified() { out.push((t, p)); }
+            } else if p
+                .extension()
+                .map(|x| x.eq_ignore_ascii_case("flv"))
+                .unwrap_or(false)
+            {
+                if let Ok(t) = m.modified() {
+                    out.push((t, p));
+                }
             }
         }
     }
 
     /// 当前文件是否还在被写入（30 秒内有改动）
     fn current_is_writing(&self) -> bool {
-        self.files.get(self.idx)
+        self.files
+            .get(self.idx)
             .and_then(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
             .and_then(|t| t.elapsed().ok())
             .map(|d| d.as_secs() < 30)
             .unwrap_or(false)
     }
 
-    fn refresh_files(&mut self) {        let cur = self.files.get(self.idx).cloned();
+    fn refresh_files(&mut self) {
+        let cur = self.files.get(self.idx).cloned();
         let fresh = self.scan();
         self.files = fresh;
         if let Some(c) = cur.clone() {
-            self.idx = self.files.iter().position(|f| f == &c)
+            self.idx = self
+                .files
+                .iter()
+                .position(|f| f == &c)
                 .unwrap_or_else(|| self.files.len().saturating_sub(1));
         }
     }
@@ -619,6 +721,59 @@ impl Player {
             return;
         };
         self.frames = 0;
+        // 纯 Rust 解码（默认走这条）。RS_PLAYER=ffmpeg 退回老链路，方便对照排障。
+        if std::env::var("RS_PLAYER")
+            .map(|v| v != "ffmpeg")
+            .unwrap_or(true)
+        {
+            let mut off = offset;
+            if self.follow_live {
+                self.follow_live = false;
+                // 正在录的片：直接落到最末尾那个关键帧，别从这场直播的 0 秒开始看
+                if is_writing(&file) {
+                    off = f64::INFINITY;
+                }
+            }
+            match crate::media::Playback::start(
+                file.clone(),
+                off,
+                self.quality.target_height(),
+                self.tx.clone(),
+            ) {
+                Ok(pb) => {
+                    self.frame_w = pb.width;
+                    self.frame_h = pb.height;
+                    self.fps = pb.fps;
+                    self.dur = pb.duration;
+                    self.dur_ref_size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                    self.bytes_per_sec = if pb.duration > 0.5 {
+                        self.dur_ref_size as f64 / pb.duration
+                    } else {
+                        0.0
+                    };
+                    self.played = if off.is_finite() {
+                        off.min(pb.duration)
+                    } else {
+                        pb.duration
+                    };
+                    // 视频总是从关键帧起播，音频必须对齐到同一时刻，否则音画差一个 GOP
+                    let audio_at = pb.start;
+                    self.rust = Some(pb);
+                    self.state = State::Playing;
+                    self.error = None;
+                    // 声音也走纯 Rust（symphonia 解 AAC）
+                    if let Some(a) = &mut self.audio {
+                        a.set_volume(self.volume);
+                        a.play(&file, audio_at);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    // 解不了就退回 ffmpeg，别让画面黑着
+                    self.error = Some(format!("纯 Rust 解码没起来，已退回 ffmpeg：{e}"));
+                }
+            }
+        }
         // 起播时如果目标文件还在录，直接跳到实时位置，别让用户从这场直播的第 0 秒开始看
         let mut offset = offset;
         let mut seek_tail = self.tail_once;
@@ -649,7 +804,11 @@ impl Player {
         let (sw, sh) = probe_size(&self.ffmpeg, &file).unwrap_or((0, 0));
         // 硬解只在「要缩小」时才划算，判断交给 build_chain；这里先把后端探出来：
         // N 卡优先，没有就退核显 DX11，都不行才软解。探一次就缓存，起播不再等
-        let src = if sw > 0 && sh > 0 { Some((sw, sh)) } else { None };
+        let src = if sw > 0 && sh > 0 {
+            Some((sw, sh))
+        } else {
+            None
+        };
         let target_h = self.quality.target_height();
         let hw = match self.hw_decode {
             Some(b) => b,
@@ -678,7 +837,9 @@ impl Player {
         }
         cmd.arg("-i")
             .arg(&file)
-            .args(["-an", "-sn", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .args([
+                "-an", "-sn", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -696,7 +857,9 @@ impl Player {
                         loop {
                             match out.read_exact(&mut buf) {
                                 // 队列满了就丢这一帧，宁可掉帧也不让解码线程堵住
-                                Ok(()) => { let _ = tx.try_send(buf.clone()); }
+                                Ok(()) => {
+                                    let _ = tx.try_send(buf.clone());
+                                }
                                 Err(_) => break,
                             }
                         }
@@ -724,7 +887,9 @@ impl Player {
             self.idx += 1;
             self.spawn(0.0);
         } else {
-            self.eof_at_size = self.files.get(self.idx)
+            self.eof_at_size = self
+                .files
+                .get(self.idx)
                 .and_then(|f| std::fs::metadata(f).ok())
                 .map(|m| m.len())
                 .unwrap_or(0);
@@ -734,14 +899,18 @@ impl Player {
 
     /// 进度条拖动：从指定秒数重开当前切片（声音也一起对上）
     pub fn seek(&mut self, t: f64) {
-        if self.files.is_empty() { return; }
+        if self.files.is_empty() {
+            return;
+        }
         self.spawn(t.max(0.0));
     }
 
     /// 回到最新：切到最后一个切片，跳到实时位置。拖回去看完历史用这个追回来。
     pub fn jump_to_live(&mut self) {
         self.refresh_files();
-        let Some(last) = self.files.len().checked_sub(1) else { return };
+        let Some(last) = self.files.len().checked_sub(1) else {
+            return;
+        };
         self.idx = last;
         let file = self.files[last].clone();
         match live_start_if(&self.ffmpeg, &file, is_writing(&file)) {
@@ -753,12 +922,17 @@ impl Player {
             _ => {
                 // 已停录的老文件：最后 2 秒就是结尾
                 let d = self.dur;
-                if d > 2.0 { self.spawn(d - 2.0); } else { self.spawn(0.0); }
+                if d > 2.0 {
+                    self.spawn(d - 2.0);
+                } else {
+                    self.spawn(0.0);
+                }
             }
         }
     }
 
-    pub fn toggle_pause(&mut self) {        match self.state {
+    pub fn toggle_pause(&mut self) {
+        match self.state {
             State::Playing => {
                 self.kill_proc();
                 self.state = State::Paused;
@@ -801,8 +975,11 @@ impl Player {
     /// 解码进程退出 → 接下一个切片；顺带定期扫盘发现新切片。
     /// 跟界面无关，单测可以直接调。
     fn poll_state(&mut self) {
-        let exited = matches!(self.proc.as_mut().map(|c| c.try_wait()), Some(Ok(Some(_))));
+        let rust_done = self.rust.as_ref().map(|r| r.finished()).unwrap_or(false);
+        let exited =
+            rust_done || matches!(self.proc.as_mut().map(|c| c.try_wait()), Some(Ok(Some(_))));
         if exited {
+            self.rust = None;
             self.proc = None;
             self.on_eof();
         }
@@ -823,7 +1000,9 @@ impl Player {
             } else if let Some(f) = self.files.get(self.idx).cloned() {
                 // 同一个文件还在写：落后够 LIVE_LAG_SECS 秒就续播
                 if let Ok(meta) = std::fs::metadata(&f) {
-                    let writing = meta.modified().ok()
+                    let writing = meta
+                        .modified()
+                        .ok()
                         .and_then(|t| t.elapsed().ok())
                         .map(|d| d.as_secs() < 30)
                         .unwrap_or(false);
@@ -866,8 +1045,12 @@ impl Player {
 
     /// 每 2 秒查一次文件还在不在变大（stat 一次，微秒级）
     fn poll_writing(&mut self) {
-        let Some(f) = self.files.get(self.idx).cloned() else { return };
-        let Ok(meta) = std::fs::metadata(&f) else { return };
+        let Some(f) = self.files.get(self.idx).cloned() else {
+            return;
+        };
+        let Ok(meta) = std::fs::metadata(&f) else {
+            return;
+        };
         let size = meta.len();
         if size > self.dur_ref_size {
             self.dur_ref_size = size;
@@ -895,14 +1078,22 @@ impl Player {
         }
         use std::io::Write;
         let path = std::env::temp_dir().join("rs_dur.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             let _ = writeln!(
                 f,
                 "played={:.1} dur={:.1} size={} {}",
                 self.played,
                 self.dur,
                 self.dur_ref_size,
-                if self.dur_calibrated { "calibrated" } else { "live" }
+                if self.dur_calibrated {
+                    "calibrated"
+                } else {
+                    "live"
+                }
             );
         }
     }
@@ -922,7 +1113,13 @@ impl Player {
                 match &mut self.tex {
                     // 换分辨率时纹理要重建，尺寸对不上就直接丢掉旧的
                     Some(t) if t.size() == [w, h] => t.set(img, egui::TextureOptions::LINEAR),
-                    _ => self.tex = Some(ctx.load_texture("rs-player-frame", img, egui::TextureOptions::LINEAR)),
+                    _ => {
+                        self.tex = Some(ctx.load_texture(
+                            "rs-player-frame",
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ))
+                    }
                 }
             }
         }
@@ -1078,291 +1275,330 @@ impl Player {
     fn draw(&mut self, ui: &mut egui::Ui, overlay_alpha: f32, act: &mut Acts) {
         let ctx = ui.ctx().clone();
         let tex_id = self.tex.as_ref().map(|t| t.id());
-                // 画面吃满整个窗口：控制条改成浮在画面底部的半透明层，不再挤压画面高度
-                let full = ui.available_rect_before_wrap();
-                let (rect, _) = ui.allocate_exact_size(full.size(), egui::Sense::hover());
-                // 只在鼠标靠近底部时弹出（不再一进窗口就冒出来）；离开后保持 1.2 秒再淡出，
-                // 免得鼠标从画面中间扫过时控制条乱闪。
-                //
-                // 提前到这里算，是因为底部固定弹幕要让开浮层的高度。`animate_bool_with_time`
-                // 每帧只能推进一次，算两遍动画会走两步，所以下面直接复用这几个值。
-                let compact = rect.height() < 220.0 || rect.width() < 420.0;
-                let bar_h = if compact { 50.0 } else { 66.0 };
-                let hot = egui::Rect::from_min_max(
-                    egui::pos2(rect.left(), rect.bottom() - (bar_h + 70.0)),
-                    rect.max,
-                );
-                let hovered = ctx.pointer_hover_pos().map_or(false, |p| hot.contains(p));
-                let hold_id = egui::Id::new("rs_player_bar_hold");
-                let now = ctx.input(|i| i.time);
-                if hovered {
-                    ctx.memory_mut(|m| m.data.insert_temp(hold_id, now));
-                }
-                let last = ctx.memory(|m| m.data.get_temp::<f64>(hold_id)).unwrap_or(0.0);
-                let keep = now - last < 1.2;
-                let bar_vis = ctx.animate_bool_with_time(
-                    egui::Id::new("rs_player_bar_vis"),
-                    hovered || keep,
-                    0.22,
-                );
-                // 浮层此刻实际压住的高度：完全收起时是 0，弹幕就能贴到底
-                let bar_reserved = bar_h * bar_vis;
-                {
-                    let painter = ui.painter();
-                    painter.rect_filled(rect, 4.0, egui::Color32::from_gray(18));
-                    if let Some(id) = tex_id {
-                        let (dw, dh) = if self.keep_aspect {
-                            fit(rect.width(), rect.height(), self.frame_w.max(1) as f32, self.frame_h.max(1) as f32)
-                        } else {
-                            (rect.width(), rect.height())
-                        };
-                        let draw = egui::Rect::from_center_size(rect.center(), egui::vec2(dw, dh));
-                        painter.image(
-                            id,
-                            draw,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    } else {
-                        painter.text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "等待画面…",
-                            egui::FontId::proportional(14.0),
-                            egui::Color32::GRAY,
-                        );
-                    }
-                    // 弹幕压在画面上：只画播放进度对得上的那一批
-                    if self.show_danmaku {
-                        self.draw_danmaku(painter, rect, bar_reserved);
-                    }
-                    // 状态提示贴右上角：不占底栏的位置，底栏才能在窄窗口里保持一行
-                    let hint = match self.state {
-                        State::Waiting => Some(if self.files.is_empty() {
-                            format!("{} 里还没有这个房间的录制文件，正在等待…", self.dir.display())
-                        } else if self.current_is_writing() {
-                            "已追上录制进度，等下一个切片…".to_string()
-                        } else {
-                            "播放完毕".to_string()
-                        }),
-                        State::Failed => self.error.clone(),
-                        _ => None,
-                    };
-                    if let Some(h) = hint {
-                        let p = painter.with_clip_rect(rect.shrink(6.0));
-                        p.text(
-                            egui::pos2(rect.right() - 8.0, rect.top() + 8.0),
-                            egui::Align2::RIGHT_TOP,
-                            h,
-                            egui::FontId::proportional(12.0),
-                            egui::Color32::from_gray(175),
-                        );
-                    }
-                }
-
-                // 右侧弹幕评论栏：和底栏共用同一个不透明度（overlay_alpha）。
-                // 开合动画每帧只能推一次，算完直接给下面用。
-                let list_vis = ctx.animate_bool_with_time(
-                    egui::Id::new("rs_dm_list_vis"),
-                    self.show_dm_list,
-                    0.18,
-                );
-                if list_vis > 0.002 {
-                    // 底栏弹出来时把列表底边让上去，免得按钮压着最后几行
-                    let view = crate::dm_panel::View {
-                        track: &self.dm,
-                        played: self.played,
-                        alpha: overlay_alpha,
-                        vis: list_vis,
-                    };
-                    let bottom = rect.bottom() - 6.0 - bar_reserved;
-                    if let Some(t) =
-                        crate::dm_panel::draw(ui, rect, rect.top() + 6.0, bottom, &view)
-                    {
-                        act.seek_to = Some(t);
-                    }
-                    // 动画没走完要继续要帧，不然停下输入后卡片会卡在半透明
-                    if list_vis < 0.999 {
-                        ctx.request_repaint();
-                    }
-                }
-
-                if !hovered && (keep || bar_vis > 0.002) {
-                    // 保持期靠定时帧续命；保持期结束后淡出动画还没走完也要继续要帧，
-                    // 否则没有输入事件时 egui 不会重绘，浮层会卡在半透明状态不消失
-                    let wait = if keep { 120 } else { 40 };
-                    ctx.request_repaint_after(std::time::Duration::from_millis(wait));
-                }
-                if bar_vis > 0.002 {
-                    let bar = egui::Rect::from_min_max(
-                        egui::pos2(rect.left(), rect.bottom() - bar_h),
-                        rect.max,
-                    );
-                    let a = (overlay_alpha.clamp(0.0, 1.0) * 255.0 * bar_vis) as u8;
-                    ui.painter().rect_filled(bar, 0.0, egui::Color32::from_black_alpha(a));
-                    ui.painter().line_segment(
-                        [egui::pos2(bar.left(), bar.top()), egui::pos2(bar.right(), bar.top())],
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_black_alpha((a as u32 * 3 / 4) as u8)),
-                    );
-                    ui.scope_builder(
-                        egui::UiBuilder::new().max_rect(bar.shrink2(egui::vec2(10.0, 5.0))),
-                        |ui| {
-                            ui.multiply_opacity(bar_vis);
-                            ui.set_clip_rect(bar);
-                            // 浮层压在画面上，固定一套暗底高对比控件色，免得浅色主题下按钮糊成一片
-                            {
-                                let v = ui.visuals_mut();
-                                v.override_text_color = Some(egui::Color32::from_gray(232));
-                                v.widgets.inactive.bg_fill = egui::Color32::from_gray(62);
-                                v.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(228);
-                                v.widgets.hovered.bg_fill = egui::Color32::from_gray(92);
-                                v.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
-                                v.widgets.active.bg_fill = egui::Color32::from_gray(114);
-                                v.widgets.active.fg_stroke.color = egui::Color32::WHITE;
-                            }
-                // 进度条自己画：主题把控件底色压得很暗，用 egui 自带 Slider 只剩一个圆点，
-                // 看不出"条"。这里画轨道 + 已播填充 + 圆手柄，拖动时只更新预览，松手才 seek。
-                let dur = self.dur.max(self.played + 1.0).max(1.0);
-                let bar_w = (ui.available_width() - 10.0).max(120.0);
-                let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(bar_w, 18.0),
-                    egui::Sense::click_and_drag(),
-                );
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let mut shown = self.played.clamp(0.0, dur);
-                if let Some(p) = resp.interact_pointer_pos() {
-                    if resp.dragged() || resp.clicked() {
-                        let f = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
-                        shown = f * dur;
-                        if resp.drag_stopped() || resp.clicked() {
-                            act.seek_to = Some(shown);
-                        }
-                    }
-                }
-                let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
-                let painter = ui.painter();
-                // selection.bg_fill 在主题里就是背景色，用它等于没画，改用上扬色
-                let accent = ui.visuals().selection.stroke.color;
-                painter.rect_filled(track, 3.0, egui::Color32::from_gray(58));
-                let frac = (shown / dur).clamp(0.0, 1.0) as f32;
-                if frac > 0.001 {
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(
-                            track.min,
-                            egui::vec2(track.width() * frac, track.height()),
-                        ),
-                        3.0,
-                        accent,
-                    );
-                }
-                let knob = if resp.hovered() || resp.dragged() { 7.0 } else { 5.5 };
-                painter.circle_filled(
-                    egui::pos2(track.left() + track.width() * frac, track.center().y),
-                    knob,
-                    egui::Color32::from_gray(235),
-                );
-                if compact {
-                    // 又矮又窄时只留最要紧的三样：暂停、时间、回到最新
-                    ui.horizontal(|ui| {
-                        let label = if self.state == State::Paused { "▶" } else { "⏸" };
-                        if ui.button(label).clicked() { act.toggle = true; }
-                        let total = if self.dur > 0.0 {
-                            format!("{:.0} / {:.0} 秒", self.played, self.dur)
-                        } else {
-                            format!("{:.0} 秒", self.played)
-                        };
-                        ui.label(total);
-                        let dm = if self.show_danmaku { "弹✓" } else { "弹" };
-                        if ui.button(dm).on_hover_text("弹幕开 / 关").clicked() {
-                            self.show_danmaku = !self.show_danmaku;
-                        }
-                        let lb = if self.show_dm_list { "栏✓" } else { "栏" };
-                        if ui.button(lb).on_hover_text("弹幕评论栏").clicked() {
-                            self.show_dm_list = !self.show_dm_list;
-                        }
-                        if ui.button("⏭").on_hover_text("回到最新").clicked() {
-                            act.jump_live = true;
-                        }
-                    });
+        // 画面吃满整个窗口：控制条改成浮在画面底部的半透明层，不再挤压画面高度
+        let full = ui.available_rect_before_wrap();
+        let (rect, _) = ui.allocate_exact_size(full.size(), egui::Sense::hover());
+        // 只在鼠标靠近底部时弹出（不再一进窗口就冒出来）；离开后保持 1.2 秒再淡出，
+        // 免得鼠标从画面中间扫过时控制条乱闪。
+        //
+        // 提前到这里算，是因为底部固定弹幕要让开浮层的高度。`animate_bool_with_time`
+        // 每帧只能推进一次，算两遍动画会走两步，所以下面直接复用这几个值。
+        let compact = rect.height() < 220.0 || rect.width() < 420.0;
+        let bar_h = if compact { 50.0 } else { 66.0 };
+        let hot = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.bottom() - (bar_h + 70.0)),
+            rect.max,
+        );
+        let hovered = ctx.pointer_hover_pos().map_or(false, |p| hot.contains(p));
+        let hold_id = egui::Id::new("rs_player_bar_hold");
+        let now = ctx.input(|i| i.time);
+        if hovered {
+            ctx.memory_mut(|m| m.data.insert_temp(hold_id, now));
+        }
+        let last = ctx
+            .memory(|m| m.data.get_temp::<f64>(hold_id))
+            .unwrap_or(0.0);
+        let keep = now - last < 1.2;
+        let bar_vis =
+            ctx.animate_bool_with_time(egui::Id::new("rs_player_bar_vis"), hovered || keep, 0.22);
+        // 浮层此刻实际压住的高度：完全收起时是 0，弹幕就能贴到底
+        let bar_reserved = bar_h * bar_vis;
+        {
+            let painter = ui.painter();
+            painter.rect_filled(rect, 4.0, egui::Color32::from_gray(18));
+            if let Some(id) = tex_id {
+                let (dw, dh) = if self.keep_aspect {
+                    fit(
+                        rect.width(),
+                        rect.height(),
+                        self.frame_w.max(1) as f32,
+                        self.frame_h.max(1) as f32,
+                    )
                 } else {
-                ui.horizontal_wrapped(|ui| {
-                    let label = if self.state == State::Paused { "▶ 继续" } else { "⏸ 暂停" };
-                    if ui.button(label).clicked() { act.toggle = true; }
-                    if ui.button("⏭ 回到最新").on_hover_text("跳到最后一个切片的实时位置").clicked() {
-                        act.jump_live = true;
+                    (rect.width(), rect.height())
+                };
+                let draw = egui::Rect::from_center_size(rect.center(), egui::vec2(dw, dh));
+                painter.image(
+                    id,
+                    draw,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            } else {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "等待画面…",
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::GRAY,
+                );
+            }
+            // 弹幕压在画面上：只画播放进度对得上的那一批
+            if self.show_danmaku {
+                self.draw_danmaku(painter, rect, bar_reserved);
+            }
+            // 状态提示贴右上角：不占底栏的位置，底栏才能在窄窗口里保持一行
+            let hint = match self.state {
+                State::Waiting => Some(if self.files.is_empty() {
+                    format!(
+                        "{} 里还没有这个房间的录制文件，正在等待…",
+                        self.dir.display()
+                    )
+                } else if self.current_is_writing() {
+                    "已追上录制进度，等下一个切片…".to_string()
+                } else {
+                    "播放完毕".to_string()
+                }),
+                State::Failed => self.error.clone(),
+                _ => None,
+            };
+            if let Some(h) = hint {
+                let p = painter.with_clip_rect(rect.shrink(6.0));
+                p.text(
+                    egui::pos2(rect.right() - 8.0, rect.top() + 8.0),
+                    egui::Align2::RIGHT_TOP,
+                    h,
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_gray(175),
+                );
+            }
+        }
+
+        // 右侧弹幕评论栏：和底栏共用同一个不透明度（overlay_alpha）。
+        // 开合动画每帧只能推一次，算完直接给下面用。
+        let list_vis =
+            ctx.animate_bool_with_time(egui::Id::new("rs_dm_list_vis"), self.show_dm_list, 0.18);
+        if list_vis > 0.002 {
+            // 底栏弹出来时把列表底边让上去，免得按钮压着最后几行
+            let view = crate::dm_panel::View {
+                track: &self.dm,
+                played: self.played,
+                alpha: overlay_alpha,
+                vis: list_vis,
+            };
+            let bottom = rect.bottom() - 6.0 - bar_reserved;
+            if let Some(t) = crate::dm_panel::draw(ui, rect, rect.top() + 6.0, bottom, &view) {
+                act.seek_to = Some(t);
+            }
+            // 动画没走完要继续要帧，不然停下输入后卡片会卡在半透明
+            if list_vis < 0.999 {
+                ctx.request_repaint();
+            }
+        }
+
+        if !hovered && (keep || bar_vis > 0.002) {
+            // 保持期靠定时帧续命；保持期结束后淡出动画还没走完也要继续要帧，
+            // 否则没有输入事件时 egui 不会重绘，浮层会卡在半透明状态不消失
+            let wait = if keep { 120 } else { 40 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(wait));
+        }
+        if bar_vis > 0.002 {
+            let bar =
+                egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - bar_h), rect.max);
+            let a = (overlay_alpha.clamp(0.0, 1.0) * 255.0 * bar_vis) as u8;
+            ui.painter()
+                .rect_filled(bar, 0.0, egui::Color32::from_black_alpha(a));
+            ui.painter().line_segment(
+                [
+                    egui::pos2(bar.left(), bar.top()),
+                    egui::pos2(bar.right(), bar.top()),
+                ],
+                egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_black_alpha((a as u32 * 3 / 4) as u8),
+                ),
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(bar.shrink2(egui::vec2(10.0, 5.0))),
+                |ui| {
+                    ui.multiply_opacity(bar_vis);
+                    ui.set_clip_rect(bar);
+                    // 浮层压在画面上，固定一套暗底高对比控件色，免得浅色主题下按钮糊成一片
+                    {
+                        let v = ui.visuals_mut();
+                        v.override_text_color = Some(egui::Color32::from_gray(232));
+                        v.widgets.inactive.bg_fill = egui::Color32::from_gray(62);
+                        v.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(228);
+                        v.widgets.hovered.bg_fill = egui::Color32::from_gray(92);
+                        v.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+                        v.widgets.active.bg_fill = egui::Color32::from_gray(114);
+                        v.widgets.active.fg_stroke.color = egui::Color32::WHITE;
                     }
-                    let total = if self.dur > 0.0 {
-                        format!("{:.0} / {:.0} 秒", self.played, self.dur)
+                    // 进度条自己画：主题把控件底色压得很暗，用 egui 自带 Slider 只剩一个圆点，
+                    // 看不出"条"。这里画轨道 + 已播填充 + 圆手柄，拖动时只更新预览，松手才 seek。
+                    let dur = self.dur.max(self.played + 1.0).max(1.0);
+                    let bar_w = (ui.available_width() - 10.0).max(120.0);
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(bar_w, 18.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let mut shown = self.played.clamp(0.0, dur);
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        if resp.dragged() || resp.clicked() {
+                            let f = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0)
+                                as f64;
+                            shown = f * dur;
+                            if resp.drag_stopped() || resp.clicked() {
+                                act.seek_to = Some(shown);
+                            }
+                        }
+                    }
+                    let track =
+                        egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+                    let painter = ui.painter();
+                    // selection.bg_fill 在主题里就是背景色，用它等于没画，改用上扬色
+                    let accent = ui.visuals().selection.stroke.color;
+                    painter.rect_filled(track, 3.0, egui::Color32::from_gray(58));
+                    let frac = (shown / dur).clamp(0.0, 1.0) as f32;
+                    if frac > 0.001 {
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                track.min,
+                                egui::vec2(track.width() * frac, track.height()),
+                            ),
+                            3.0,
+                            accent,
+                        );
+                    }
+                    let knob = if resp.hovered() || resp.dragged() {
+                        7.0
                     } else {
-                        format!("{:.0} 秒", self.played)
+                        5.5
                     };
-                    ui.label(total);
-                    ui.label(format!("{}/{}", self.idx + 1, self.files.len().max(1)))
-                        .on_hover_text("第几个切片 / 共几个");
-                    if self.audio.is_some() {
-                        let mut v = self.volume;
-                        // 只给这个滑块换一套亮一点的控件色，主题里的底色太暗，轨道看不见
-                        ui.scope(|ui| {
-                            let vis = ui.visuals_mut();
-                            vis.widgets.inactive.bg_fill = egui::Color32::from_gray(72);
-                            vis.widgets.hovered.bg_fill = egui::Color32::from_gray(100);
-                            vis.widgets.active.bg_fill = egui::Color32::from_gray(126);
-                            vis.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(210);
-                            vis.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
-                            if ui.add(
-                                egui::Slider::new(&mut v, 0.0..=1.0)
-                                    .show_value(false)
-                                    .text("音量"),
-                            ).changed() {
-                                act.new_vol = Some(v);
+                    painter.circle_filled(
+                        egui::pos2(track.left() + track.width() * frac, track.center().y),
+                        knob,
+                        egui::Color32::from_gray(235),
+                    );
+                    if compact {
+                        // 又矮又窄时只留最要紧的三样：暂停、时间、回到最新
+                        ui.horizontal(|ui| {
+                            let label = if self.state == State::Paused {
+                                "▶"
+                            } else {
+                                "⏸"
+                            };
+                            if ui.button(label).clicked() {
+                                act.toggle = true;
+                            }
+                            let total = if self.dur > 0.0 {
+                                format!("{:.0} / {:.0} 秒", self.played, self.dur)
+                            } else {
+                                format!("{:.0} 秒", self.played)
+                            };
+                            ui.label(total);
+                            let dm = if self.show_danmaku { "弹✓" } else { "弹" };
+                            if ui.button(dm).on_hover_text("弹幕开 / 关").clicked() {
+                                self.show_danmaku = !self.show_danmaku;
+                            }
+                            let lb = if self.show_dm_list { "栏✓" } else { "栏" };
+                            if ui.button(lb).on_hover_text("弹幕评论栏").clicked() {
+                                self.show_dm_list = !self.show_dm_list;
+                            }
+                            if ui.button("⏭").on_hover_text("回到最新").clicked() {
+                                act.jump_live = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            let label = if self.state == State::Paused {
+                                "▶ 继续"
+                            } else {
+                                "⏸ 暂停"
+                            };
+                            if ui.button(label).clicked() {
+                                act.toggle = true;
+                            }
+                            if ui
+                                .button("⏭ 回到最新")
+                                .on_hover_text("跳到最后一个切片的实时位置")
+                                .clicked()
+                            {
+                                act.jump_live = true;
+                            }
+                            let total = if self.dur > 0.0 {
+                                format!("{:.0} / {:.0} 秒", self.played, self.dur)
+                            } else {
+                                format!("{:.0} 秒", self.played)
+                            };
+                            ui.label(total);
+                            ui.label(format!("{}/{}", self.idx + 1, self.files.len().max(1)))
+                                .on_hover_text("第几个切片 / 共几个");
+                            if self.audio.is_some() {
+                                let mut v = self.volume;
+                                // 只给这个滑块换一套亮一点的控件色，主题里的底色太暗，轨道看不见
+                                ui.scope(|ui| {
+                                    let vis = ui.visuals_mut();
+                                    vis.widgets.inactive.bg_fill = egui::Color32::from_gray(72);
+                                    vis.widgets.hovered.bg_fill = egui::Color32::from_gray(100);
+                                    vis.widgets.active.bg_fill = egui::Color32::from_gray(126);
+                                    vis.widgets.inactive.fg_stroke.color =
+                                        egui::Color32::from_gray(210);
+                                    vis.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut v, 0.0..=1.0)
+                                                .show_value(false)
+                                                .text("音量"),
+                                        )
+                                        .changed()
+                                    {
+                                        act.new_vol = Some(v);
+                                    }
+                                });
+                            }
+                            let mut q = self.quality;
+                            ui.checkbox(&mut self.show_danmaku, "弹幕")
+                                .on_hover_text("按播放进度叠加同名 .xml 里的弹幕（快捷键 D）");
+                            // 一点就开、再点就收，状态就存在 show_dm_list 里
+                            let list_label = if self.show_dm_list {
+                                "弹幕栏 ✓"
+                            } else {
+                                "弹幕栏"
+                            };
+                            if ui
+                                .button(list_label)
+                                .on_hover_text("右侧带时间的弹幕评论栏，点一条跳到那一刻")
+                                .clicked()
+                            {
+                                self.show_dm_list = !self.show_dm_list;
+                            }
+                            // 弹幕透明度：调低了弹幕就淡成水印，不挡画面
+                            let mut a = self.dm_alpha;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut a, 0.15..=1.0)
+                                        .show_value(false)
+                                        .text("弹幕浓度"),
+                                )
+                                .on_hover_text("弹幕不透明度，往左拖更淡")
+                                .changed()
+                            {
+                                self.dm_alpha = a;
+                            }
+                            ui.checkbox(&mut self.keep_aspect, "保持比例")
+                                .on_hover_text(
+                                    "不勾就跟着窗口比例铺满，勾上按源比例居中（可能留黑边）",
+                                );
+                            egui::ComboBox::from_id_salt("rs_quality")
+                                .width(104.0)
+                                .selected_text(q.label())
+                                .show_ui(ui, |ui| {
+                                    for opt in [Quality::P360, Quality::P720, Quality::Source] {
+                                        if ui.selectable_label(q == opt, opt.label()).clicked() {
+                                            q = opt;
+                                        }
+                                    }
+                                });
+                            if q != self.quality {
+                                act.new_quality = Some(q);
                             }
                         });
                     }
-                    let mut q = self.quality;
-                    ui.checkbox(&mut self.show_danmaku, "弹幕")
-                        .on_hover_text("按播放进度叠加同名 .xml 里的弹幕（快捷键 D）");
-                    // 一点就开、再点就收，状态就存在 show_dm_list 里
-                    let list_label = if self.show_dm_list { "弹幕栏 ✓" } else { "弹幕栏" };
-                    if ui
-                        .button(list_label)
-                        .on_hover_text("右侧带时间的弹幕评论栏，点一条跳到那一刻")
-                        .clicked()
-                    {
-                        self.show_dm_list = !self.show_dm_list;
-                    }
-                    // 弹幕透明度：调低了弹幕就淡成水印，不挡画面
-                    let mut a = self.dm_alpha;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut a, 0.15..=1.0)
-                                .show_value(false)
-                                .text("弹幕浓度"),
-                        )
-                        .on_hover_text("弹幕不透明度，往左拖更淡")
-                        .changed()
-                    {
-                        self.dm_alpha = a;
-                    }
-                    ui.checkbox(&mut self.keep_aspect, "保持比例")
-                        .on_hover_text("不勾就跟着窗口比例铺满，勾上按源比例居中（可能留黑边）");
-                    egui::ComboBox::from_id_salt("rs_quality")
-                        .width(104.0)
-                        .selected_text(q.label())
-                        .show_ui(ui, |ui| {
-                            for opt in [Quality::P360, Quality::P720, Quality::Source] {
-                                if ui.selectable_label(q == opt, opt.label()).clicked() {
-                                    q = opt;
-                                }
-                            }
-                        });
-                    if q != self.quality {
-                        act.new_quality = Some(q);
-                    }
-                });
-                }
                 },
             );
-            }
+        }
     }
 
     /// 播放窗开着时的键盘操作：空格暂停/继续、← → 各 10 秒、Esc 关窗。返回 true 表示要关窗
@@ -1380,18 +1616,35 @@ impl Player {
             let dm_key = i.consume_key(none, egui::Key::D);
             (space, left, right, esc, dm_key)
         });
-        if space { self.toggle_pause(); }
-        if left { let t = (self.played - 10.0).max(0.0); self.seek(t); }
-        if right { self.seek(self.played + 10.0); }
-        if dm_key { self.show_danmaku = !self.show_danmaku; }
+        if space {
+            self.toggle_pause();
+        }
+        if left {
+            let t = (self.played - 10.0).max(0.0);
+            self.seek(t);
+        }
+        if right {
+            self.seek(self.played + 10.0);
+        }
+        if dm_key {
+            self.show_danmaku = !self.show_danmaku;
+        }
         esc
     }
 
     fn apply_actions(&mut self, act: Acts) {
-        if act.toggle { self.toggle_pause(); }
-        if let Some(v) = act.new_vol { self.set_volume(v); }
-        if let Some(t) = act.seek_to { self.seek(t); }
-        if act.jump_live { self.jump_to_live(); }
+        if act.toggle {
+            self.toggle_pause();
+        }
+        if let Some(v) = act.new_vol {
+            self.set_volume(v);
+        }
+        if let Some(t) = act.seek_to {
+            self.seek(t);
+        }
+        if act.jump_live {
+            self.jump_to_live();
+        }
         if let Some(q) = act.new_quality {
             self.quality = q;
             // 换档原地重开当前文件，接着刚才的位置播，不从 0 开始
@@ -1452,7 +1705,9 @@ impl Drop for Player {
 }
 
 fn fit(max_w: f32, max_h: f32, src_w: f32, src_h: f32) -> (f32, f32) {
-    if max_w <= 0.0 || max_h <= 0.0 { return (src_w, src_h); }
+    if max_w <= 0.0 || max_h <= 0.0 {
+        return (src_w, src_h);
+    }
     let s = (max_w / src_w).min(max_h / src_h).max(0.1);
     (src_w * s, src_h * s)
 }
@@ -1474,10 +1729,16 @@ mod tests {
 
         // 720p 档 + 有 N 卡：硬解 + 显卡缩放 + 回读转 RGBA
         let (pre, vf, w, h) = build_chain(Some((1920, 1080)), Some(720), 60.0, HwBackend::Cuda);
-        assert_eq!(pre, vec!["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+        assert_eq!(
+            pre,
+            vec!["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        );
         assert_eq!((w, h), (1280, 720));
         assert!(vf.starts_with("scale_cuda=1280:720"), "实际 {vf}");
-        assert!(vf.contains("hwdownload,format=nv12"), "回读必须显式写：{vf}");
+        assert!(
+            vf.contains("hwdownload,format=nv12"),
+            "回读必须显式写：{vf}"
+        );
         assert!(vf.ends_with("format=rgba"), "实际 {vf}");
 
         // 同一档位但没有 N 卡：退回纯 CPU 缩放，绝不能残留 cuda 参数
@@ -1501,7 +1762,13 @@ mod tests {
             Quality::P720,
         );
         assert_eq!(p.quality, Quality::P720);
-        let q = Player::start(PathBuf::from("ffmpeg-not-here.exe"), PathBuf::from("."), Vec::new(), "默认".to_string(), None);
+        let q = Player::start(
+            PathBuf::from("ffmpeg-not-here.exe"),
+            PathBuf::from("."),
+            Vec::new(),
+            "默认".to_string(),
+            None,
+        );
         assert_eq!(q.quality, Quality::Source, "不指定档位时仍按原始分辨率");
     }
 
@@ -1512,7 +1779,10 @@ mod tests {
         let (pre, vf, w, h) = build_chain(Some((1920, 1080)), Some(720), 60.0, HwBackend::D3d11);
         assert_eq!(pre, vec!["-hwaccel", "d3d11va"]);
         assert_eq!((w, h), (1280, 720));
-        assert!(vf.starts_with("scale=1280:720"), "缩放要用 CPU 的 scale：{vf}");
+        assert!(
+            vf.starts_with("scale=1280:720"),
+            "缩放要用 CPU 的 scale：{vf}"
+        );
         assert!(!vf.contains("d3d11"), "滤镜链里不该出现 d3d11 缩放：{vf}");
         assert!(!vf.contains("cuda"), "不能混进 cuda 参数：{vf}");
         assert!(vf.ends_with("fps=60"), "实际 {vf}");
@@ -1555,8 +1825,22 @@ mod tests {
             HwBackend::None
         );
         assert!(!cuda_driver_present());
-        assert!(!backend_can_decode(ff, Path::new("x.flv"), HwBackend::Cuda, Some((1920, 1080)), Some(720), 60.0));
-        assert!(!backend_can_decode(ff, Path::new("x.flv"), HwBackend::D3d11, Some((1920, 1080)), Some(720), 60.0));
+        assert!(!backend_can_decode(
+            ff,
+            Path::new("x.flv"),
+            HwBackend::Cuda,
+            Some((1920, 1080)),
+            Some(720),
+            60.0
+        ));
+        assert!(!backend_can_decode(
+            ff,
+            Path::new("x.flv"),
+            HwBackend::D3d11,
+            Some((1920, 1080)),
+            Some(720),
+            60.0
+        ));
     }
 
     /// 真实链路：按选中的后端解 30 帧 720p，输出字节数必须精确等于 frame_bytes × 帧数。
@@ -1577,7 +1861,18 @@ mod tests {
             .args(&pre)
             .arg("-i")
             .arg(&src)
-            .args(["-an", "-sn", "-vf", &vf, "-frames:v", "30", "-f", "rawvideo", "-pix_fmt", "rgba"])
+            .args([
+                "-an",
+                "-sn",
+                "-vf",
+                &vf,
+                "-frames:v",
+                "30",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+            ])
             .arg(&out);
         let st = cmd.status().unwrap();
         assert!(st.success(), "{backend:?} 链路直接失败");
@@ -1592,11 +1887,17 @@ mod tests {
     fn lag_is_measured_in_seconds_not_bytes() {
         // 1.4Mbps ≈ 175KB/s：2 秒 = 350KB
         let two_sec = lag_seconds(1_000_000 + 350_000, 1_000_000, 175_000.0);
-        assert!((two_sec - 2.0).abs() < 0.01, "1.4Mbps 下 350KB 应折合 2 秒，实际 {two_sec}");
+        assert!(
+            (two_sec - 2.0).abs() < 0.01,
+            "1.4Mbps 下 350KB 应折合 2 秒，实际 {two_sec}"
+        );
 
         // 同样 4MB，在 1MB/s 的 4K 流上只有 4 秒（旧逻辑固定 4MB 判定会直接续播）
         let four_mb = lag_seconds(1_000_000 + 4_000_000, 1_000_000, 1_000_000.0);
-        assert!((four_mb - 4.0).abs() < 0.01, "4K 下 4MB 应折合 4 秒，实际 {four_mb}");
+        assert!(
+            (four_mb - 4.0).abs() < 0.01,
+            "4K 下 4MB 应折合 4 秒，实际 {four_mb}"
+        );
 
         // 没估出码率时走兜底，不能除以 0 得 inf
         assert!(lag_seconds(1_400_000, 1_000_000, 0.0).is_finite());
@@ -1630,6 +1931,7 @@ mod tests {
             files: vec![video],
             idx: 0,
             proc: None,
+            rust: None,
             rx,
             tx,
             tex: None,
@@ -1668,12 +1970,19 @@ mod tests {
         assert_eq!(p.dm.len(), 3, "弹幕没读进来，绘制分支其实没跑到");
         for size in [(700.0, 480.0), (240.0, 700.0), (900.0, 200.0)] {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(size.0, size.1))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(size.0, size.1),
+                )),
                 ..Default::default()
             };
             // 跑两帧，第二帧才是稳定布局
-            let _ = ctx.run(input.clone(), |ctx| { p.ui(ctx, 0.70); });
-            let _ = ctx.run(input, |ctx| { p.ui(ctx, 0.70); });
+            let _ = ctx.run(input.clone(), |ctx| {
+                p.ui(ctx, 0.70);
+            });
+            let _ = ctx.run(input, |ctx| {
+                p.ui(ctx, 0.70);
+            });
         }
 
         // D 键要能翻开关：底栏那个「弹幕」勾选框读的就是这个字段
@@ -1704,19 +2013,33 @@ mod tests {
             .map(PathBuf::from)
             .ok()
             .filter(|p| p.is_file())
-            .unwrap_or_else(|| panic!("请设置 RS_TEST_FFMPEG 指向 ffmpeg.exe（这些是真实解码测试）"))
+            .unwrap_or_else(|| {
+                panic!("请设置 RS_TEST_FFMPEG 指向 ffmpeg.exe（这些是真实解码测试）")
+            })
     }
 
     fn ffprobe_bin(ff: &Path) -> PathBuf {
-        let name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+        let name = if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        };
         ff.with_file_name(name)
     }
 
     /// 读视频流真实宽高。断言要靠它推导，不能再写死 1080×1920 这类常量。
     fn probe_size(ff: &Path, p: &Path) -> Option<(usize, usize)> {
         let out = Command::new(ffprobe_bin(ff))
-            .args(["-v", "error", "-select_streams", "v:0",
-                   "-show_entries", "stream=width,height", "-of", "csv=p=0"])
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+            ])
             .arg(p)
             .output()
             .ok()?;
@@ -1730,20 +2053,42 @@ mod tests {
     /// 读不到帧率就按 30 算：帧数阈值用它按「素材时长 × 帧率」推导，不再写死 240 这种数
     fn probe_fps(ff: &Path, p: &Path) -> f64 {
         let out = Command::new(ffprobe_bin(ff))
-            .args(["-v", "error", "-select_streams", "v:0",
-                   "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0"])
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=r_frame_rate",
+                "-of",
+                "csv=p=0",
+            ])
             .arg(p)
             .output();
-        let s = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let s = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
         let mut parts = s.split('/');
         let num: f64 = parts.next().unwrap_or("").parse().unwrap_or(0.0);
         let den: f64 = parts.next().and_then(|d| d.parse().ok()).unwrap_or(1.0);
-        if num > 0.0 && den > 0.0 && num / den > 1.0 { num / den } else { 30.0 }
+        if num > 0.0 && den > 0.0 && num / den > 1.0 {
+            num / den
+        } else {
+            30.0
+        }
     }
 
     /// 竖屏素材：优先 `RS_TEST_CLIP_A` 指向的真实录播，没设置就现场造 1080×1920。
     fn clip_vertical(ff: &Path) -> PathBuf {
-        clip_or_make(ff, "RS_TEST_CLIP_A", "fixture_vertical.flv", 30, 1080, 1920, 0)
+        clip_or_make(
+            ff,
+            "RS_TEST_CLIP_A",
+            "fixture_vertical.flv",
+            30,
+            1080,
+            1920,
+            0,
+        )
     }
 
     /// PK 横屏素材：优先 `RS_TEST_CLIP_B`，没设置就现场造 1600×1280。
@@ -1755,8 +2100,20 @@ mod tests {
     /// 造出来的是 testsrc2 画面 + 正弦音，规格由参数决定，所以任何只装了 ffmpeg
     /// 的机器都能跑，不需要人肉准备录像。生成物缓存在 %TEMP%/rs_test_fixtures，
     /// 规格对得上就复用，省掉每次重编码。
-    fn clip_or_make(ff: &Path, env: &str, name: &str, secs: u32, w: u32, h: u32, hue: u32) -> PathBuf {
-        if let Some(p) = std::env::var(env).ok().map(PathBuf::from).filter(|p| p.is_file()) {
+    fn clip_or_make(
+        ff: &Path,
+        env: &str,
+        name: &str,
+        secs: u32,
+        w: u32,
+        h: u32,
+        hue: u32,
+    ) -> PathBuf {
+        if let Some(p) = std::env::var(env)
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+        {
             return p;
         }
         let dir = std::env::temp_dir().join("rs_test_fixtures");
@@ -1764,7 +2121,9 @@ mod tests {
         let out = dir.join(name);
         let reusable = out.is_file()
             && probe_size(ff, &out) == Some((w as usize, h as usize))
-            && probe_duration(ff, &out).map(|d| d >= secs as f64 - 1.0).unwrap_or(false);
+            && probe_duration(ff, &out)
+                .map(|d| d >= secs as f64 - 1.0)
+                .unwrap_or(false);
         if !reusable {
             make_clip_sized(ff, &out, secs, w, h, hue);
         }
@@ -1787,14 +2146,25 @@ mod tests {
         make_clip_sized(&ff, &a, 8, w, h, 0);
 
         let mut p = Player::start_with(
-            ff, root.clone(), vec!["1743783069".to_string()], "画质".to_string(), Some(a), Quality::Source,
+            ff,
+            root.clone(),
+            vec!["1743783069".to_string()],
+            "画质".to_string(),
+            Some(a),
+            Quality::Source,
         );
         assert_eq!(p.state, State::Playing, "起播失败：{:?}", p.error);
-        assert_eq!((p.frame_w, p.frame_h), (w as usize, h as usize), "原始分辨率档尺寸不对");
+        assert_eq!(
+            (p.frame_w, p.frame_h),
+            (w as usize, h as usize),
+            "原始分辨率档尺寸不对"
+        );
 
         let began = Instant::now();
         while began.elapsed() < Duration::from_secs(10) && p.played < 2.0 {
-            if !p.pump() { std::thread::sleep(Duration::from_millis(5)); }
+            if !p.pump() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             p.poll_state();
         }
         let before = p.played;
@@ -1802,16 +2172,31 @@ mod tests {
 
         p.quality = Quality::P360;
         p.spawn(before);
-        println!("换档前 {before:.2}s {w}x{h} → 换档后 {:.2}s {}x{}", p.played, p.frame_w, p.frame_h);
+        println!(
+            "换档前 {before:.2}s {w}x{h} → 换档后 {:.2}s {}x{}",
+            p.played, p.frame_w, p.frame_h
+        );
 
-        assert_eq!((p.frame_w, p.frame_h), (exp_w, exp_h), "360p 应按源比例出 {exp_w}×{exp_h}");
-        assert!((p.played - before).abs() < 0.05, "换档后位置跳了：{before:.2} → {:.2}", p.played);
+        assert_eq!(
+            (p.frame_w, p.frame_h),
+            (exp_w, exp_h),
+            "360p 应按源比例出 {exp_w}×{exp_h}"
+        );
+        assert!(
+            (p.played - before).abs() < 0.05,
+            "换档后位置跳了：{before:.2} → {:.2}",
+            p.played
+        );
 
         // 换档后还能继续出帧
         let t = Instant::now();
         let mut got = 0;
         while t.elapsed() < Duration::from_secs(6) && got < 5 {
-            if p.pump() { got += 1; } else { std::thread::sleep(Duration::from_millis(5)); }
+            if p.pump() {
+                got += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             p.poll_state();
         }
         assert!(got >= 5, "换档后没有画面：{got}");
@@ -1841,8 +2226,15 @@ mod tests {
         let off = off.expect("在写的文件应跳到尾部");
         // 只看相对关系：起播点必须落在后半段、且贴着尾部 2 秒内。
         // 不再写 `off > 60.0` —— 那等于要求素材必须长于 62 秒，是把素材规格写进了断言。
-        assert!(off > dur * 0.5, "不该从第 0 秒附近开始，实测 {off:.1} / 总长 {dur:.1}");
-        assert!((off - (dur - 2.0)).abs() < 1.5, "起播 {off:.1} 应接近 {:.1}", dur - 2.0);
+        assert!(
+            off > dur * 0.5,
+            "不该从第 0 秒附近开始，实测 {off:.1} / 总长 {dur:.1}"
+        );
+        assert!(
+            (off - (dur - 2.0)).abs() < 1.5,
+            "起播 {off:.1} 应接近 {:.1}",
+            dur - 2.0
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -1863,24 +2255,42 @@ mod tests {
         cut_copy(&ff, &b_src, &b, 12);
 
         let mut p = Player::start_with(
-            ff, root.clone(), vec!["1743783069".to_string()], "拖动".to_string(), Some(a), Quality::P720,
+            ff,
+            root.clone(),
+            vec!["1743783069".to_string()],
+            "拖动".to_string(),
+            Some(a),
+            Quality::P720,
         );
         assert_eq!(p.state, State::Playing, "起播失败：{:?}", p.error);
-        println!("第 1 个切片时长={:.1}s 尺寸={}x{}", p.dur, p.frame_w, p.frame_h);
+        println!(
+            "第 1 个切片时长={:.1}s 尺寸={}x{}",
+            p.dur, p.frame_w, p.frame_h
+        );
 
         // 播 2 秒后拖到 8 秒
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(8) && p.played < 2.0 {
-            if !p.pump() { std::thread::sleep(Duration::from_millis(5)); }
+            if !p.pump() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             p.poll_state();
         }
         p.seek(8.0);
-        assert!((p.played - 8.0).abs() < 0.05, "拖动后位置应为 8 秒，实测 {:.2}", p.played);
+        assert!(
+            (p.played - 8.0).abs() < 0.05,
+            "拖动后位置应为 8 秒，实测 {:.2}",
+            p.played
+        );
 
         let t1 = Instant::now();
         let mut got = 0;
         while t1.elapsed() < Duration::from_secs(8) && got < 5 {
-            if p.pump() { got += 1; } else { std::thread::sleep(Duration::from_millis(5)); }
+            if p.pump() {
+                got += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             p.poll_state();
         }
         assert!(got >= 5, "拖动后没有画面：{got}");
@@ -1889,15 +2299,29 @@ mod tests {
         p.jump_to_live();
         println!(
             "回到最新后：第 {}/{} 个文件 位置={:.2}s 时长={:.1}s 尺寸={}x{}",
-            p.idx + 1, p.files.len(), p.played, p.dur, p.frame_w, p.frame_h
+            p.idx + 1,
+            p.files.len(),
+            p.played,
+            p.dur,
+            p.frame_w,
+            p.frame_h
         );
         assert_eq!(p.idx, 1, "应该切到最后一个切片");
-        assert!(p.played > p.dur - 4.0, "应贴到尾部，位置 {:.2} 总长 {:.1}", p.played, p.dur);
+        assert!(
+            p.played > p.dur - 4.0,
+            "应贴到尾部，位置 {:.2} 总长 {:.1}",
+            p.played,
+            p.dur
+        );
 
         let t2 = Instant::now();
         let mut got2 = 0;
         while t2.elapsed() < Duration::from_secs(8) && got2 < 5 {
-            if p.pump() { got2 += 1; } else { std::thread::sleep(Duration::from_millis(5)); }
+            if p.pump() {
+                got2 += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             p.poll_state();
         }
         assert!(got2 >= 5, "回到最新后没有画面：{got2}");
@@ -1918,13 +2342,31 @@ mod tests {
             .args(["-f", "lavfi", "-i"])
             .arg(format!("sine=frequency=440:duration={secs}"))
             .args(["-vf", &format!("hue=h={hue}")])
-            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-pix_fmt", "yuv420p",
-                   "-c:a", "aac", "-b:a", "96k", "-shortest", "-y"])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "60",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-shortest",
+                "-y",
+            ])
             .arg(out)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        assert!(st.map(|s| s.success()).unwrap_or(false), "生成测试片段失败：{}", out.display());
+        assert!(
+            st.map(|s| s.success()).unwrap_or(false),
+            "生成测试片段失败：{}",
+            out.display()
+        );
     }
 
     /// 画布中间一行非黑像素的宽度，用来判断画面是补边还是铺满
@@ -1935,7 +2377,9 @@ mod tests {
         for x in 0..w {
             let i = (y * w + x) * 4;
             if buf[i] > 20 || buf[i + 1] > 20 || buf[i + 2] > 20 {
-                if left.is_none() { left = Some(x); }
+                if left.is_none() {
+                    left = Some(x);
+                }
                 right = x;
             }
         }
@@ -1946,7 +2390,9 @@ mod tests {
     fn pad_to_640(buf: &[u8], sw: usize, sh: usize) -> Vec<u8> {
         let (dw, dh) = (640usize, 360usize);
         let mut out = vec![0u8; dw * dh * 4];
-        if sw == 0 || sh == 0 || buf.len() < sw * sh * 4 { return out; }
+        if sw == 0 || sh == 0 || buf.len() < sw * sh * 4 {
+            return out;
+        }
         let s = (dw as f32 / sw as f32).min(dh as f32 / sh as f32);
         let tw = ((sw as f32 * s) as usize).max(1);
         let th = ((sh as f32 * s) as usize).max(1);
@@ -1967,7 +2413,8 @@ mod tests {
     /// 长度按 4 秒一段，比真实的 39 分钟更容易暴露切换问题。
     #[test]
     #[ignore = "真实解码：需要 RS_TEST_FFMPEG"]
-    fn switching_clips_keeps_frames_flowing() {        let ff = ffmpeg_path_required();
+    fn switching_clips_keeps_frames_flowing() {
+        let ff = ffmpeg_path_required();
         let root = std::env::temp_dir().join("rs_player_switch_test");
         let _ = std::fs::remove_dir_all(&root);
         let room_dir = root.join("测试主播-1743783069");
@@ -1979,7 +2426,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100)); // 让 mtime 明确分先后
         make_clip(&ff, &b, 4, 120);
 
-        let mut p = Player::start(ff, root.clone(), vec!["1743783069".to_string()], "测试".to_string(), Some(a));
+        let mut p = Player::start(
+            ff,
+            root.clone(),
+            vec!["1743783069".to_string()],
+            "测试".to_string(),
+            Some(a),
+        );
         assert_eq!(p.files.len(), 2, "应该扫到两个切片");
         assert_eq!(p.state, State::Playing, "起播失败：{:?}", p.error);
 
@@ -1995,8 +2448,12 @@ mod tests {
                 let now = Instant::now();
                 let gap = now.duration_since(last);
                 if frames > 0 {
-                    if gap > max_gap { max_gap = gap; }
-                    if p.idx == 1 && switch_gap.is_zero() { switch_gap = gap; }
+                    if gap > max_gap {
+                        max_gap = gap;
+                    }
+                    if p.idx == 1 && switch_gap.is_zero() {
+                        switch_gap = gap;
+                    }
                 }
                 last = now;
                 frames += 1;
@@ -2015,11 +2472,20 @@ mod tests {
         // 阈值按「素材时长 × 帧率」推导（每段 4 秒、30fps，两段共 240 帧），
         // 只要求拿到 40%，避免低配机偶发红；不再写死 100/240 这种凭印象的数字。
         let expect = 8.0 * 30.0;
-        println!("期望帧数≈{expect:.0}（2×4 秒 × 30fps），要求 ≥{:.0}", expect * 0.4);
+        println!(
+            "期望帧数≈{expect:.0}（2×4 秒 × 30fps），要求 ≥{:.0}",
+            expect * 0.4
+        );
 
         assert!(p.idx == 1, "没有自动切到第二个切片，停在 idx={}", p.idx);
-        assert!(frames as f64 >= expect * 0.4, "帧数太少：{frames}（期望≈{expect:.0}）");
-        assert!(max_gap < Duration::from_millis(1200), "切换处出现长空档：{max_gap:?}");
+        assert!(
+            frames as f64 >= expect * 0.4,
+            "帧数太少：{frames}（期望≈{expect:.0}）"
+        );
+        assert!(
+            max_gap < Duration::from_millis(1200),
+            "切换处出现长空档：{max_gap:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2039,12 +2505,17 @@ mod tests {
 
         let a = room_dir.join("测试主播_261205-020000_a.flv");
         let b = room_dir.join("测试主播_261205-020030_b.flv");
-        make_clip_sized(&ff, &a, 4, wa, ha, 0);        // 单人竖屏
+        make_clip_sized(&ff, &a, 4, wa, ha, 0); // 单人竖屏
         std::thread::sleep(Duration::from_millis(1100));
-        make_clip_sized(&ff, &b, 4, wb, hb, 120);      // PK 双人横屏
+        make_clip_sized(&ff, &b, 4, wb, hb, 120); // PK 双人横屏
 
         let mut p = Player::start_with(
-            ff, root.clone(), vec!["1743783069".to_string()], "PK测试".to_string(), Some(a), Quality::Source,
+            ff,
+            root.clone(),
+            vec!["1743783069".to_string()],
+            "PK测试".to_string(),
+            Some(a),
+            Quality::Source,
         );
         assert_eq!(p.files.len(), 2, "应该扫到两个切片");
         assert_eq!(p.state, State::Playing, "起播失败：{:?}", p.error);
@@ -2064,17 +2535,27 @@ mod tests {
             if p.pump() {
                 let now = Instant::now();
                 let gap = now.duration_since(last);
-                if frames > 0 && gap > max_gap { max_gap = gap; }
+                if frames > 0 && gap > max_gap {
+                    max_gap = gap;
+                }
                 last = now;
                 frames += 1;
                 let idx = p.idx;
                 let (fw, fh) = (p.frame_w, p.frame_h);
                 if let Some(buf) = p.pending.take() {
-                    if buf.len() != fw * fh * 4 { bad_len += 1; }
+                    if buf.len() != fw * fh * 4 {
+                        bad_len += 1;
+                    }
                     if p.played > 1.0 {
                         let (l, r) = span_mid_row(&buf, fw, fh);
-                        if idx == 0 && span_a == 0 { span_a = r.saturating_sub(l); size_a = (fw, fh); }
-                        if idx == 1 && span_b == 0 { span_b = r.saturating_sub(l); size_b = (fw, fh); }
+                        if idx == 0 && span_a == 0 {
+                            span_a = r.saturating_sub(l);
+                            size_a = (fw, fh);
+                        }
+                        if idx == 1 && span_b == 0 {
+                            span_b = r.saturating_sub(l);
+                            size_b = (fw, fh);
+                        }
                     }
                 }
             } else {
@@ -2092,15 +2573,35 @@ mod tests {
 
         assert_eq!(bad_len, 0, "出现长度和当前尺寸不匹配的帧");
         assert_eq!(p.idx, 1, "没有切到 PK 之后的切片");
-        assert!(max_gap < Duration::from_millis(1200), "切换处空档过大：{max_gap:?}");
+        assert!(
+            max_gap < Duration::from_millis(1200),
+            "切换处空档过大：{max_gap:?}"
+        );
         // 画布必须等于「素材本身」的宽高（这里就是生成时用的那组尺寸）
-        assert_eq!(size_a, (wa as usize, ha as usize), "竖屏段画布应与源一致，实测 {size_a:?}");
-        assert_eq!(size_b, (wb as usize, hb as usize), "PK 段画布应与源一致，实测 {size_b:?}");
+        assert_eq!(
+            size_a,
+            (wa as usize, ha as usize),
+            "竖屏段画布应与源一致，实测 {size_a:?}"
+        );
+        assert_eq!(
+            size_b,
+            (wb as usize, hb as usize),
+            "PK 段画布应与源一致，实测 {size_b:?}"
+        );
         // 内容宽度不再是"是否铺满 16:9"的判据，只确认不是整行黑的
-        assert!(span_a as f32 > wa as f32 * 0.5, "竖屏内容宽异常，实测 {span_a}");
-        assert!(span_b as f32 > wb as f32 * 0.5, "PK 内容宽异常，实测 {span_b}");
+        assert!(
+            span_a as f32 > wa as f32 * 0.5,
+            "竖屏内容宽异常，实测 {span_a}"
+        );
+        assert!(
+            span_b as f32 > wb as f32 * 0.5,
+            "PK 内容宽异常，实测 {span_b}"
+        );
         let expect = 8.0 * 30.0;
-        assert!(frames as f64 >= expect * 0.4, "帧数太少：{frames}（期望≈{expect:.0}）");
+        assert!(
+            frames as f64 >= expect * 0.4,
+            "帧数太少：{frames}（期望≈{expect:.0}）"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2125,27 +2626,47 @@ mod tests {
         let t0 = Instant::now();
         let mut written = 0u64;
         loop {
-            let n = match s.read(&mut buf) { Ok(0) => break, Ok(n) => n, Err(_) => break };
-            if d.write_all(&buf[..n]).is_err() { break; }
+            let n = match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if d.write_all(&buf[..n]).is_err() {
+                break;
+            }
             let _ = d.flush();
             written += n as u64;
             let target = Duration::from_secs_f64(written as f64 / rate as f64);
             let el = t0.elapsed();
-            if target > el { std::thread::sleep(target - el); }
+            if target > el {
+                std::thread::sleep(target - el);
+            }
         }
     }
 
     /// 从真实录制文件里切一段，保持原分辨率/码率/GOP（-c copy，不重编码）
-    fn cut_copy(ff: &Path, src: &Path, out: &Path, secs: u32) {        let _ = std::fs::remove_file(out);
+    fn cut_copy(ff: &Path, src: &Path, out: &Path, secs: u32) {
+        let _ = std::fs::remove_file(out);
         let st = Command::new(ff)
-            .args(["-hide_banner", "-loglevel", "error", "-t", &secs.to_string()])
-            .arg("-i").arg(src)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-t",
+                &secs.to_string(),
+            ])
+            .arg("-i")
+            .arg(src)
             .args(["-c", "copy", "-y"])
             .arg(out)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        assert!(st.map(|s| s.success()).unwrap_or(false), "截取真实片段失败：{}", src.display());
+        assert!(
+            st.map(|s| s.success()).unwrap_or(false),
+            "截取真实片段失败：{}",
+            src.display()
+        );
     }
 
     /// 用录播文件走一遍真实解码路径的 PK 切换：竖屏 → PK 横屏。
@@ -2172,7 +2693,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         cut_copy(&ff, &b_src, &b, 12);
 
-        let mut p = Player::start(ff, root.clone(), vec!["1743783069".to_string()], "真实切换".to_string(), Some(a));
+        let mut p = Player::start(
+            ff,
+            root.clone(),
+            vec!["1743783069".to_string()],
+            "真实切换".to_string(),
+            Some(a),
+        );
         assert_eq!(p.files.len(), 2, "应该扫到两个真实切片");
         assert_eq!(p.state, State::Playing, "起播失败：{:?}", p.error);
 
@@ -2193,19 +2720,31 @@ mod tests {
                 let now = Instant::now();
                 let gap = now.duration_since(last);
                 if frames > 0 {
-                    if gap > max_gap { max_gap = gap; }
-                    if p.idx == 1 && gap_at_switch.is_zero() { gap_at_switch = gap; }
+                    if gap > max_gap {
+                        max_gap = gap;
+                    }
+                    if p.idx == 1 && gap_at_switch.is_zero() {
+                        gap_at_switch = gap;
+                    }
                 }
                 last = now;
                 frames += 1;
                 let idx = p.idx;
                 let (fw, fh) = (p.frame_w, p.frame_h);
                 if let Some(buf) = p.pending.take() {
-                    if buf.len() != fw * fh * 4 { bad_len += 1; }
+                    if buf.len() != fw * fh * 4 {
+                        bad_len += 1;
+                    }
                     if p.played > 2.0 {
                         let (l, r) = span_mid_row(&buf, fw, fh);
-                        if idx == 0 && span_a == 0 { span_a = r.saturating_sub(l); size_a = (fw, fh); }
-                        if idx == 1 && span_b == 0 { span_b = r.saturating_sub(l); size_b = (fw, fh); }
+                        if idx == 0 && span_a == 0 {
+                            span_a = r.saturating_sub(l);
+                            size_a = (fw, fh);
+                        }
+                        if idx == 1 && span_b == 0 {
+                            span_b = r.saturating_sub(l);
+                            size_b = (fw, fh);
+                        }
                     }
                 }
             } else {
@@ -2223,15 +2762,35 @@ mod tests {
 
         assert_eq!(bad_len, 0, "出现长度和当前尺寸不匹配的帧");
         assert_eq!(p.idx, 1, "没有切到第二个切片");
-        assert!(max_gap < Duration::from_millis(1200), "切换处空档过大：{max_gap:?}");
+        assert!(
+            max_gap < Duration::from_millis(1200),
+            "切换处空档过大：{max_gap:?}"
+        );
         // 画布必须等于各段素材自己的宽高
-        assert_eq!(size_a, (wa, ha), "首段画布应与源 {wa}×{ha} 一致，实测 {size_a:?}");
-        assert_eq!(size_b, (wb, hb), "次段画布应与源 {wb}×{hb} 一致，实测 {size_b:?}");
+        assert_eq!(
+            size_a,
+            (wa, ha),
+            "首段画布应与源 {wa}×{ha} 一致，实测 {size_a:?}"
+        );
+        assert_eq!(
+            size_b,
+            (wb, hb),
+            "次段画布应与源 {wb}×{hb} 一致，实测 {size_b:?}"
+        );
         // 内容宽度按「自己宽度的比例」判，不再比较两段谁更宽（那是素材属性，不是播放器行为）
-        assert!(span_a as f32 > wa as f32 * 0.4, "首段几乎全是黑的：{span_a}");
-        assert!(span_b as f32 > wb as f32 * 0.4, "次段几乎全是黑的：{span_b}");
+        assert!(
+            span_a as f32 > wa as f32 * 0.4,
+            "首段几乎全是黑的：{span_a}"
+        );
+        assert!(
+            span_b as f32 > wb as f32 * 0.4,
+            "次段几乎全是黑的：{span_b}"
+        );
         let expect = 24.0 * 30.0;
-        assert!(frames as f64 >= expect * 0.4, "帧数太少：{frames}（期望≈{expect:.0}）");
+        assert!(
+            frames as f64 >= expect * 0.4,
+            "帧数太少：{frames}（期望≈{expect:.0}）"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2272,7 +2831,12 @@ mod tests {
         let head = 1_000_000u64;
         write_head(&src_a, &a, head);
         let mut p = Player::start_with(
-            ff, root.clone(), vec!["1743783069".to_string()], "边录边播".to_string(), Some(a.clone()), Quality::P720,
+            ff,
+            root.clone(),
+            vec!["1743783069".to_string()],
+            "边录边播".to_string(),
+            Some(a.clone()),
+            Quality::P720,
         );
         assert_eq!(p.state, State::Playing, "起播失败：{:?}", p.error);
 
@@ -2296,14 +2860,20 @@ mod tests {
                 let now = Instant::now();
                 let gap = now.duration_since(last);
                 if frames > 0 {
-                    if gap > max_gap { max_gap = gap; }
-                    if gap > Duration::from_millis(800) { waits += 1; }
+                    if gap > max_gap {
+                        max_gap = gap;
+                    }
+                    if gap > Duration::from_millis(800) {
+                        waits += 1;
+                    }
                 }
                 last = now;
                 frames += 1;
                 let (fw, fh) = (p.frame_w, p.frame_h);
                 if let Some(buf) = p.pending.take() {
-                    if buf.len() != fw * fh * 4 { bad_len += 1; }
+                    if buf.len() != fw * fh * 4 {
+                        bad_len += 1;
+                    }
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(5));
@@ -2316,14 +2886,19 @@ mod tests {
 
         println!(
             "帧数={frames} 最大间隔={:?} 超过800ms的停顿={waits}次 异常帧={bad_len} 切到文件={} 结束={:?}",
-            max_gap, p.idx + 1, p.state
+            max_gap,
+            p.idx + 1,
+            p.state
         );
 
         assert_eq!(bad_len, 0, "出现长度和当前尺寸不匹配的帧");
         assert_eq!(p.idx, 1, "没有切到 PK 之后的切片");
         // 24 秒素材 × 30fps ≈ 720 帧；边录边播会丢一部分，只要求 40%
         let expect = 24.0 * 30.0;
-        assert!(frames as f64 >= expect * 0.4, "帧数太少：{frames}（期望≈{expect:.0}），边录边播丢内容过多");
+        assert!(
+            frames as f64 >= expect * 0.4,
+            "帧数太少：{frames}（期望≈{expect:.0}），边录边播丢内容过多"
+        );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&src_root);
     }
@@ -2340,7 +2915,9 @@ mod tests {
             std::env::var("RS_TEST_DEMO_OUT")
                 .unwrap_or_else(|_| "E:\\AI-models\\_raw_rel13\\播放切换演示.mp4".to_string()),
         );
-        if let Some(dir) = out.parent() { let _ = std::fs::create_dir_all(dir); }
+        if let Some(dir) = out.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let _ = std::fs::remove_file(&out);
 
         let root = std::env::temp_dir().join("rs_player_demo");
@@ -2356,10 +2933,28 @@ mod tests {
         // 编码器直接吃播放器的帧
         let mut enc = Command::new(&ff)
             .args([
-                "-hide_banner", "-loglevel", "error",
-                "-f", "rawvideo", "-pix_fmt", "rgba",
-                "-s", "640x360", "-r", "15", "-i", "-",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                "640x360",
+                "-r",
+                "15",
+                "-i",
+                "-",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
             ])
             .arg(&out)
             .stdin(Stdio::piped())
@@ -2370,7 +2965,12 @@ mod tests {
         let mut sink = enc.stdin.take().unwrap();
 
         let mut p = Player::start_with(
-            ff, root.clone(), vec!["1743783069".to_string()], "演示".to_string(), Some(a), Quality::P360,
+            ff,
+            root.clone(),
+            vec!["1743783069".to_string()],
+            "演示".to_string(),
+            Some(a),
+            Quality::P360,
         );
         assert_eq!(p.state, State::Playing, "起播失败：{:?}", p.error);
 
@@ -2384,29 +2984,55 @@ mod tests {
             while let Ok(buf) = p.rx.try_recv() {
                 // 切换瞬间 rx 里可能还有上一段的帧，尺寸按实际长度认
                 let cur = (p.frame_w, p.frame_h);
-                let size = if buf.len() == cur.0 * cur.1 * 4 { cur } else { last_size };
-                if buf.len() != size.0 * size.1 * 4 { continue; }
+                let size = if buf.len() == cur.0 * cur.1 * 4 {
+                    cur
+                } else {
+                    last_size
+                };
+                if buf.len() != size.0 * size.1 * 4 {
+                    continue;
+                }
                 last_size = size;
                 // 演示片的编码器只吃固定 640×360，等比缩放进黑底
-                let frame = if size == (640, 360) { buf } else { pad_to_640(&buf, size.0, size.1) };
+                let frame = if size == (640, 360) {
+                    buf
+                } else {
+                    pad_to_640(&buf, size.0, size.1)
+                };
                 sink.write_all(&frame).unwrap();
                 written += 1;
                 any = true;
                 let now = Instant::now();
                 if written % 30 == 1 {
-                    println!("t={:>5.2}s 第{}个文件 状态={:?}", began.elapsed().as_secs_f32(), p.idx + 1, p.state);
+                    println!(
+                        "t={:>5.2}s 第{}个文件 状态={:?}",
+                        began.elapsed().as_secs_f32(),
+                        p.idx + 1,
+                        p.state
+                    );
                 }
                 last = now;
             }
-            if !any { std::thread::sleep(Duration::from_millis(3)); }
-            if p.state == State::Waiting && last.elapsed() > Duration::from_millis(1200) { break; }
+            if !any {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            if p.state == State::Waiting && last.elapsed() > Duration::from_millis(1200) {
+                break;
+            }
         }
         drop(sink);
         let st = enc.wait().unwrap();
-        println!("写入帧数={written} 编码器退出={:?} 输出={}", st, out.display());
+        println!(
+            "写入帧数={written} 编码器退出={:?} 输出={}",
+            st,
+            out.display()
+        );
         assert!(st.success(), "编码失败");
         // 2×8 秒、30fps ≈ 480 帧，只要求 40%
-        assert!(written as f64 >= 16.0 * 30.0 * 0.4, "录制帧数太少：{written}");
+        assert!(
+            written as f64 >= 16.0 * 30.0 * 0.4,
+            "录制帧数太少：{written}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2421,7 +3047,10 @@ mod tests {
 
         // 浮层收起：贴底 10px
         let resting = fixed_danmaku_y(rect, 0.0, top, line_h, 4, 0);
-        assert!((resting - (rect.bottom() - 10.0)).abs() < 0.01, "贴底位置不对：{resting}");
+        assert!(
+            (resting - (rect.bottom() - 10.0)).abs() < 0.01,
+            "贴底位置不对：{resting}"
+        );
 
         // 浮层弹出 66px：整条上移同样的高度，不能还留在浮层底下
         let lifted = fixed_danmaku_y(rect, 66.0, top, line_h, 4, 0);
@@ -2432,11 +3061,17 @@ mod tests {
 
         // 第二条（更老的那条）往上顶一行，不能和最新那条重合
         let older = fixed_danmaku_y(rect, 66.0, top, line_h, 4, 1);
-        assert!(older <= lifted - line_h * 0.9, "旧弹幕没上移：新 {lifted} / 旧 {older}");
+        assert!(
+            older <= lifted - line_h * 0.9,
+            "旧弹幕没上移：新 {lifted} / 旧 {older}"
+        );
 
         // 挤太多条时兜在画面里，不许画到画外
         let many = fixed_danmaku_y(rect, 66.0, top, line_h, 4, 999);
-        assert!(many >= rect.top() + line_h - 0.01, "堆过头跑到画面外：{many}");
+        assert!(
+            many >= rect.top() + line_h - 0.01,
+            "堆过头跑到画面外：{many}"
+        );
 
         // 顶部固定（mode 5）：第一行留给它，也是越老越往下
         let t0 = fixed_danmaku_y(rect, 66.0, top, line_h, 5, 0);
@@ -2472,6 +3107,7 @@ mod tests {
             files: vec![video],
             idx: 0,
             proc: None,
+            rust: None,
             rx,
             tx,
             tex: None,
@@ -2517,7 +3153,10 @@ mod tests {
         for _ in 0..30 {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                events: vec![egui::Event::PointerMoved(egui::pos2(size.x * 0.5, size.y - 20.0))],
+                events: vec![egui::Event::PointerMoved(egui::pos2(
+                    size.x * 0.5,
+                    size.y - 20.0,
+                ))],
                 ..Default::default()
             };
             let out = ctx.run(input, |ctx| {
@@ -2532,7 +3171,10 @@ mod tests {
             .filter(|(t, _)| t.starts_with("底部弹幕"))
             .map(|(_, y)| *y)
             .collect();
-        assert!(!bottoms.is_empty(), "底部弹幕一条都没画出来，绘制分支没跑到");
+        assert!(
+            !bottoms.is_empty(),
+            "底部弹幕一条都没画出来，绘制分支没跑到"
+        );
         let limit = size.y - bar_h - 10.0 + 1.0;
         for y in &bottoms {
             assert!(

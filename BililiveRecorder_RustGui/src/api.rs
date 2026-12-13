@@ -157,7 +157,11 @@ impl ApiClient {
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
-        Self { base, auth_header, client }
+        Self {
+            base,
+            auth_header,
+            client,
+        }
     }
 
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::blocking::RequestBuilder {
@@ -170,61 +174,120 @@ impl ApiClient {
     }
 
     pub fn get_rooms(&self) -> Result<Vec<Room>, String> {
-        let resp = self.req(reqwest::Method::GET, "/api/room").send().map_err(|e| e.to_string())?;
-        if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())); }
+        let resp = self
+            .req(reqwest::Method::GET, "/api/room")
+            .send()
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
         resp.json::<Vec<Room>>().map_err(|e| e.to_string())
     }
 
     /// 录制核心的录播文件工作目录（核心实际使用的，可能与 GUI 本地推断不同）
     pub fn get_workdir(&self) -> Result<String, String> {
-        let resp = self.req(reqwest::Method::GET, "/api/misc/workDirectory").send().map_err(|e| e.to_string())?;
-        if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())); }
-        resp.text().map(|s| s.trim_matches('"').trim().to_string()).map_err(|e| e.to_string())
+        let resp = self
+            .req(reqwest::Method::GET, "/api/misc/workDirectory")
+            .send()
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        resp.text()
+            .map(|s| s.trim_matches('"').trim().to_string())
+            .map_err(|e| e.to_string())
     }
 
     pub fn add_room(&self, room_id: i64, auto_record: bool) -> Result<(), String> {
         // 核心用的是 System.Text.Json 的 camelCase，写成 room_id 会直接 400
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
-        struct Body { room_id: i64, auto_record: bool }
-        let resp = self.req(reqwest::Method::POST, "/api/room")
-            .json(&Body { room_id, auto_record })
-            .send().map_err(|e| e.to_string())?;
-        if resp.status().is_success() { Ok(()) } else { Err(format!("HTTP {}", resp.status())) }
+        struct Body {
+            room_id: i64,
+            auto_record: bool,
+        }
+        let resp = self
+            .req(reqwest::Method::POST, "/api/room")
+            .json(&Body {
+                room_id,
+                auto_record,
+            })
+            .send()
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", resp.status()))
+        }
     }
 
     fn action(&self, key: &str, action: &str) -> Result<(), String> {
         let path = format!("/api/room/{}/{}", key, action);
-        let resp = self.req(reqwest::Method::POST, &path).send().map_err(|e| e.to_string())?;
-        if resp.status().is_success() { Ok(()) } else { Err(format!("HTTP {}", resp.status())) }
+        let resp = self
+            .req(reqwest::Method::POST, &path)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", resp.status()))
+        }
     }
 
-    pub fn start(&self, key: &str) -> Result<(), String> { self.action(key, "start") }
-    pub fn stop(&self, key: &str) -> Result<(), String> { self.action(key, "stop") }
-    pub fn split(&self, key: &str) -> Result<(), String> { self.action(key, "split") }
-    pub fn refresh(&self, key: &str) -> Result<(), String> { self.action(key, "refresh") }
+    pub fn start(&self, key: &str) -> Result<(), String> {
+        self.action(key, "start")
+    }
+    pub fn stop(&self, key: &str) -> Result<(), String> {
+        self.action(key, "stop")
+    }
+    pub fn split(&self, key: &str) -> Result<(), String> {
+        self.action(key, "split")
+    }
+    pub fn refresh(&self, key: &str) -> Result<(), String> {
+        self.action(key, "refresh")
+    }
     pub fn delete(&self, key: &str) -> Result<(), String> {
         let path = format!("/api/room/{}", key);
-        let resp = self.req(reqwest::Method::DELETE, &path).send().map_err(|e| e.to_string())?;
-        if resp.status().is_success() { Ok(()) } else { Err(format!("HTTP {}", resp.status())) }
+        let resp = self
+            .req(reqwest::Method::DELETE, &path)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", resp.status()))
+        }
     }
 
     pub fn fetch_logs(&self) -> Result<Vec<LogEntry>, String> {
-        let resp = self.req(reqwest::Method::GET, "/api/log/fetch").send().map_err(|e| e.to_string())?;
-        if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())); }
+        let resp = self
+            .req(reqwest::Method::GET, "/api/log/fetch")
+            .send()
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
         let text = resp.text().map_err(|e| e.to_string())?;
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         if text.trim_start().starts_with('[') {
             return serde_json::from_str(&text).map_err(|e| e.to_string());
         }
-        Ok(lines.into_iter().map(|l| LogEntry {
-            timestamp: String::new(), level: String::new(), message: l.to_string(), room_id: None,
-        }).collect())
+        Ok(lines
+            .into_iter()
+            .map(|l| LogEntry {
+                timestamp: String::new(),
+                level: String::new(),
+                message: l.to_string(),
+                room_id: None,
+            })
+            .collect())
     }
 
     pub fn health(&self) -> bool {
-        self.req(reqwest::Method::GET, "/api/version").send()
-            .map(|r| r.status().is_success()).unwrap_or(false)
+        self.req(reqwest::Method::GET, "/api/version")
+            .send()
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
     }
 }
 
@@ -237,17 +300,29 @@ pub struct TemplateCheck {
 
 impl ApiClient {
     pub fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
-        let resp = self.req(reqwest::Method::GET, path).send().map_err(|e| e.to_string())?;
-        if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())); }
+        let resp = self
+            .req(reqwest::Method::GET, path)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
         resp.json::<serde_json::Value>().map_err(|e| e.to_string())
     }
 
-    pub fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let resp = self.req(reqwest::Method::POST, path)
+    pub fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let resp = self
+            .req(reqwest::Method::POST, path)
             .json(body)
             .send()
             .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())); }
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
         if resp.content_length().unwrap_or(0) == 0 {
             return Ok(serde_json::Value::Null);
         }
@@ -262,13 +337,18 @@ impl ApiClient {
         self.get_json(&format!("/api/room/{room_id}/config"))
     }
 
-    pub fn set_room_config(&self, room_id: i64, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    pub fn set_room_config(
+        &self,
+        room_id: i64,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         self.post_json(&format!("/api/room/{room_id}/config"), body)
     }
 
     /// 只改自动录制开关
     pub fn set_auto_record(&self, room_id: i64, on: bool) -> Result<(), String> {
-        self.set_room_config(room_id, &serde_json::json!({ "autoRecord": on })).map(|_| ())
+        self.set_room_config(room_id, &serde_json::json!({ "autoRecord": on }))
+            .map(|_| ())
     }
 
     pub fn get_default_config(&self) -> Result<serde_json::Value, String> {
@@ -335,6 +415,10 @@ mod tests {
         }"#;
         let io: IoStats = serde_json::from_str(json).unwrap();
         assert!((io.network_mbps - 4.355).abs() < 0.01);
-        assert!((io.disk_mbps - 391.21).abs() < 0.01, "disk_mbps={}", io.disk_mbps);
+        assert!(
+            (io.disk_mbps - 391.21).abs() < 0.01,
+            "disk_mbps={}",
+            io.disk_mbps
+        );
     }
 }

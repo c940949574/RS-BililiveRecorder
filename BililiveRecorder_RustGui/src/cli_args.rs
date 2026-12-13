@@ -68,7 +68,9 @@ pub fn parse(args: &[String]) -> Command {
         };
     }
     if has(args, "--dump-settings") {
-        return Command::DumpSettings { api: value_after(args, "--api") };
+        return Command::DumpSettings {
+            api: value_after(args, "--api"),
+        };
     }
     if has(args, "--probe-room") {
         return match number_after(args, "--probe-room") {
@@ -87,17 +89,25 @@ pub fn parse(args: &[String]) -> Command {
     }
     if has(args, "--dump-room") {
         return match number_after(args, "--dump-room") {
-            Some(id) => Command::DumpRoom { room_id: id, api: value_after(args, "--api") },
+            Some(id) => Command::DumpRoom {
+                room_id: id,
+                api: value_after(args, "--api"),
+            },
             None => Command::Bad("用法：--dump-room <房间号> [--api <地址>]"),
         };
     }
     if has(args, "--add-room") {
         return match number_after(args, "--add-room") {
-            Some(id) => Command::AddRoom { room_id: id, api: value_after(args, "--api") },
+            Some(id) => Command::AddRoom {
+                room_id: id,
+                api: value_after(args, "--api"),
+            },
             None => Command::Bad("用法：--add-room <房间号> [--api <地址>]"),
         };
     }
-    Command::Run { minimized: has(args, "--minimized") }
+    Command::Run {
+        minimized: has(args, "--minimized"),
+    }
 }
 
 #[cfg(test)]
@@ -119,9 +129,15 @@ mod tests {
     #[test]
     fn no_args_means_run_windowed() {
         assert_eq!(parse(&args(&[])), Command::Run { minimized: false });
-        assert_eq!(parse(&args(&["--minimized"])), Command::Run { minimized: true });
+        assert_eq!(
+            parse(&args(&["--minimized"])),
+            Command::Run { minimized: true }
+        );
         // 不认识的参数忽略，照旧开界面
-        assert_eq!(parse(&args(&["--whatever"])), Command::Run { minimized: false });
+        assert_eq!(
+            parse(&args(&["--whatever"])),
+            Command::Run { minimized: false }
+        );
     }
 
     #[test]
@@ -130,13 +146,22 @@ mod tests {
             parse(&args(&["--import-config", r"D:\old\config.json"])),
             Command::ImportConfig(PathBuf::from(r"D:\old\config.json"))
         );
-        assert!(matches!(parse(&args(&["--import-config"])), Command::Bad(_)));
+        assert!(matches!(
+            parse(&args(&["--import-config"])),
+            Command::Bad(_)
+        ));
     }
 
     #[test]
     fn room_commands_take_numbers_and_optional_api() {
-        assert_eq!(parse(&args(&["--probe-room", "12345"])), Command::ProbeRoom(12345));
-        assert!(matches!(parse(&args(&["--probe-room", "abc"])), Command::Bad(_)));
+        assert_eq!(
+            parse(&args(&["--probe-room", "12345"])),
+            Command::ProbeRoom(12345)
+        );
+        assert!(matches!(
+            parse(&args(&["--probe-room", "abc"])),
+            Command::Bad(_)
+        ));
         assert!(matches!(parse(&args(&["--probe-room"])), Command::Bad(_)));
 
         assert_eq!(
@@ -144,16 +169,28 @@ mod tests {
             Command::DumpSettings { api: None }
         );
         assert_eq!(
-            parse(&args(&["--dump-settings", "--api", "http://localhost:2356"])),
-            Command::DumpSettings { api: Some("http://localhost:2356".into()) }
+            parse(&args(&[
+                "--dump-settings",
+                "--api",
+                "http://localhost:2356"
+            ])),
+            Command::DumpSettings {
+                api: Some("http://localhost:2356".into())
+            }
         );
         assert_eq!(
             parse(&args(&["--dump-room", "777", "--api", "http://x:1"])),
-            Command::DumpRoom { room_id: 777, api: Some("http://x:1".into()) }
+            Command::DumpRoom {
+                room_id: 777,
+                api: Some("http://x:1".into())
+            }
         );
         assert_eq!(
             parse(&args(&["--add-room", "888"])),
-            Command::AddRoom { room_id: 888, api: None }
+            Command::AddRoom {
+                room_id: 888,
+                api: None
+            }
         );
     }
 
@@ -161,11 +198,17 @@ mod tests {
     fn find_recording_accepts_dir() {
         assert_eq!(
             parse(&args(&["--find-recording", "42"])),
-            Command::FindRecording { room_id: 42, dir: None }
+            Command::FindRecording {
+                room_id: 42,
+                dir: None
+            }
         );
         assert_eq!(
             parse(&args(&["--find-recording", "42", "--dir", r"D:\录播姬"])),
-            Command::FindRecording { room_id: 42, dir: Some(PathBuf::from(r"D:\录播姬")) }
+            Command::FindRecording {
+                room_id: 42,
+                dir: Some(PathBuf::from(r"D:\录播姬"))
+            }
         );
     }
 

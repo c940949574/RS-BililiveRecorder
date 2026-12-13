@@ -3,7 +3,7 @@
 //! 从 main.rs 的 `main()` 里搬出来，`--dump-settings` / `--dump-room` 都落到这里。
 //! 打印的是原始文本，方便直接在 PowerShell 里看。
 
-use crate::{config, ApiClient, App, TEMPLATE_FIELD};
+use crate::{ApiClient, App, TEMPLATE_FIELD, config};
 use serde_json::Value;
 
 fn client_for(api: Option<String>) -> ApiClient {
@@ -11,8 +11,16 @@ fn client_for(api: Option<String>) -> ApiClient {
     if let Some(url) = api {
         cfg.base_url = url;
     }
-    let user = if cfg.username.is_empty() { None } else { Some(cfg.username.clone()) };
-    let pass = if cfg.password.is_empty() { None } else { Some(cfg.password.clone()) };
+    let user = if cfg.username.is_empty() {
+        None
+    } else {
+        Some(cfg.username.clone())
+    };
+    let pass = if cfg.password.is_empty() {
+        None
+    } else {
+        Some(cfg.password.clone())
+    };
     ApiClient::new(cfg.base_url.clone(), user, pass)
 }
 
@@ -30,8 +38,15 @@ pub fn dump_settings(api: Option<String>) {
     for field in config::FIELDS {
         let (enabled, value) = config::read_field(&global, field);
         let default = config::read_default(&defaults, field);
-        let shown = if enabled && !value.is_null() { value } else { default.clone() };
-        println!("{}\t覆盖={}\t值={}\t默认={}", field.key, enabled, shown, default);
+        let shown = if enabled && !value.is_null() {
+            value
+        } else {
+            default.clone()
+        };
+        println!(
+            "{}\t覆盖={}\t值={}\t默认={}",
+            field.key, enabled, shown, default
+        );
         items.push((field.key.to_string(), enabled, shown));
     }
     let patch = config::build_patch(&items);
@@ -68,15 +83,27 @@ pub fn dump_room(room_id: i64, api: Option<String>) {
     for field in config::room_fields() {
         let (enabled, value) = config::read_field(&room_cfg, field);
         let inherited = config::effective_global(&global, &defaults, field);
-        let shown = if enabled && !value.is_null() { value } else { inherited.clone() };
-        println!("{}\t覆盖={}\t值={}\t全局={}", field.key, enabled, shown, inherited);
+        let shown = if enabled && !value.is_null() {
+            value
+        } else {
+            inherited.clone()
+        };
+        println!(
+            "{}\t覆盖={}\t值={}\t全局={}",
+            field.key, enabled, shown, inherited
+        );
         items.push((field.key.to_string(), enabled, shown));
     }
     let mut body = config::build_patch(&items);
     if let Value::Object(map) = &mut body {
         map.insert(
             "autoRecord".to_string(),
-            Value::Bool(room_cfg.get("autoRecord").and_then(Value::as_bool).unwrap_or(true)),
+            Value::Bool(
+                room_cfg
+                    .get("autoRecord")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            ),
         );
     }
     println!("PATCH={body}");

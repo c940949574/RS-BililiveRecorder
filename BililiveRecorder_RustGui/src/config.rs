@@ -5,7 +5,7 @@
 //! - hasValue = true ：使用 value
 //! 界面上每个字段配一个「覆盖默认」勾选框，对应这个语义。
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -75,7 +75,12 @@ pub const FIELDS: &[Field] = &[
         default_key: "cuttingNumber",
         group: "录制",
         label: "分段阈值",
-        kind: Kind::UInt { min: 1, max: 100_000, step: 1, unit: "" },
+        kind: Kind::UInt {
+            min: 1,
+            max: 100_000,
+            step: 1,
+            unit: "",
+        },
         hint: "按时间分段时单位是分钟，按大小分段时单位是 MB",
     },
     Field {
@@ -188,9 +193,15 @@ pub const FIELDS: &[Field] = &[
         default_key: "recordDanmakuFlushInterval",
         group: "弹幕",
         label: "弹幕写盘间隔",
-        kind: Kind::UInt { min: 0, max: 600, step: 1, unit: "秒" },
+        kind: Kind::UInt {
+            min: 0,
+            max: 600,
+            step: 1,
+            unit: "秒",
+        },
         hint: "0 表示由核心自己决定",
-    },    Field {
+    },
+    Field {
         key: "optionalDanmakuTransport",
         default_key: "danmakuTransport",
         group: "弹幕",
@@ -279,7 +290,12 @@ pub const FIELDS: &[Field] = &[
         default_key: "timingCheckInterval",
         group: "时序（高级）",
         label: "开播检查间隔",
-        kind: Kind::UInt { min: 30, max: 3600, step: 10, unit: "秒" },
+        kind: Kind::UInt {
+            min: 30,
+            max: 3600,
+            step: 10,
+            unit: "秒",
+        },
         hint: "",
     },
     Field {
@@ -287,7 +303,12 @@ pub const FIELDS: &[Field] = &[
         default_key: "timingApiTimeout",
         group: "时序（高级）",
         label: "API 超时",
-        kind: Kind::UInt { min: 1000, max: 60_000, step: 500, unit: "毫秒" },
+        kind: Kind::UInt {
+            min: 1000,
+            max: 60_000,
+            step: 500,
+            unit: "毫秒",
+        },
         hint: "",
     },
     Field {
@@ -295,7 +316,12 @@ pub const FIELDS: &[Field] = &[
         default_key: "timingStreamRetry",
         group: "时序（高级）",
         label: "录制重试间隔",
-        kind: Kind::UInt { min: 1000, max: 60_000, step: 500, unit: "毫秒" },
+        kind: Kind::UInt {
+            min: 1000,
+            max: 60_000,
+            step: 500,
+            unit: "毫秒",
+        },
         hint: "",
     },
     Field {
@@ -303,7 +329,12 @@ pub const FIELDS: &[Field] = &[
         default_key: "timingStreamRetryNoQn",
         group: "时序（高级）",
         label: "无匹配画质重试",
-        kind: Kind::UInt { min: 10, max: 600, step: 10, unit: "秒" },
+        kind: Kind::UInt {
+            min: 10,
+            max: 600,
+            step: 10,
+            unit: "秒",
+        },
         hint: "没找到指定画质时多久再试",
     },
     Field {
@@ -311,7 +342,12 @@ pub const FIELDS: &[Field] = &[
         default_key: "timingStreamConnect",
         group: "时序（高级）",
         label: "连接超时",
-        kind: Kind::UInt { min: 1000, max: 60_000, step: 500, unit: "毫秒" },
+        kind: Kind::UInt {
+            min: 1000,
+            max: 60_000,
+            step: 500,
+            unit: "毫秒",
+        },
         hint: "",
     },
     Field {
@@ -319,7 +355,12 @@ pub const FIELDS: &[Field] = &[
         default_key: "timingDanmakuRetry",
         group: "时序（高级）",
         label: "弹幕重连间隔",
-        kind: Kind::UInt { min: 1000, max: 60_000, step: 500, unit: "毫秒" },
+        kind: Kind::UInt {
+            min: 1000,
+            max: 60_000,
+            step: 500,
+            unit: "毫秒",
+        },
         hint: "",
     },
     Field {
@@ -327,7 +368,12 @@ pub const FIELDS: &[Field] = &[
         default_key: "timingWatchdogTimeout",
         group: "时序（高级）",
         label: "接收数据超时",
-        kind: Kind::UInt { min: 1000, max: 60_000, step: 500, unit: "毫秒" },
+        kind: Kind::UInt {
+            min: 1000,
+            max: 60_000,
+            step: 500,
+            unit: "毫秒",
+        },
         hint: "超过这个时间没收到数据就判定断流",
     },
     // ---------- 脚本 ----------
@@ -363,17 +409,23 @@ pub const FIELDS: &[Field] = &[
 /// 以及全部 timing* 项，核心里都有对应读取点。**以后再补一个，就从这里删一条**。
 pub const UNSUPPORTED: &[(&str, &str)] = &[
     // 脚本：C# 核心内置 Jint 跑 JS，Rust 核心没有 JS 运行时
-    ("optionalUserScript", "Rust 核心没有 JS 运行时，脚本不会执行；请改用「录制后处理命令」"),
+    (
+        "optionalUserScript",
+        "Rust 核心没有 JS 运行时，脚本不会执行；请改用「录制后处理命令」",
+    ),
 ];
 
 /// 该字段在 Rust 核心下是否无效；返回原因
 pub fn unsupported_reason(key: &str) -> Option<&'static str> {
-    UNSUPPORTED.iter().find(|(k, _)| *k == key).map(|(_, why)| *why)
+    UNSUPPORTED
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, why)| *why)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{unsupported_reason, FIELDS, UNSUPPORTED};
+    use super::{FIELDS, UNSUPPORTED, unsupported_reason};
 
     /// 表里的键必须都是真字段，否则那行黄字永远不会出现（写错的死配置）
     #[test]
@@ -392,27 +444,27 @@ mod tests {
     fn implemented_keys_are_not_marked_unsupported() {
         // 每一条都能在 rs-rec-core 里找到读取点，注释里写了文件名
         let implemented = [
-            "optionalCuttingByTitle",                      // recorder: eff_bool("cuttingByTitle")
-            "optionalSaveStreamCover",                     // recorder: save_cover_file
-            "optionalRecordingQuality",                    // recorder: parse_allowed_qn
-            "optionalFlvProcessorSplitOnScriptTag",        // recorder: split_on_script_tag
+            "optionalCuttingByTitle",   // recorder: eff_bool("cuttingByTitle")
+            "optionalSaveStreamCover",  // recorder: save_cover_file
+            "optionalRecordingQuality", // recorder: parse_allowed_qn
+            "optionalFlvProcessorSplitOnScriptTag", // recorder: split_on_script_tag
             "optionalFlvProcessorDisableSplitOnH264AnnexB",
-            "optionalFlvWriteMetadata",                    // recorder: meta_info
-            "optionalTitleFilterPatterns",                 // recorder: 标题黑名单
-            "optionalRecordDanmakuRaw",                    // recorder: eff_overridden("recordDanmakuRaw")
-            "optionalDanmakuTransport",                    // recorder: eff_i64("danmakuTransport")
-            "optionalDanmakuAuthenticateWithStreamerUid",  // main: DmCfg.auth_with_streamer_uid
-            "optionalLiveApiHost",                         // main: bili::set_api_host
-            "optionalNetworkTransportUseSystemProxy",      // bili: use_system_proxy
-            "optionalNetworkTransportBindAddress",         // bili: str_opt("networkTransportBindAddress")
-            "optionalNetworkTransportAllowedAddressFamily",// main: address_family 快照
-            "optionalTimingCheckInterval",                 // recorder: check_interval
-            "optionalTimingApiTimeout",                    // bili: api_timeout
-            "optionalTimingStreamRetry",                   // recorder: stream_retry
-            "optionalTimingStreamRetryNoQn",               // recorder: no_qn_delay
-            "optionalTimingStreamConnect",                 // bili: connect_timeout
-            "optionalTimingDanmakuRetry",                  // main: retry_ms
-            "optionalTimingWatchdogTimeout",               // recorder: watchdog
+            "optionalFlvWriteMetadata",    // recorder: meta_info
+            "optionalTitleFilterPatterns", // recorder: 标题黑名单
+            "optionalRecordDanmakuRaw",    // recorder: eff_overridden("recordDanmakuRaw")
+            "optionalDanmakuTransport",    // recorder: eff_i64("danmakuTransport")
+            "optionalDanmakuAuthenticateWithStreamerUid", // main: DmCfg.auth_with_streamer_uid
+            "optionalLiveApiHost",         // main: bili::set_api_host
+            "optionalNetworkTransportUseSystemProxy", // bili: use_system_proxy
+            "optionalNetworkTransportBindAddress", // bili: str_opt("networkTransportBindAddress")
+            "optionalNetworkTransportAllowedAddressFamily", // main: address_family 快照
+            "optionalTimingCheckInterval", // recorder: check_interval
+            "optionalTimingApiTimeout",    // bili: api_timeout
+            "optionalTimingStreamRetry",   // recorder: stream_retry
+            "optionalTimingStreamRetryNoQn", // recorder: no_qn_delay
+            "optionalTimingStreamConnect", // bili: connect_timeout
+            "optionalTimingDanmakuRetry",  // main: retry_ms
+            "optionalTimingWatchdogTimeout", // recorder: watchdog
         ];
         for k in implemented {
             assert!(
@@ -421,7 +473,11 @@ mod tests {
             );
         }
         // 只剩 JS 脚本一条：C# 内置 Jint，Rust 核心没有 JS 运行时
-        assert_eq!(UNSUPPORTED.len(), 1, "又有项被标成不生效了，先确认核心里真的没读");
+        assert_eq!(
+            UNSUPPORTED.len(),
+            1,
+            "又有项被标成不生效了，先确认核心里真的没读"
+        );
         assert!(unsupported_reason("optionalUserScript").is_some());
     }
 }
@@ -503,7 +559,11 @@ pub fn build_patch(fields: &[(String, bool, Value)]) -> Value {
 
 /// 布尔值显示成「开启 / 关闭」
 pub fn bool_text(v: &Value) -> &'static str {
-    if v.as_bool().unwrap_or(false) { "开启" } else { "关闭" }
+    if v.as_bool().unwrap_or(false) {
+        "开启"
+    } else {
+        "关闭"
+    }
 }
 
 /// 枚举值转文字

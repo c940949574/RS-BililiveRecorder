@@ -59,13 +59,29 @@ mod imp {
         fn GetDpiForSystem() -> u32;
         fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
         fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, win_ini: u32) -> i32;
-        fn EnumDisplayMonitors(hdc: *mut c_void, clip: *mut Rect, cb: MonitorProc, data: isize) -> i32;
+        fn EnumDisplayMonitors(
+            hdc: *mut c_void,
+            clip: *mut Rect,
+            cb: MonitorProc,
+            data: isize,
+        ) -> i32;
         fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
-        fn EnumWindows(cb: unsafe extern "system" fn(*mut c_void, isize) -> i32, data: isize) -> i32;
+        fn EnumWindows(
+            cb: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            data: isize,
+        ) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
-        fn SetWindowPos(hwnd: *mut c_void, after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -80,8 +96,7 @@ mod imp {
         fn GetProcessDpiAwareness(process: *mut c_void, value: *mut i32) -> i32;
     }
 
-    type MonitorProc =
-        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Rect, isize) -> i32;
+    type MonitorProc = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Rect, isize) -> i32;
 
     #[repr(C)]
     struct MonitorInfo {
@@ -111,7 +126,11 @@ mod imp {
             } else {
                 0
             };
-            let c = if a == 0 && b != 0 { SetProcessDPIAware() } else { 0 };
+            let c = if a == 0 && b != 0 {
+                SetProcessDPIAware()
+            } else {
+                0
+            };
             if std::env::var_os("RS_DPI_DEBUG").is_some() {
                 let mut aware = -1i32;
                 let hr = GetProcessDpiAwareness(GetCurrentProcess(), &mut aware);
@@ -169,7 +188,11 @@ mod imp {
                 return system_scale();
             }
             let d = GetDpiForWindow(hwnd);
-            if d == 0 { system_scale() } else { (d as f32 / 96.0).clamp(0.5, 4.0) }
+            if d == 0 {
+                system_scale()
+            } else {
+                (d as f32 / 96.0).clamp(0.5, 4.0)
+            }
         }
     }
 
@@ -260,12 +283,8 @@ mod imp {
         let scale = (system_scale() * ui_zoom.clamp(0.7, 2.0)).clamp(0.5, 8.0);
         unsafe {
             let mut r = Rect::default();
-            let ok = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                &mut r as *mut Rect as *mut c_void,
-                0,
-            );
+            let ok =
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut Rect as *mut c_void, 0);
             if ok == 0 {
                 return [1100.0, 720.0];
             }

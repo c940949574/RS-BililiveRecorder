@@ -1,54 +1,60 @@
 mod api;
 mod audio;
 mod config;
-mod launcher;
-mod player;
+mod config_edit;
+mod dialogs;
 mod dm_overlay;
 mod dm_panel;
-mod series;
+mod launcher;
+mod logs_panel;
+mod media;
+mod player;
 mod plot_math;
+mod recording;
+mod series;
 mod theme;
 mod util;
 mod widgets;
-mod recording;
-mod dialogs;
-mod logs_panel;
-mod config_edit;
 
+mod app_state;
+mod cli_args;
+mod dpi;
+mod dump;
+mod import;
+mod import_flow;
 mod room_card;
 mod room_list;
 mod room_ops;
 mod room_settings;
-mod app_state;
-mod import_flow;
-mod toolbar;
-mod cli_args;
-mod import;
-mod dump;
-mod dpi;
 mod settings_panel;
 mod shortcuts;
 mod sparkline;
+mod toolbar;
 use api::{ApiClient, Room};
 use dump::{dump_room, dump_settings};
-use import::{import_core_config, import_core_rooms};
 use eframe::egui;
+use import::{import_core_config, import_core_rooms};
 use launcher::Launcher;
 use serde_json::Value;
 use series::{Sample, Series};
-use theme::{apply_style, follows_system, install_chinese_font, next_theme_mode, read_system_dark, theme_dark_for, Theme};
-use util::{civil_from_days, now_secs, DEFAULT_PORT};
-use widgets::load_auto_icon;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use theme::{
+    Theme, apply_style, follows_system, install_chinese_font, next_theme_mode, read_system_dark,
+    theme_dark_for,
+};
+use util::{DEFAULT_PORT, civil_from_days, now_secs};
+use widgets::load_auto_icon;
 
 mod state;
-pub(crate) use state::{Config, FieldState, ImportKind, ImportPreview, RoomDialog, RoomProbe, SettingsState, TEMPLATE_FIELD};
-
+pub(crate) use state::{
+    Config, FieldState, ImportKind, ImportPreview, RoomDialog, RoomProbe, SettingsState,
+    TEMPLATE_FIELD,
+};
 
 struct App {
     cfg: Config,
@@ -125,26 +131,45 @@ impl App {
         // 这种尺寸会让播放窗口小到看不见，读到就丢掉。
         cfg.player_geometry = launcher::usable_geometry(cfg.player_geometry);
         let client = ApiClient::new(cfg.base_url.clone(), None, None);
-        let exe_dir = std::env::current_exe().ok()
+        let exe_dir = std::env::current_exe()
+            .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
-        let launcher = Launcher::new(cfg.base_url.clone(), api::build_auth_header(&cfg.username, &cfg.password));
+        let launcher = Launcher::new(
+            cfg.base_url.clone(),
+            api::build_auth_header(&cfg.username, &cfg.password),
+        );
         let work_dir_str = cfg.work_dir.clone();
         let th = Theme::new(theme_dark_for(&cfg.theme_mode));
         Self {
-            cfg, client, launcher,
+            cfg,
+            client,
+            launcher,
             th,
             last_theme_check: Instant::now(),
-            exe_dir, work_dir_str,
-            rooms: Vec::new(), series: HashMap::new(), poll_error: None,
+            exe_dir,
+            work_dir_str,
+            rooms: Vec::new(),
+            series: HashMap::new(),
+            poll_error: None,
             last_poll: Instant::now() - Duration::from_secs(10),
-            status: String::new(), add_room_input: String::new(),
-            show_settings: false, show_logs: false, logs: Vec::new(), api_workdir: None,
+            status: String::new(),
+            add_room_input: String::new(),
+            show_settings: false,
+            show_logs: false,
+            logs: Vec::new(),
+            api_workdir: None,
             shutting_down: false,
-            settings_tab: 0, settings: SettingsState::default(),
+            settings_tab: 0,
+            settings: SettingsState::default(),
             import_preview: None,
-            sort_mode: 0, filter: 0, search: String::new(), show_meta: true,
-            pending_delete: None, room_dialog: None, log_level: String::new(),
+            sort_mode: 0,
+            filter: 0,
+            search: String::new(),
+            show_meta: true,
+            pending_delete: None,
+            room_dialog: None,
+            log_level: String::new(),
             confirm_auto_off: false,
             confirm_auto_on: false,
             auto_icon: None,
@@ -161,9 +186,7 @@ impl App {
     }
 
     // ---------- 路径 ----------
-
 }
-
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -239,10 +262,16 @@ impl eframe::App for App {
         // 顶栏：标题 / 核心状态 / 缩放 / 日志 / 设置 / 退出（实现在 toolbar.rs）
         self.render_toolbar(ctx);
 
-        if self.show_settings { self.render_settings(ctx); }
-        if self.show_logs { self.render_logs(ctx); }
+        if self.show_settings {
+            self.render_settings(ctx);
+        }
+        if self.show_logs {
+            self.render_logs(ctx);
+        }
         self.render_player_viewport(ctx);
-        if self.room_dialog.is_some() { self.render_room_dialog(ctx); }
+        if self.room_dialog.is_some() {
+            self.render_room_dialog(ctx);
+        }
         self.render_confirm_dialogs(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -264,9 +293,6 @@ impl eframe::App for App {
         });
     }
 }
-
-
-
 
 impl App {
     /// 播放器跑在真正的独立 OS 窗口里（egui deferred viewport）：可以拖到另一块屏、
@@ -344,7 +370,6 @@ impl App {
     }
 }
 
-
 impl Drop for App {
     fn drop(&mut self) {
         let _ = self.save_settings();
@@ -352,9 +377,12 @@ impl Drop for App {
 }
 
 fn port_of(url: &str) -> Option<u16> {
-    url.rsplit(':').next()?.trim_end_matches('/').parse::<u16>().ok()
+    url.rsplit(':')
+        .next()?
+        .trim_end_matches('/')
+        .parse::<u16>()
+        .ok()
 }
-
 
 /// 窗口图标：把打包进 exe 的 256 图标交给窗口系统，任务栏/Alt-Tab 才显示自己的图标。
 fn load_window_icon() -> egui::IconData {
@@ -363,13 +391,20 @@ fn load_window_icon() -> egui::IconData {
         Ok(img) => {
             let rgba = img.to_rgba8();
             let (width, height) = rgba.dimensions();
-            egui::IconData { rgba: rgba.into_raw(), width, height }
+            egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }
         }
         // 读失败也不能让程序起不来，退化成 1x1 透明图标
-        Err(_) => egui::IconData { rgba: vec![0, 0, 0, 0], width: 1, height: 1 },
+        Err(_) => egui::IconData {
+            rgba: vec![0, 0, 0, 0],
+            width: 1,
+            height: 1,
+        },
     }
 }
-
 
 fn main() -> eframe::Result<()> {
     // 进程必须先声明 DPI 感知，winit 才能报出真实缩放；实现都在 dpi.rs
@@ -399,7 +434,11 @@ fn main() -> eframe::Result<()> {
                     target.display(),
                     b.display()
                 ),
-                Ok(None) => println!("已导入 {} -> {}（之前没有配置，无需备份）", path.display(), target.display()),
+                Ok(None) => println!(
+                    "已导入 {} -> {}（之前没有配置，无需备份）",
+                    path.display(),
+                    target.display()
+                ),
                 Err(e) => {
                     eprintln!("导入失败：{e}");
                     std::process::exit(1);
@@ -420,9 +459,17 @@ fn main() -> eframe::Result<()> {
         // 排错用：不开界面，单独跑一次「添加房间」前的有效性校验
         cli_args::Command::ProbeRoom(id) => {
             match App::probe_room(id) {
-                RoomProbe::Valid { room_id, uname, live } => println!(
+                RoomProbe::Valid {
+                    room_id,
+                    uname,
+                    live,
+                } => println!(
                     "有效：输入 {id} → 房间 {room_id}，主播 {}，{}",
-                    if uname.is_empty() { "(未取到)" } else { uname.as_str() },
+                    if uname.is_empty() {
+                        "(未取到)"
+                    } else {
+                        uname.as_str()
+                    },
                     if live == 0 { "未开播" } else { "直播中" }
                 ),
                 RoomProbe::Invalid(msg) => println!("无效：{msg}"),
@@ -446,7 +493,10 @@ fn main() -> eframe::Result<()> {
                     let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                     println!("找到：{}（{} B）", p.display(), len);
                 }
-                None => println!("没找到：{} 下没有房间 {room_id} 的有内容录制文件（flv/mp4）", dir.display()),
+                None => println!(
+                    "没找到：{} 下没有房间 {room_id} 的有内容录制文件（flv/mp4）",
+                    dir.display()
+                ),
             }
             return Ok(());
         }
@@ -491,13 +541,13 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             apply_style(&cc.egui_ctx, &app.th);
             if minimized {
-                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
             Ok(Box::new(app))
         }),
     )
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -506,10 +556,22 @@ mod tests {
     #[test]
     fn parse_room_input_variants() {
         assert_eq!(App::parse_room_input("12345").unwrap(), 12345);
-        assert_eq!(App::parse_room_input(" https://live.bilibili.com/6789?x=1 ").unwrap(), 6789);
-        assert_eq!(App::parse_room_input("https://live.bilibili.com/blanc/123").unwrap(), 123);
-        assert_eq!(App::parse_room_input("https://live.bilibili.com/h5/456").unwrap(), 456);
-        assert_eq!(App::parse_room_input("https://live.bilibili.com/1?room_id=999").unwrap(), 1);
+        assert_eq!(
+            App::parse_room_input(" https://live.bilibili.com/6789?x=1 ").unwrap(),
+            6789
+        );
+        assert_eq!(
+            App::parse_room_input("https://live.bilibili.com/blanc/123").unwrap(),
+            123
+        );
+        assert_eq!(
+            App::parse_room_input("https://live.bilibili.com/h5/456").unwrap(),
+            456
+        );
+        assert_eq!(
+            App::parse_room_input("https://live.bilibili.com/1?room_id=999").unwrap(),
+            1
+        );
         assert!(App::parse_room_input("").is_err());
         assert!(App::parse_room_input("abc").is_err());
         assert!(App::parse_room_input("https://space.bilibili.com/123").is_err());
@@ -526,9 +588,18 @@ mod tests {
         // 只有房间号
         assert!(App::name_matches_room("1743783069", &ids));
         // 主播名里带连字符 / 双连字符 / 尾部连字符
-        assert!(App::name_matches_room("-KUYO--2847897", &["2847897".to_string()]));
-        assert!(App::name_matches_room("苏沐棠--13263410", &["13263410".to_string()]));
-        assert!(App::name_matches_room("1766908278-亿杯希米露-", &["1766908278".to_string()]));
+        assert!(App::name_matches_room(
+            "-KUYO--2847897",
+            &["2847897".to_string()]
+        ));
+        assert!(App::name_matches_room(
+            "苏沐棠--13263410",
+            &["13263410".to_string()]
+        ));
+        assert!(App::name_matches_room(
+            "1766908278-亿杯希米露-",
+            &["1766908278".to_string()]
+        ));
         // 短号
         assert!(App::name_matches_room("老实憨厚的笑笑-545068", &ids));
         // 不能误命中：数字只是名字的一部分
@@ -548,7 +619,10 @@ mod tests {
         std::fs::write(room_dir.join("旧_000000-000000_x.flv"), vec![0u8; 4096]).unwrap();
         let ids = ["1743783069".to_string()];
         let found = App::find_recording_in(&dir, &ids).expect("应该找到有内容的 flv");
-        assert_eq!(found.file_name().unwrap().to_string_lossy(), "旧_000000-000000_x.flv");
+        assert_eq!(
+            found.file_name().unwrap().to_string_lossy(),
+            "旧_000000-000000_x.flv"
+        );
 
         // 其它房间目录不应被选中
         let other = dir.join("修修猫ww-26481217");
@@ -564,11 +638,19 @@ mod tests {
     fn stats_ignore_zeros_and_use_percentile() {
         use super::series::{Sample, Series};
         let mut s = Series::new(180);
-        let push = |s: &mut Series, v: f64| s.push(Sample { time: 0.0, mbps: v, disk_mbps: 0.0 });
+        let push = |s: &mut Series, v: f64| {
+            s.push(Sample {
+                time: 0.0,
+                mbps: v,
+                disk_mbps: 0.0,
+            })
+        };
         // 本轮前两个点：首包 burst 与 0，都要被排除
         push(&mut s, 9.0);
         push(&mut s, 0.0);
-        for v in [4.0, 4.2, 4.4, 4.6, 4.8, 5.0, 3.8, 3.6, 4.1, 4.3] { push(&mut s, v); }
+        for v in [4.0, 4.2, 4.4, 4.6, 4.8, 5.0, 3.8, 3.6, 4.1, 4.3] {
+            push(&mut s, v);
+        }
         // 中途掉 0（本轮收尾/断流）也不参与统计
         push(&mut s, 0.0);
         let (avg, max, min) = s.stats();
@@ -591,7 +673,10 @@ mod tests {
         // 整块跑到屏幕外
         assert_eq!(usable_geometry(Some([-30000, 300, 960, 540])), None);
         // 正常尺寸原样保留
-        assert_eq!(usable_geometry(Some([100, 100, 960, 540])), Some([100, 100, 960, 540]));
+        assert_eq!(
+            usable_geometry(Some([100, 100, 960, 540])),
+            Some([100, 100, 960, 540])
+        );
         assert_eq!(usable_geometry(None), None);
     }
 
@@ -615,7 +700,8 @@ mod tests {
         assert!(!super::follows_system("light"));
         assert!(!super::follows_system("dark"));
         // 设置文件里字段名是 camelCase，旧文件缺这个键时要能落到 system
-        let cfg: super::Config = serde_json::from_str(r#"{"baseUrl":"http://localhost:2356"}"#).unwrap();
+        let cfg: super::Config =
+            serde_json::from_str(r#"{"baseUrl":"http://localhost:2356"}"#).unwrap();
         assert_eq!(cfg.theme_mode, "system");
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"themeMode\":\"system\""));

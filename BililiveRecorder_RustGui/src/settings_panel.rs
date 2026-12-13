@@ -1,11 +1,11 @@
 //! 设置面板：全局设置与录制参数。
-use crate::config;
-use crate::launcher;
-use crate::config_edit::render_field_row;
-use crate::{ImportKind, TEMPLATE_FIELD};
-use crate::theme::{apply_style, theme_dark_for, Theme};
-use crate::widgets::*;
 use crate::App;
+use crate::config;
+use crate::config_edit::render_field_row;
+use crate::launcher;
+use crate::theme::{Theme, apply_style, theme_dark_for};
+use crate::widgets::*;
+use crate::{ImportKind, TEMPLATE_FIELD};
 use eframe::egui;
 use serde_json::Value;
 
@@ -229,7 +229,12 @@ impl App {
     pub(crate) fn render_recording_settings(&mut self, ui: &mut egui::Ui, advanced: bool) {
         let mut save = false;
         {
-            let App { settings, client, th, .. } = self;
+            let App {
+                settings,
+                client,
+                th,
+                ..
+            } = self;
 
             if let Some(err) = &settings.error {
                 ui.colored_label(th.bad, err);
@@ -340,9 +345,11 @@ impl App {
                 }
             });
             ui.label(
-                egui::RichText::new("勾选框 = 覆盖默认值；不勾选就跟随「全部使用默认」里的核心默认值。")
-                    .small()
-                    .color(th.muted),
+                egui::RichText::new(
+                    "勾选框 = 覆盖默认值；不勾选就跟随「全部使用默认」里的核心默认值。",
+                )
+                .small()
+                .color(th.muted),
             );
         }
 

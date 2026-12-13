@@ -7,12 +7,13 @@
 //! 从 main.rs 搬出来，主文件只负责调用；这里自带单测。
 
 use crate::util::chrono_like_stamp;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// 整份导入：校验像不像核心配置 → 备份现有 → 覆盖。
 pub fn import_core_config(src: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
-    let text = std::fs::read_to_string(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+    let text =
+        std::fs::read_to_string(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("不是合法的 JSON：{e}"))?;
     let looks_core = v.get("Global").is_some()
         || v.get("Rooms").is_some()
@@ -21,7 +22,9 @@ pub fn import_core_config(src: &Path, target: &Path) -> Result<Option<PathBuf>, 
     if !looks_core {
         return Err("文件里没有 Global / Rooms，不像是录制核心的 config.json".into());
     }
-    let dir = target.parent().ok_or_else(|| "目标路径没有父目录".to_string())?;
+    let dir = target
+        .parent()
+        .ok_or_else(|| "目标路径没有父目录".to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
     let backup = if target.exists() {
         let b = dir.join(format!("config.json.bak-{}", chrono_like_stamp()));
@@ -52,8 +55,12 @@ pub fn config_room_id(room: &Value) -> Option<i64> {
 
 /// 只导入旧配置里的房间：保留现有全局设置，按房间号去重后追加。
 /// 返回 (新增数, 跳过数, 备份文件)
-pub fn import_core_rooms(src: &Path, target: &Path) -> Result<(usize, usize, Option<PathBuf>), String> {
-    let text = std::fs::read_to_string(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+pub fn import_core_rooms(
+    src: &Path,
+    target: &Path,
+) -> Result<(usize, usize, Option<PathBuf>), String> {
+    let text =
+        std::fs::read_to_string(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("不是合法的 JSON：{e}"))?;
     let incoming = v
         .get("Rooms")
@@ -73,7 +80,11 @@ pub fn import_core_rooms(src: &Path, target: &Path) -> Result<(usize, usize, Opt
     };
 
     // 跟着现有文件的大小写走，避免凭空多出一个 Rooms 键
-    let key = if current.get("rooms").is_some() { "rooms" } else { "Rooms" };
+    let key = if current.get("rooms").is_some() {
+        "rooms"
+    } else {
+        "Rooms"
+    };
     let mut merged: Vec<Value> = match current.get(key) {
         Some(Value::Array(a)) => a.clone(),
         _ => Vec::new(),
@@ -97,7 +108,9 @@ pub fn import_core_rooms(src: &Path, target: &Path) -> Result<(usize, usize, Opt
     }
 
     current[key] = Value::Array(merged);
-    let dir = target.parent().ok_or_else(|| "目标路径没有父目录".to_string())?;
+    let dir = target
+        .parent()
+        .ok_or_else(|| "目标路径没有父目录".to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
     let backup = if target.exists() {
         let b = dir.join(format!("config.json.bak-{}", chrono_like_stamp()));
@@ -126,7 +139,8 @@ mod tests {
 
         let current = r#"{"version":3,"global":{"cuttingNumber":39},"rooms":[{"RoomId":{"HasValue":true,"Value":111},"AutoRecord":{"HasValue":true}}]}"#;
         std::fs::write(&cur, current).unwrap();
-        let incoming = r#"{"Rooms":[{"RoomId":111},{"RoomId":{"Value":222}}],"Global":{"cuttingNumber":5}}"#;
+        let incoming =
+            r#"{"Rooms":[{"RoomId":111},{"RoomId":{"Value":222}}],"Global":{"cuttingNumber":5}}"#;
         std::fs::write(&src, incoming).unwrap();
 
         let (added, skipped, backup) = import_core_rooms(&src, &cur).unwrap();
@@ -164,7 +178,9 @@ mod tests {
 
         let second = r#"{"Global":{"CuttingMode":2},"Rooms":[]}"#;
         std::fs::write(&src, second).unwrap();
-        let backup = import_core_config(&src, &target).unwrap().expect("第二次导入要留下备份");
+        let backup = import_core_config(&src, &target)
+            .unwrap()
+            .expect("第二次导入要留下备份");
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), first);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), second);
 

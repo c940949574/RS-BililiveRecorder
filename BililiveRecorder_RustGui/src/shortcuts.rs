@@ -10,8 +10,8 @@
 //!
 //! 其余快捷键只在没有控件吃键盘时生效，避免和「添加房间」「搜索」输入框抢键。
 
-use crate::widgets::weak_text;
 use crate::App;
+use crate::widgets::weak_text;
 use eframe::egui;
 use std::time::Duration;
 
@@ -93,9 +93,17 @@ impl App {
         self.size_fix -= 1;
         self.gui_log(&format!(
             "窗口尺寸修正为 {:.0}×{:.0}（逻辑 / {:.0}×{:.0} 物理，{}），原来是 {:.0}×{:.0}",
-            want[0], want[1], px.x, px.y,
-            if ok { "已执行" } else { "接口没找到窗口" },
-            now.x, now.y
+            want[0],
+            want[1],
+            px.x,
+            px.y,
+            if ok {
+                "已执行"
+            } else {
+                "接口没找到窗口"
+            },
+            now.x,
+            now.y
         ));
     }
 
@@ -121,7 +129,10 @@ impl App {
         self.sync_zoom(ctx);
         self.fix_window_size(ctx);
 
-        let cmd = egui::Modifiers { command: true, ..Default::default() };
+        let cmd = egui::Modifiers {
+            command: true,
+            ..Default::default()
+        };
         let none = egui::Modifiers::default();
 
         let (zin, zout, zreset) = ctx.input_mut(|i| {
@@ -152,7 +163,10 @@ impl App {
         // 批量操作（开始/停止/自动录制）一律用 Alt 组合：
         // Ctrl+A、Ctrl+S 是「全选、保存」这种系统级习惯键，之前用它们当批量开关，
         // 手一快就把所有房间的自动录制全打开了，不能再这么绑。
-        let alt = egui::Modifiers { alt: true, ..Default::default() };
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
         let (stop, start, auto_off, auto_on, refresh, find, settings, logs) = ctx.input_mut(|i| {
             let stop = i.consume_key(alt, egui::Key::Num2);
             let start = i.consume_key(alt, egui::Key::Num1);
@@ -162,22 +176,38 @@ impl App {
             let find = i.consume_key(cmd, egui::Key::F);
             let settings = i.consume_key(cmd, egui::Key::Comma);
             let logs = i.consume_key(cmd, egui::Key::L);
-            (stop, start, auto_off, auto_on, refresh, find, settings, logs)
+            (
+                stop, start, auto_off, auto_on, refresh, find, settings, logs,
+            )
         });
 
-        if refresh { self.batch("refresh_all"); }
-        if start { self.batch("start_all"); }
-        if stop { self.batch("stop_all"); }
-        if auto_on { self.confirm_auto_on = true; }
-        if auto_off { self.confirm_auto_off = true; }
+        if refresh {
+            self.batch("refresh_all");
+        }
+        if start {
+            self.batch("start_all");
+        }
+        if stop {
+            self.batch("stop_all");
+        }
+        if auto_on {
+            self.confirm_auto_on = true;
+        }
+        if auto_off {
+            self.confirm_auto_off = true;
+        }
         if find {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("rs_search_box")));
         }
-        if settings { self.show_settings = !self.show_settings; }
+        if settings {
+            self.show_settings = !self.show_settings;
+        }
         if logs {
             self.show_logs = !self.show_logs;
             if self.show_logs {
-                if let Ok(l) = self.client.fetch_logs() { self.logs = l; }
+                if let Ok(l) = self.client.fetch_logs() {
+                    self.logs = l;
+                }
             }
         }
     }
@@ -186,38 +216,38 @@ impl App {
     pub(crate) fn render_zoom_menu(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let cur_zoom = self.cfg.ui_zoom;
-        let resp = ui.menu_button(
-            format!("{}%", (cur_zoom * 100.0).round() as i32),
-            |ui| {
-                ui.label(weak_text(&self.th, "界面缩放（只影响界面，不改窗口）"));
-                ui.label(weak_text(
-                    &self.th,
-                    &format!(
-                        "系统缩放 {:.0}% × 界面 {:.0}% = 实际 {:.0}%",
-                        crate::dpi::system_scale() * 100.0,
-                        cur_zoom * 100.0,
-                        crate::dpi::system_scale() * cur_zoom * 100.0
-                    ),
-                ));
-                ui.separator();
-                for z in ZOOM_STEPS {
-                    let cur = (cur_zoom - z).abs() < 0.005;
-                    if ui.selectable_label(cur, format!("{}%", (z * 100.0).round() as i32)).clicked() {
-                        self.set_zoom(&ctx, z);
-                    }
+        let resp = ui.menu_button(format!("{}%", (cur_zoom * 100.0).round() as i32), |ui| {
+            ui.label(weak_text(&self.th, "界面缩放（只影响界面，不改窗口）"));
+            ui.label(weak_text(
+                &self.th,
+                &format!(
+                    "系统缩放 {:.0}% × 界面 {:.0}% = 实际 {:.0}%",
+                    crate::dpi::system_scale() * 100.0,
+                    cur_zoom * 100.0,
+                    crate::dpi::system_scale() * cur_zoom * 100.0
+                ),
+            ));
+            ui.separator();
+            for z in ZOOM_STEPS {
+                let cur = (cur_zoom - z).abs() < 0.005;
+                if ui
+                    .selectable_label(cur, format!("{}%", (z * 100.0).round() as i32))
+                    .clicked()
+                {
+                    self.set_zoom(&ctx, z);
                 }
-                ui.separator();
-                if ui.button("放大   Ctrl +").clicked() {
-                    self.set_zoom(&ctx, cur_zoom + ZOOM_STEP);
-                }
-                if ui.button("缩小   Ctrl -").clicked() {
-                    self.set_zoom(&ctx, cur_zoom - ZOOM_STEP);
-                }
-                if ui.button("重置   Ctrl 0").clicked() {
-                    self.set_zoom(&ctx, 1.0);
-                }
-            },
-        );
+            }
+            ui.separator();
+            if ui.button("放大   Ctrl +").clicked() {
+                self.set_zoom(&ctx, cur_zoom + ZOOM_STEP);
+            }
+            if ui.button("缩小   Ctrl -").clicked() {
+                self.set_zoom(&ctx, cur_zoom - ZOOM_STEP);
+            }
+            if ui.button("重置   Ctrl 0").clicked() {
+                self.set_zoom(&ctx, 1.0);
+            }
+        });
         resp.response
             .on_hover_text(format!(
                 "界面缩放：Ctrl + / Ctrl - / Ctrl 0，或 Ctrl + 滚轮\n实际放大 = 系统缩放 {:.0}% × 界面 {:.0}%",

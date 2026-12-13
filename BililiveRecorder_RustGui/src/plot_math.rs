@@ -86,4 +86,3 @@ pub fn chaikin(pts: &[(f64, f64)], iters: usize) -> Vec<(f64, f64)> {
     }
     cur
 }
-

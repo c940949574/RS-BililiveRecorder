@@ -56,11 +56,22 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn new(url: String, auth_header: Option<String>) -> Self {
-        Self { child: None, cli_path: None, state: CoreState::Pending, since: None, last_ready_check: None, log_path: None, url, auth_header }
+        Self {
+            child: None,
+            cli_path: None,
+            state: CoreState::Pending,
+            since: None,
+            last_ready_check: None,
+            log_path: None,
+            url,
+            auth_header,
+        }
     }
 
     /// 已拉起的 CLI 进程号
-    pub fn pid(&self) -> Option<u32> { self.child.as_ref().map(|c| c.id()) }
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
 
     /// GUI 重连时同步 API 地址与认证头
     pub fn set_endpoint(&mut self, url: &str, auth_header: Option<String>) {
@@ -69,7 +80,9 @@ impl Launcher {
     }
 
     /// 回到待检查状态，下一帧重新检查并按需拉起
-    pub fn reset(&mut self) { self.set_state(CoreState::Pending); }
+    pub fn reset(&mut self) {
+        self.set_state(CoreState::Pending);
+    }
 
     /// 立即结束自己拉起的 CLI（不碰外部启动的）
     pub fn stop(&mut self) {
@@ -78,10 +91,14 @@ impl Launcher {
         std::thread::sleep(Duration::from_millis(400));
     }
 
-    pub fn is_starting(&self) -> bool { self.state == CoreState::Starting }
+    pub fn is_starting(&self) -> bool {
+        self.state == CoreState::Starting
+    }
 
     /// 距离进入当前状态经过的毫秒数
-    pub fn elapsed_ms(&self) -> u128 { self.since.map(|t| t.elapsed().as_millis()).unwrap_or(0) }
+    pub fn elapsed_ms(&self) -> u128 {
+        self.since.map(|t| t.elapsed().as_millis()).unwrap_or(0)
+    }
 
     /// 没连上核心时，每隔这么久重探一次（先探 API，再决定要不要重新拉起 CLI）
     pub const RETRY_EVERY: Duration = Duration::from_secs(5);
@@ -90,18 +107,32 @@ impl Launcher {
     /// 关了自动启动（核心可能是用户手动起的）。
     /// Pending 由启动流程处理，Starting 有自己的 45 秒超时，Ready 每 5 秒单独探活，都不走这里。
     pub fn retry_wanted(state: &CoreState, elapsed_ms: u128) -> bool {
-        matches!(state, CoreState::NotFound(_) | CoreState::Failed(_) | CoreState::Disabled)
-            && elapsed_ms >= Self::RETRY_EVERY.as_millis()
+        matches!(
+            state,
+            CoreState::NotFound(_) | CoreState::Failed(_) | CoreState::Disabled
+        ) && elapsed_ms >= Self::RETRY_EVERY.as_millis()
     }
 
     /// 当前状态是否到了该重探的时间
-    pub fn retry_due(&self) -> bool { Self::retry_wanted(&self.state, self.elapsed_ms()) }
+    pub fn retry_due(&self) -> bool {
+        Self::retry_wanted(&self.state, self.elapsed_ms())
+    }
 
-    fn set_state(&mut self, s: CoreState) { self.state = s; self.since = Some(Instant::now()); }
+    fn set_state(&mut self, s: CoreState) {
+        self.state = s;
+        self.since = Some(Instant::now());
+    }
 
     /// 检查 API；不可用时自动拉起 CLI。
-    pub fn bootstrap(&mut self, auto_launch: bool, cli: Option<PathBuf>, bind_port: u16,
-                      config_file: &Path, work_dir: &Path, log_file: &Path) -> Result<u16, String> {
+    pub fn bootstrap(
+        &mut self,
+        auto_launch: bool,
+        cli: Option<PathBuf>,
+        bind_port: u16,
+        config_file: &Path,
+        work_dir: &Path,
+        log_file: &Path,
+    ) -> Result<u16, String> {
         // 崩溃/被杀的旧进程先收尸，否则下面的 child.is_some() 会把重试永远挡在「启动中」
         if let Some(c) = self.child.as_mut() {
             if c.try_wait().ok().flatten().is_some() {
@@ -134,20 +165,29 @@ impl Launcher {
         for d in [config_file.parent().unwrap_or(Path::new(".")), work_dir] {
             fs::create_dir_all(d).map_err(|e| format!("无法创建目录 {}：{e}", d.display()))?;
         }
-        let mut log = OpenOptions::new().create(true).append(true).open(log_file)
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_file)
             .map_err(|e| format!("无法创建日志 {}：{e}", log_file.display()))?;
         let err = log.try_clone().map_err(|e| e.to_string())?;
         let _ = writeln!(log, "\n===== {} 启动录制核心 =====", now_string());
 
         // 目标端口被别的程序占用时换一个空闲端口
-        let port = if port_in_use(bind_port) { free_port() } else { bind_port };
+        let port = if port_in_use(bind_port) {
+            free_port()
+        } else {
+            bind_port
+        };
         self.url = format!("http://localhost:{port}");
         self.set_state(CoreState::Starting);
 
         let mut cmd = Command::new(&cli);
         cmd.arg("run")
-            .arg("--bind").arg(port.to_string())
-            .arg("--config-override").arg(config_file)
+            .arg("--bind")
+            .arg(port.to_string())
+            .arg("--config-override")
+            .arg(config_file)
             .arg(work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
@@ -172,8 +212,15 @@ impl Launcher {
     pub fn tick(&mut self) -> bool {
         match &self.state {
             CoreState::Starting => {
-                if self.child.as_mut().map(|c| c.try_wait().ok().flatten().is_some()).unwrap_or(false) {
-                    self.set_state(CoreState::Failed("录制核心已退出，请查看 data/cli.log".into()));
+                if self
+                    .child
+                    .as_mut()
+                    .map(|c| c.try_wait().ok().flatten().is_some())
+                    .unwrap_or(false)
+                {
+                    self.set_state(CoreState::Failed(
+                        "录制核心已退出，请查看 data/cli.log".into(),
+                    ));
                     return true;
                 }
                 if api_healthy(&self.url, &self.auth_header) {
@@ -182,7 +229,9 @@ impl Launcher {
                     return true;
                 }
                 if self.elapsed_ms() > 45_000 {
-                    self.set_state(CoreState::Failed("录制核心 45 秒内未就绪，请查看 data/cli.log".into()));
+                    self.set_state(CoreState::Failed(
+                        "录制核心 45 秒内未就绪，请查看 data/cli.log".into(),
+                    ));
                     return true;
                 }
                 false
@@ -199,8 +248,13 @@ impl Launcher {
                     return false;
                 }
                 // 之前连接的是外部已启动的 CLI，若它退出了，回到待检查状态以便重新拉起。每 5 秒确认一次。
-                let due = self.last_ready_check.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(true);
-                if !due { return false; }
+                let due = self
+                    .last_ready_check
+                    .map(|t| t.elapsed() > Duration::from_secs(5))
+                    .unwrap_or(true);
+                if !due {
+                    return false;
+                }
                 self.last_ready_check = Some(Instant::now());
                 if api_healthy(&self.url, &self.auth_header) {
                     false
@@ -214,12 +268,19 @@ impl Launcher {
     }
 
     pub fn state_text(&self) -> String {
-        let pid = self.pid().map(|p| format!(" · PID {p}")).unwrap_or_default();
+        let pid = self
+            .pid()
+            .map(|p| format!(" · PID {p}"))
+            .unwrap_or_default();
         match &self.state {
             CoreState::Pending => "正在检查录制核心…".into(),
             CoreState::Starting => "正在启动录制核心…".into(),
             CoreState::Ready => {
-                if self.child.is_some() { format!("录制核心已就绪{pid}") } else { "已连接到已运行的录制核心".into() }
+                if self.child.is_some() {
+                    format!("录制核心已就绪{pid}")
+                } else {
+                    "已连接到已运行的录制核心".into()
+                }
             }
             CoreState::Disabled => "未连接（自动启动录制核心已关闭）".into(),
             CoreState::NotFound(m) | CoreState::Failed(m) => m.clone(),
@@ -252,9 +313,15 @@ impl Launcher {
             r.send().map_err(|e| e.to_string())
         };
         let rooms: Vec<crate::api::Room> = req(reqwest::Method::GET, "/api/room")?
-            .error_for_status().map_err(|e| e.to_string())?
-            .json().map_err(|e| e.to_string())?;
-        let recording: Vec<String> = rooms.iter().filter(|r| r.recording).map(|r| r.key()).collect();
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .json()
+            .map_err(|e| e.to_string())?;
+        let recording: Vec<String> = rooms
+            .iter()
+            .filter(|r| r.recording)
+            .map(|r| r.key())
+            .collect();
         if recording.is_empty() {
             return Ok(());
         }
@@ -264,8 +331,10 @@ impl Launcher {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             let still: Vec<crate::api::Room> = req(reqwest::Method::GET, "/api/room")?
-                .error_for_status().map_err(|e| e.to_string())?
-                .json().map_err(|e| e.to_string())?;
+                .error_for_status()
+                .map_err(|e| e.to_string())?
+                .json()
+                .map_err(|e| e.to_string())?;
             if !still.iter().any(|r| r.recording) {
                 return Ok(());
             }
@@ -276,7 +345,9 @@ impl Launcher {
 }
 
 impl Drop for Launcher {
-    fn drop(&mut self) { self.shutdown(); }
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// 当前 UTC 时刻 HH:MM:SS，用于在日志里标注时间
@@ -285,7 +356,12 @@ pub fn now_string() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    format!("{:02}:{:02}:{:02} UTC", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    )
 }
 
 fn api_healthy(url: &str, auth_header: &Option<String>) -> bool {
@@ -305,7 +381,8 @@ fn port_in_use(port: u16) -> bool {
 }
 
 pub fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0)).ok()
+    TcpListener::bind(("127.0.0.1", 0))
+        .ok()
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port())
         .unwrap_or(2356)
@@ -317,30 +394,53 @@ pub fn free_port() -> u16 {
 /// 3) exe/cli/ 下最多 3 层（官方 zip 解压出来是 cli\xxx\...）
 /// 4) exe 上一级的 cli/ 下最多 2 层（有人把 exe 放进子文件夹）
 pub fn find_cli(exe_dir: &Path) -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) { "BililiveRecorder.Cli.exe" } else { "BililiveRecorder.Cli" };
+    let exe_name = if cfg!(windows) {
+        "BililiveRecorder.Cli.exe"
+    } else {
+        "BililiveRecorder.Cli"
+    };
     if let Ok(p) = std::env::var("BLR_CLI_PATH") {
         let p = PathBuf::from(p);
-        if p.is_file() { return Some(p); }
+        if p.is_file() {
+            return Some(p);
+        }
     }
     let direct = exe_dir.join(exe_name);
-    if direct.is_file() { return Some(direct); }
-    if let Some(p) = search_in(&exe_dir.join("cli"), exe_name, 3) { return Some(p); }
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Some(p) = search_in(&exe_dir.join("cli"), exe_name, 3) {
+        return Some(p);
+    }
     if let Some(parent) = exe_dir.parent() {
-        if let Some(p) = search_in(&parent.join("cli"), exe_name, 2) { return Some(p); }
+        if let Some(p) = search_in(&parent.join("cli"), exe_name, 2) {
+            return Some(p);
+        }
     }
     None
 }
 
 /// 找不到 CLI 时给用户看的话：一行说清怎么办（详细查找路径写进 gui.log 太长，顶栏放不下）
 pub fn cli_missing_hint(exe_dir: &Path) -> String {
-    let exe_name = if cfg!(windows) { "BililiveRecorder.Cli.exe" } else { "BililiveRecorder.Cli" };
+    let exe_name = if cfg!(windows) {
+        "BililiveRecorder.Cli.exe"
+    } else {
+        "BililiveRecorder.Cli"
+    };
     let _ = exe_dir;
-    format!("未找到录制核心 CLI：把 {} 连同同目录 dll 放进 cli 文件夹", exe_name)
+    format!(
+        "未找到录制核心 CLI：把 {} 连同同目录 dll 放进 cli 文件夹",
+        exe_name
+    )
 }
 
 /// 找不到 CLI 时实际查过的位置，拼成一行写日志用
 pub fn cli_search_paths(exe_dir: &Path) -> String {
-    let exe_name = if cfg!(windows) { "BililiveRecorder.Cli.exe" } else { "BililiveRecorder.Cli" };
+    let exe_name = if cfg!(windows) {
+        "BililiveRecorder.Cli.exe"
+    } else {
+        "BililiveRecorder.Cli"
+    };
     let mut paths = vec![
         "环境变量 BLR_CLI_PATH".to_string(),
         exe_dir.join(exe_name).display().to_string(),
@@ -353,12 +453,17 @@ pub fn cli_search_paths(exe_dir: &Path) -> String {
 }
 
 fn search_in(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
-    if !dir.is_dir() { return None; }
+    if !dir.is_dir() {
+        return None;
+    }
     search(dir, name, depth)
 }
 
 fn search(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
-    let entries = match fs::read_dir(dir) { Ok(e) => e, Err(_) => return None };
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return None,
+    };
     let mut dirs = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
@@ -368,7 +473,9 @@ fn search(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if depth == 0 { return None; }
+    if depth == 0 {
+        return None;
+    }
     dirs.iter().find_map(|d| search(d, name, depth - 1))
 }
 
@@ -385,8 +492,15 @@ pub enum PlayerChoice {
 impl PlayerChoice {
     /// 根据程序路径判断类型：文件名以 ffplay 开头的按 ffplay 处理
     pub fn for_path(p: PathBuf) -> Self {
-        let is_ffplay = p.file_stem().map(|s| s.to_string_lossy().to_lowercase().starts_with("ffplay")).unwrap_or(false);
-        if is_ffplay { PlayerChoice::Ffplay(p) } else { PlayerChoice::Generic(p) }
+        let is_ffplay = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase().starts_with("ffplay"))
+            .unwrap_or(false);
+        if is_ffplay {
+            PlayerChoice::Ffplay(p)
+        } else {
+            PlayerChoice::Generic(p)
+        }
     }
 }
 
@@ -394,26 +508,48 @@ impl PlayerChoice {
 /// 比 format 元数据可靠（头部 duration 在增长中的文件里是假值）。
 fn probe_last_pts(ffplay: &Path, file: &Path) -> Option<f64> {
     let ffprobe = ffplay.with_file_name("ffprobe.exe");
-    if !ffprobe.is_file() { return None; }
+    if !ffprobe.is_file() {
+        return None;
+    }
     let mut cmd = Command::new(&ffprobe);
-    cmd.args(["-v", "error", "-select_streams", "v",
-              "-show_entries", "packet=pts_time", "-of", "csv=p=0"])
-        .arg(file);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v",
+        "-show_entries",
+        "packet=pts_time",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(file);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let out = cmd.output().ok()?;
     let last = String::from_utf8_lossy(&out.stdout)
-        .lines().rev().find(|l| !l.trim().is_empty())?.trim().to_string();
-    last.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())?
+        .trim()
+        .to_string();
+    last.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// 记住的窗口矩形是否还值得用：太小的（ffplay 初始化阶段的 162×77 那种）
 /// 或整块跑到屏幕外的，一律不用，交给播放器自己决定初始尺寸。
 pub fn usable_geometry(g: Option<[i32; 4]>) -> Option<[i32; 4]> {
     let [left, top, w, h] = g?;
-    if w < 320 || h < 240 { return None; }
-    if w > 8000 || h > 8000 { return None; }
-    if left < -20000 || top < -20000 { return None; }
+    if w < 320 || h < 240 {
+        return None;
+    }
+    if w > 8000 || h > 8000 {
+        return None;
+    }
+    if left < -20000 || top < -20000 {
+        return None;
+    }
     Some([left, top, w, h])
 }
 
@@ -421,7 +557,12 @@ pub fn usable_geometry(g: Option<[i32; 4]>) -> Option<[i32; 4]> {
 pub fn is_still_writing(file: &Path) -> bool {
     std::fs::metadata(file)
         .and_then(|m| m.modified())
-        .map(|t| std::time::SystemTime::now().duration_since(t).map(|d| d.as_secs() < 30).unwrap_or(false))
+        .map(|t| {
+            std::time::SystemTime::now()
+                .duration_since(t)
+                .map(|d| d.as_secs() < 30)
+                .unwrap_or(false)
+        })
         .unwrap_or(false)
 }
 
@@ -430,8 +571,13 @@ pub fn is_still_writing(file: &Path) -> bool {
 /// follow_live = true 且文件还在写入时，快进到最后约 1.5 秒前，直接对上实时画面；
 /// 播放已经录完的文件则从头开始，不做这个跳转。
 /// 成功返回播放器进程号（System 方式返回 None），供窗口位置记忆用。
-pub fn launch_player(choice: &PlayerChoice, file: &Path, title: &str,
-                     geometry: Option<[i32; 4]>, follow_live: bool) -> Result<Option<u32>, String> {
+pub fn launch_player(
+    choice: &PlayerChoice,
+    file: &Path,
+    title: &str,
+    geometry: Option<[i32; 4]>,
+    follow_live: bool,
+) -> Result<Option<u32>, String> {
     let geometry = usable_geometry(geometry);
     let (exe, args): (&Path, Vec<String>) = match choice {
         PlayerChoice::System => {
@@ -441,17 +587,24 @@ pub fn launch_player(choice: &PlayerChoice, file: &Path, title: &str,
         PlayerChoice::Ffplay(exe) => {
             let mut a = vec![
                 "-autoexit".into(),
-                "-loglevel".into(), "error".into(),
-                "-window_title".into(), title.into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-window_title".into(),
+                title.into(),
             ];
             if let Some([left, top, w, h]) = geometry {
-                a.push("-left".into()); a.push(left.to_string());
-                a.push("-top".into()); a.push(top.to_string());
-                a.push("-x".into()); a.push(w.to_string());
-                a.push("-y".into()); a.push(h.to_string());
+                a.push("-left".into());
+                a.push(left.to_string());
+                a.push("-top".into());
+                a.push(top.to_string());
+                a.push("-x".into());
+                a.push(w.to_string());
+                a.push("-y".into());
+                a.push(h.to_string());
             }
             // 增长中的文件从头播会落后直播：快进到最后时间戳前 ~1.5 秒，直接对上实时
-            if follow_live && is_still_writing(file)
+            if follow_live
+                && is_still_writing(file)
                 && let Some(pts) = probe_last_pts(exe, file)
             {
                 let ss = (pts - 1.5).max(0.0);
@@ -470,7 +623,9 @@ pub fn launch_player(choice: &PlayerChoice, file: &Path, title: &str,
         .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let child = cmd.spawn().map_err(|e| format!("启动播放器 {} 失败：{e}", exe.display()))?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动播放器 {} 失败：{e}", exe.display()))?;
     Ok(Some(child.id()))
 }
 
@@ -487,8 +642,13 @@ pub fn watch_player_geometry(pid: u32, settings_path: PathBuf) {
         for _ in 0..(8 * 3600 * 2) {
             let rect = find_player_window(pid);
             match rect {
-                Some(r) => { seen = true; last = Some(r); }
-                None if seen => { break; }
+                Some(r) => {
+                    seen = true;
+                    last = Some(r);
+                }
+                None if seen => {
+                    break;
+                }
                 None => {}
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -500,8 +660,10 @@ pub fn watch_player_geometry(pid: u32, settings_path: PathBuf) {
         if let Ok(Some(rect)) = rx.recv() {
             if let Some(mut v) = read_settings_value(&settings_path) {
                 v["playerGeometry"] = serde_json::json!(rect);
-                let _ = std::fs::write(&settings_path,
-                    serde_json::to_string_pretty(&v).unwrap_or_default());
+                let _ = std::fs::write(
+                    &settings_path,
+                    serde_json::to_string_pretty(&v).unwrap_or_default(),
+                );
             }
         }
     });
@@ -512,9 +674,14 @@ pub fn watch_player_geometry(pid: u32, settings_path: PathBuf) {
 fn find_player_window(pid: u32) -> Option<[i32; 4]> {
     use winapi::shared::minwindef::LPARAM;
     use winapi::shared::windef::{HWND, RECT};
-    use winapi::um::winuser::{EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
+    use winapi::um::winuser::{
+        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
 
-    struct Ctx { pid: u32, rect: Option<[i32; 4]> }
+    struct Ctx {
+        pid: u32,
+        rect: Option<[i32; 4]>,
+    }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
         let ctx = &mut *(lparam as *mut Ctx);
         let mut wpid = 0u32;
@@ -533,7 +700,9 @@ fn find_player_window(pid: u32) -> Option<[i32; 4]> {
         1
     }
     let mut ctx = Ctx { pid, rect: None };
-    unsafe { EnumWindows(Some(cb), (&mut ctx as *mut Ctx) as LPARAM); }
+    unsafe {
+        EnumWindows(Some(cb), (&mut ctx as *mut Ctx) as LPARAM);
+    }
     ctx.rect
 }
 
@@ -545,7 +714,9 @@ fn read_settings_value(p: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
 }
 #[cfg(not(windows))]
-fn read_settings_value(_p: &Path) -> Option<serde_json::Value> { None }
+fn read_settings_value(_p: &Path) -> Option<serde_json::Value> {
+    None
+}
 
 /// 用系统默认程序打开文件或文件夹
 pub fn open_with_default(path: &Path) -> Result<(), String> {
@@ -564,12 +735,17 @@ pub fn open_with_default(path: &Path) -> Result<(), String> {
         cmd = Command::new("xdg-open");
         cmd.arg(path);
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    cmd.status().map(|_| ()).map_err(|e| format!("打开失败：{e}"))
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.status()
+        .map(|_| ())
+        .map_err(|e| format!("打开失败：{e}"))
 }
 
 /// 用系统默认浏览器打开链接（不做本地路径存在性检查）
-pub fn open_url(url: &str) -> Result<(), String> {    let mut cmd;
+pub fn open_url(url: &str) -> Result<(), String> {
+    let mut cmd;
     #[cfg(windows)]
     {
         cmd = Command::new("rundll32");
@@ -581,8 +757,12 @@ pub fn open_url(url: &str) -> Result<(), String> {    let mut cmd;
         cmd = Command::new("xdg-open");
         cmd.arg(url);
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    cmd.status().map(|_| ()).map_err(|e| format!("打开链接失败：{e}"))
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.status()
+        .map(|_| ())
+        .map_err(|e| format!("打开链接失败：{e}"))
 }
 
 #[cfg(test)]
@@ -592,13 +772,25 @@ mod tests {
     #[test]
     fn retry_only_for_disconnected_states() {
         // 三种「没连上」的状态，满 5 秒就该重探
-        for s in [CoreState::NotFound("x".into()), CoreState::Failed("x".into()), CoreState::Disabled] {
+        for s in [
+            CoreState::NotFound("x".into()),
+            CoreState::Failed("x".into()),
+            CoreState::Disabled,
+        ] {
             assert!(Launcher::retry_wanted(&s, 5_000), "{:?} 满 5 秒应重试", s);
-            assert!(!Launcher::retry_wanted(&s, 4_999), "{:?} 不到 5 秒不该重试", s);
+            assert!(
+                !Launcher::retry_wanted(&s, 4_999),
+                "{:?} 不到 5 秒不该重试",
+                s
+            );
         }
         // 这三种有自己的流程，不能被重探打扰
         for s in [CoreState::Pending, CoreState::Starting, CoreState::Ready] {
-            assert!(!Launcher::retry_wanted(&s, 600_000), "{:?} 不该走定时重探", s);
+            assert!(
+                !Launcher::retry_wanted(&s, 600_000),
+                "{:?} 不该走定时重探",
+                s
+            );
         }
     }
 
@@ -609,4 +801,3 @@ mod tests {
         assert!(!l.retry_due());
     }
 }
-

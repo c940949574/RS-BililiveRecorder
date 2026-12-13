@@ -8,11 +8,21 @@ use eframe::egui;
 use std::path::PathBuf;
 
 impl App {
-    pub(crate) fn data_dir(&self) -> PathBuf { self.exe_dir.join("data") }
-    pub(crate) fn settings_file(&self) -> PathBuf { self.data_dir().join("gui-settings.json") }
-    pub(crate) fn core_config_file(&self) -> PathBuf { self.data_dir().join("config.json") }
-    pub(crate) fn cli_log_file(&self) -> PathBuf { self.data_dir().join("cli.log") }
-    pub(crate) fn gui_log_file(&self) -> PathBuf { self.data_dir().join("gui.log") }
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.exe_dir.join("data")
+    }
+    pub(crate) fn settings_file(&self) -> PathBuf {
+        self.data_dir().join("gui-settings.json")
+    }
+    pub(crate) fn core_config_file(&self) -> PathBuf {
+        self.data_dir().join("config.json")
+    }
+    pub(crate) fn cli_log_file(&self) -> PathBuf {
+        self.data_dir().join("cli.log")
+    }
+    pub(crate) fn gui_log_file(&self) -> PathBuf {
+        self.data_dir().join("gui.log")
+    }
 
     /// 把 GUI 自身的错误追加到 data/gui.log（写不进去也不影响运行）
     pub(crate) fn gui_log(&self, msg: &str) {
@@ -29,13 +39,20 @@ impl App {
     /// 录制文件保存目录（相对路径按程序目录解析）
     pub(crate) fn work_dir(&self) -> PathBuf {
         let raw = self.cfg.work_dir.trim_matches('"').trim();
-        if raw.is_empty() { return self.exe_dir.join("录播文件"); }
+        if raw.is_empty() {
+            return self.exe_dir.join("录播文件");
+        }
         let p = PathBuf::from(raw);
-        if p.is_absolute() { p } else { self.exe_dir.join(p) }
+        if p.is_absolute() {
+            p
+        } else {
+            self.exe_dir.join(p)
+        }
     }
 
     pub(crate) fn load_settings() -> Config {
-        let exe_dir = std::env::current_exe().ok()
+        let exe_dir = std::env::current_exe()
+            .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
         let file = exe_dir.join("data").join("gui-settings.json");
@@ -51,7 +68,8 @@ impl App {
         let mut cfg = self.cfg.clone();
         cfg.work_dir = self.work_dir_str.trim_matches('"').trim().to_string();
         let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-        std::fs::write(self.settings_file(), json).map_err(|e| format!("{}：{e}", self.settings_file().display()))
+        std::fs::write(self.settings_file(), json)
+            .map_err(|e| format!("{}：{e}", self.settings_file().display()))
     }
 
     pub(crate) fn set_theme_mode(&mut self, mode: &str, ctx: &egui::Context) {
@@ -76,7 +94,12 @@ impl App {
         let work_dir = self.work_dir();
         let log_file = self.cli_log_file();
         match self.launcher.bootstrap(
-            self.cfg.auto_launch, cli, cfg_port, &config_file, &work_dir, &log_file,
+            self.cfg.auto_launch,
+            cli,
+            cfg_port,
+            &config_file,
+            &work_dir,
+            &log_file,
         ) {
             Ok(port) if port != 0 && port != cfg_port => {
                 // 端口被占用，录制核心换了端口
@@ -93,7 +116,9 @@ impl App {
     /// 不然 gui.log 会被「正在检查…」刷满。
     pub(crate) fn log_core_transition(&mut self, before: &str) {
         let after = self.launcher.state_text();
-        if after == before { return; }
+        if after == before {
+            return;
+        }
         let reportable = matches!(
             self.launcher.state,
             launcher::CoreState::Ready
@@ -101,17 +126,30 @@ impl App {
                 | launcher::CoreState::Failed(_)
                 | launcher::CoreState::Disabled
         );
-        if !reportable { return; }
+        if !reportable {
+            return;
+        }
         self.gui_log(&format!("录制核心：{after}"));
         if matches!(self.launcher.state, launcher::CoreState::NotFound(_)) {
             // 详细查找范围只进日志，顶栏放不下
-            self.gui_log(&format!("已查路径：{}", launcher::cli_search_paths(&self.exe_dir)));
+            self.gui_log(&format!(
+                "已查路径：{}",
+                launcher::cli_search_paths(&self.exe_dir)
+            ));
         }
     }
 
     pub(crate) fn reconnect(&mut self) {
-        let u = if self.cfg.username.is_empty() { None } else { Some(self.cfg.username.clone()) };
-        let p = if self.cfg.password.is_empty() { None } else { Some(self.cfg.password.clone()) };
+        let u = if self.cfg.username.is_empty() {
+            None
+        } else {
+            Some(self.cfg.username.clone())
+        };
+        let p = if self.cfg.password.is_empty() {
+            None
+        } else {
+            Some(self.cfg.password.clone())
+        };
         self.client = ApiClient::new(self.cfg.base_url.clone(), u, p);
         let auth = api::build_auth_header(&self.cfg.username, &self.cfg.password);
         self.launcher.set_endpoint(&self.cfg.base_url, auth);

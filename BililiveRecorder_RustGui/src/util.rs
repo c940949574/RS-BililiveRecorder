@@ -9,7 +9,12 @@ pub fn chrono_like_stamp() -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 /// 把「1970-01-01 起的天数」换成公历年月日（UTC）
@@ -28,7 +33,6 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 pub const DEFAULT_PORT: u16 = 2356;
 
-
 /// 当前 Unix 时间（秒，带小数）
 pub fn now_secs() -> f64 {
     std::time::SystemTime::now()
@@ -45,7 +49,11 @@ pub fn clock_label(secs: f64) -> String {
 
 /// 有限数值保留 n 位小数；NaN / Infinity 显示为 "—"
 pub fn fmt_finite(x: f64, digits: usize) -> String {
-    if x.is_finite() { format!("{x:.digits$}") } else { "—".to_string() }
+    if x.is_finite() {
+        format!("{x:.digits$}")
+    } else {
+        "—".to_string()
+    }
 }
 
 /// 日志时间只显示时分秒（核心给的是完整 ISO 时间）
@@ -53,7 +61,10 @@ pub fn short_time(ts: &str) -> String {
     if ts.is_empty() {
         return String::new();
     }
-    let part = ts.split('T').nth(1).or_else(|| ts.split(' ').nth(1)).unwrap_or(ts);
+    let part = ts
+        .split('T')
+        .nth(1)
+        .or_else(|| ts.split(' ').nth(1))
+        .unwrap_or(ts);
     part.chars().take(8).collect()
 }
-

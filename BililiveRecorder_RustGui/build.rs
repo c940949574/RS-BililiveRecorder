@@ -41,7 +41,11 @@ fn numeric_version(v: &str) -> String {
         .split('.')
         .map(|p| {
             let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if digits.is_empty() { "0".to_string() } else { digits }
+            if digits.is_empty() {
+                "0".to_string()
+            } else {
+                digits
+            }
         })
         .collect();
     while parts.len() < 4 {

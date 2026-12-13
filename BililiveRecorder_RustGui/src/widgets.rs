@@ -1,6 +1,6 @@
 //! 卡片上的通用按钮与文字样式。
-use eframe::egui;
 use crate::theme::Theme;
+use eframe::egui;
 
 /// 富文本小工具：弱化文字
 pub fn weak_text(th: &Theme, s: &str) -> egui::RichText {
@@ -12,10 +12,7 @@ pub fn load_auto_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let bytes = include_bytes!("../assets/auto_record.png");
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
-    let color = egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        img.as_raw(),
-    );
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
     Some(ctx.load_texture("auto_record", color, egui::TextureOptions::LINEAR))
 }
 
@@ -29,9 +26,23 @@ pub fn card_icon_btn(
     icon: Option<&egui::TextureHandle>,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 26.0), egui::Sense::click());
-    let fill = if on { th.pill } else { egui::Color32::TRANSPARENT };
-    let bd = if on { th.up.gamma_multiply(0.55) } else { th.line };
-    let color = if !enabled { th.line } else if on { th.up_soft } else { th.muted };
+    let fill = if on {
+        th.pill
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let bd = if on {
+        th.up.gamma_multiply(0.55)
+    } else {
+        th.line
+    };
+    let color = if !enabled {
+        th.line
+    } else if on {
+        th.up_soft
+    } else {
+        th.muted
+    };
     let p = ui.painter();
     p.rect(
         rect,
@@ -96,7 +107,10 @@ pub fn card_legend(ui: &mut egui::Ui, label: &str, color: egui::Color32, th: &Th
     let cy = rect.center().y;
     let p = ui.painter();
     p.line_segment(
-        [egui::pos2(rect.left(), cy), egui::pos2(rect.left() + 9.0, cy)],
+        [
+            egui::pos2(rect.left(), cy),
+            egui::pos2(rect.left() + 9.0, cy),
+        ],
         egui::Stroke::new(2.0, color),
     );
     p.text(
@@ -108,7 +122,14 @@ pub fn card_legend(ui: &mut egui::Ui, label: &str, color: egui::Color32, th: &Th
     );
 }
 
-pub fn card_ghost_btn(ui: &mut egui::Ui, text: &str, w: f32, size: f32, th: &Theme, enabled: bool) -> egui::Response {
+pub fn card_ghost_btn(
+    ui: &mut egui::Ui,
+    text: &str,
+    w: f32,
+    size: f32,
+    th: &Theme,
+    enabled: bool,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
     let color = if enabled { th.text } else { th.line };
     let p = ui.painter();
@@ -131,4 +152,3 @@ pub fn card_ghost_btn(ui: &mut egui::Ui, text: &str, w: f32, size: f32, th: &The
     }
     resp
 }
-
