@@ -12,9 +12,9 @@ use reqwest::blocking::Client;
 
 /// 从 img/sub 拼出 mixin key 的固定混排表（B 站前端写死的那张）
 const KEY_MAP: [usize; 64] = [
-    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19,
-    29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
-    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
+    28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25,
+    54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ];
 
 pub struct DanmuServer {
@@ -117,7 +117,11 @@ pub fn fetch_danmu_data(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let id = room_id.to_string();
-    let params = [("id", id.as_str()), ("type", "0"), ("web_location", "444.8")];
+    let params = [
+        ("id", id.as_str()),
+        ("type", "0"),
+        ("web_location", "444.8"),
+    ];
     let w_rid = sign(&params, &mixin, ts);
     let url = format!(
         "{api_host}/xlive/web-room/v1/index/getDanmuInfo?id={room_id}&type=0&web_location=444.8&w_rid={w_rid}&wts={ts}"
@@ -129,7 +133,9 @@ pub fn fetch_danmu_data(
         .header("Cookie", cookie)
         .send()
         .map_err(|e| format!("请求 getDanmuInfo 失败: {e}"))?;
-    let text = resp.text().map_err(|e| format!("读 getDanmuInfo 响应失败: {e}"))?;
+    let text = resp
+        .text()
+        .map_err(|e| format!("读 getDanmuInfo 响应失败: {e}"))?;
     let v: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("getDanmuInfo 不是 JSON: {e}"))?;
     let code = v["code"].as_i64().unwrap_or(-1);

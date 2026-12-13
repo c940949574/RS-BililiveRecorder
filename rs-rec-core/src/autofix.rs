@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use crate::amf::{self, Value};
 use crate::flv::{
-    is_aac_sequence_header, is_avc_sequence_header, write_tag, TagHeader, TsFixer, TAG_AUDIO,
+    is_aac_sequence_header, is_video_sequence_header, write_tag, TagHeader, TsFixer, TAG_AUDIO,
     TAG_SCRIPT, TAG_VIDEO,
 };
 
@@ -110,17 +110,30 @@ struct Filter {
 
 impl Filter {
     fn new() -> Self {
-        Self { prev: None, last_video_header: None, last_audio_header: None, fixer: TsFixer::new() }
+        Self {
+            prev: None,
+            last_video_header: None,
+            last_audio_header: None,
+            fixer: TsFixer::new(),
+        }
     }
 
     fn feed(&mut self, tag_type: u8, ts: u32, body: &[u8]) -> Feed {
-        if tag_type == TAG_VIDEO && is_avc_sequence_header(body) {
-            if self.last_video_header.as_ref().is_some_and(|b| b.as_slice() == body) {
+        if tag_type == TAG_VIDEO && is_video_sequence_header(body) {
+            if self
+                .last_video_header
+                .as_ref()
+                .is_some_and(|b| b.as_slice() == body)
+            {
                 return Feed::DupHeader;
             }
             self.last_video_header = Some(body.to_vec());
         } else if tag_type == TAG_AUDIO && is_aac_sequence_header(body) {
-            if self.last_audio_header.as_ref().is_some_and(|b| b.as_slice() == body) {
+            if self
+                .last_audio_header
+                .as_ref()
+                .is_some_and(|b| b.as_slice() == body)
+            {
                 return Feed::DupHeader;
             }
             self.last_audio_header = Some(body.to_vec());
@@ -160,7 +173,14 @@ struct TagScanner {
 impl TagScanner {
     fn new(path: &Path, start: u64, end: u64) -> Result<Self, String> {
         let f = File::open(path).map_err(|e| format!("打开输入失败: {e}"))?;
-        Ok(Self { f, pos: start, end, buf: vec![0u8; 1 << 16], skipped: 0, resyncs: 0 })
+        Ok(Self {
+            f,
+            pos: start,
+            end,
+            buf: vec![0u8; 1 << 16],
+            skipped: 0,
+            resyncs: 0,
+        })
     }
 
     /// 从 off 读满 out。越界或读不满返回 false（不算错误，交给调用方判断）。
@@ -176,7 +196,11 @@ impl TagScanner {
 
     fn read_u32(&mut self, off: u64) -> Option<u32> {
         let mut b = [0u8; 4];
-        if self.read_at(off, &mut b) { Some(u32::from_be_bytes(b)) } else { None }
+        if self.read_at(off, &mut b) {
+            Some(u32::from_be_bytes(b))
+        } else {
+            None
+        }
     }
 
     fn header_at(&mut self, off: u64) -> Option<TagHeader> {
@@ -193,7 +217,9 @@ impl TagScanner {
     /// 一个位置能不能当 tag 起点：类型合法、长度合理、PreviousTagSize 对得上、
     /// 而且下一个位置的头也像 tag（最后一个 tag 没有下一个，允许缺省）。
     fn is_boundary(&mut self, off: u64) -> bool {
-        let Some(h) = self.header_at(off) else { return false };
+        let Some(h) = self.header_at(off) else {
+            return false;
+        };
         if !matches!(h.tag_type, TAG_AUDIO | TAG_VIDEO | TAG_SCRIPT) {
             return false;
         }
@@ -260,7 +286,9 @@ impl TagScanner {
                 return Ok(None);
             }
             let start = self.pos;
-            let Some(h) = self.header_at(start) else { return Ok(None) };
+            let Some(h) = self.header_at(start) else {
+                return Ok(None);
+            };
             let type_ok = matches!(h.tag_type, TAG_AUDIO | TAG_VIDEO | TAG_SCRIPT);
             let size_ok = h.data_size > 0 && h.data_size <= MAX_TAG_BODY;
             let body_end = start + TAG_HEADER_LEN + h.data_size as u64;
@@ -277,7 +305,11 @@ impl TagScanner {
                         .is_some_and(|v| v == h.data_size + TAG_HEADER_LEN as u32);
                     if prev_ok {
                         self.pos = body_end + PREV_TAG_SIZE_LEN;
-                        return Ok(Some(RawTag { start, header: h, body }));
+                        return Ok(Some(RawTag {
+                            start,
+                            header: h,
+                            body,
+                        }));
                     }
                 }
             }
@@ -348,13 +380,16 @@ struct ScanResult {
 /// 扫一遍：切出段边界，同时把每段的统计（时长、码率、跳变次数）算完。
 /// 这样写出阶段只需要再读一遍对应区间。
 fn scan(input: &Path) -> Result<ScanResult, String> {
-    let len = std::fs::metadata(input).map_err(|e| format!("读不到输入文件: {e}"))?.len();
+    let len = std::fs::metadata(input)
+        .map_err(|e| format!("读不到输入文件: {e}"))?
+        .len();
     if len < FLV_HEADER_LEN {
         return Err("文件太短，连 FLV 头都没有".to_string());
     }
     let mut f = File::open(input).map_err(|e| format!("打开输入失败: {e}"))?;
     let mut flv_header = vec![0u8; FLV_HEADER_LEN as usize];
-    f.read_exact(&mut flv_header).map_err(|e| format!("读 FLV 头失败: {e}"))?;
+    f.read_exact(&mut flv_header)
+        .map_err(|e| format!("读 FLV 头失败: {e}"))?;
     if &flv_header[0..3] != b"FLV" {
         return Err(format!("不是 FLV 文件，开头是 {:02X?}", &flv_header[0..3]));
     }
@@ -384,13 +419,19 @@ fn scan(input: &Path) -> Result<ScanResult, String> {
         }
 
         let mut changed = false;
-        if h.tag_type == TAG_VIDEO && is_avc_sequence_header(&tag.body) {
-            if last_video.as_ref().is_some_and(|b| b.as_slice() != tag.body.as_slice()) {
+        if h.tag_type == TAG_VIDEO && is_video_sequence_header(&tag.body) {
+            if last_video
+                .as_ref()
+                .is_some_and(|b| b.as_slice() != tag.body.as_slice())
+            {
                 changed = true;
             }
             last_video = Some(tag.body.clone());
         } else if h.tag_type == TAG_AUDIO && is_aac_sequence_header(&tag.body) {
-            if last_audio.as_ref().is_some_and(|b| b.as_slice() != tag.body.as_slice()) {
+            if last_audio
+                .as_ref()
+                .is_some_and(|b| b.as_slice() != tag.body.as_slice())
+            {
                 changed = true;
             }
             last_audio = Some(tag.body.clone());
@@ -429,7 +470,6 @@ fn scan(input: &Path) -> Result<ScanResult, String> {
         // 尾部只有 script tag 之类，算进上一段
         last.end = len;
     }
-
 
     Ok(ScanResult {
         segments,
@@ -477,7 +517,11 @@ fn updated_metadata(
             Value::Number(audio_bytes as f64 * 8.0 / duration / 1000.0),
         );
     }
-    if ecma { Value::EcmaArray(fields) } else { Value::Object(fields) }
+    if ecma {
+        Value::EcmaArray(fields)
+    } else {
+        Value::Object(fields)
+    }
 }
 
 enum MetaPlan {
@@ -524,9 +568,11 @@ fn write_one_segment(
 ) -> Result<SegmentReport, String> {
     let (plan, outcome) = plan_metadata(script, seg);
 
-    let fout = File::create(out_path).map_err(|e| format!("创建 {} 失败: {e}", out_path.display()))?;
+    let fout =
+        File::create(out_path).map_err(|e| format!("创建 {} 失败: {e}", out_path.display()))?;
     let mut out = BufWriter::with_capacity(1 << 20, fout);
-    out.write_all(flv_header).map_err(|e| format!("写 FLV 头失败: {e}"))?;
+    out.write_all(flv_header)
+        .map_err(|e| format!("写 FLV 头失败: {e}"))?;
 
     match &plan {
         MetaPlan::Write(body) | MetaPlan::KeepOriginal(body) => {
@@ -563,7 +609,9 @@ fn write_one_segment(
     }
 
     out.flush().map_err(|e| format!("落盘失败: {e}"))?;
-    let bytes_out = std::fs::metadata(out_path).map_err(|e| format!("统计输出失败: {e}"))?.len();
+    let bytes_out = std::fs::metadata(out_path)
+        .map_err(|e| format!("统计输出失败: {e}"))?
+        .len();
 
     Ok(SegmentReport {
         file: out_path.display().to_string(),
@@ -662,7 +710,11 @@ impl AnalyzeReport {
         s.push_str(&format!("输入      {}\n", self.input_path));
         s.push_str(&format!(
             "结论      {}\n",
-            if self.need_fix { "需要修复" } else { "没有发现问题" }
+            if self.need_fix {
+                "需要修复"
+            } else {
+                "没有发现问题"
+            }
         ));
         s.push_str(&format!("修复后输出 {} 个文件\n", self.output_file_count));
         s.push_str(&format!(
@@ -797,7 +849,8 @@ pub fn analyze_file(input: &Path) -> Result<AnalyzeReport, String> {
     })
 }
 
-fn segment_paths(output: &Path, n: usize) -> Vec<PathBuf> {    if n <= 1 {
+fn segment_paths(output: &Path, n: usize) -> Vec<PathBuf> {
+    if n <= 1 {
         return vec![output.to_path_buf()];
     }
     let stem = output
@@ -805,7 +858,9 @@ fn segment_paths(output: &Path, n: usize) -> Vec<PathBuf> {    if n <= 1 {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".to_string());
     let dir = output.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    (1..=n).map(|i| dir.join(format!("{stem}_p{i:03}.flv"))).collect()
+    (1..=n)
+        .map(|i| dir.join(format!("{stem}_p{i:03}.flv")))
+        .collect()
 }
 
 /// 把 `input` 修到 `output`。序列头变化时会输出多个文件：`<stem>_p001.flv` …
@@ -817,7 +872,9 @@ pub fn fix_file(input: &Path, output: &Path) -> Result<FixReport, String> {
     if same {
         return Err("输入和输出是同一个文件，请换一个输出路径".to_string());
     }
-    let bytes_in = std::fs::metadata(input).map_err(|e| format!("读不到输入文件: {e}"))?.len();
+    let bytes_in = std::fs::metadata(input)
+        .map_err(|e| format!("读不到输入文件: {e}"))?
+        .len();
 
     let scan = scan(input)?;
     if scan.segments.is_empty() {
@@ -828,8 +885,17 @@ pub fn fix_file(input: &Path, output: &Path) -> Result<FixReport, String> {
     let mut reports = Vec::with_capacity(scan.segments.len());
     for (seg, path) in scan.segments.iter().zip(paths.iter()) {
         // 段内没有 script 就用全文件第一份当模板，保证各段字段一致
-        let script = seg.script_body.as_deref().or(scan.template_script.as_deref());
-        reports.push(write_one_segment(input, seg, path, &scan.flv_header, script)?);
+        let script = seg
+            .script_body
+            .as_deref()
+            .or(scan.template_script.as_deref());
+        reports.push(write_one_segment(
+            input,
+            seg,
+            path,
+            &scan.flv_header,
+            script,
+        )?);
     }
 
     Ok(FixReport {
@@ -944,13 +1010,21 @@ mod tests {
         assert_eq!(types.len(), 6);
         assert_eq!(types[0], TAG_SCRIPT);
         assert_eq!(ts[1], 0);
-        assert!(ts[1..].windows(2).all(|w| w[0] < w[1]), "时间戳必须严格递增: {ts:?}");
+        assert!(
+            ts[1..].windows(2).all(|w| w[0] < w[1]),
+            "时间戳必须严格递增: {ts:?}"
+        );
         assert!(report.duration_ms < 100);
 
         let meta = amf::parse_metadata_exact(&script.unwrap()).expect("输出元数据必须自洽");
-        let Value::EcmaArray(fields) = meta else { panic!("不是 ECMA 数组") };
+        let Value::EcmaArray(fields) = meta else {
+            panic!("不是 ECMA 数组")
+        };
         assert_eq!(
-            fields.iter().find(|(k, _)| k == "duration").map(|(_, v)| v.clone()),
+            fields
+                .iter()
+                .find(|(k, _)| k == "duration")
+                .map(|(_, v)| v.clone()),
             Some(Value::Number(report.duration_ms as f64 / 1000.0))
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -996,7 +1070,11 @@ mod tests {
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
-        assert_eq!(names, vec!["in.flv".to_string()], "analyze 不许写盘: {names:?}");
+        assert_eq!(
+            names,
+            vec!["in.flv".to_string()],
+            "analyze 不许写盘: {names:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1005,7 +1083,10 @@ mod tests {
     fn analyze_clean_stream_needs_no_fix() {
         let hdr_a: &[u8] = &[0x17, 0x00, 0x00, 0x00, 0x00, 0xAA];
         let key: &[u8] = &[0x17, 0x01, 0x00, 0x11, 0x22];
-        let meta = metadata_body(vec![("encoder".to_string(), Value::String("Lavf60.16.100".into()))]);
+        let meta = metadata_body(vec![(
+            "encoder".to_string(),
+            Value::String("Lavf60.16.100".into()),
+        )]);
 
         let src = build(&[
             (TAG_SCRIPT, &meta, 0),
@@ -1067,10 +1148,16 @@ mod tests {
         let (_, ts2, script2, bodies2) = read_back(&p2);
         assert_eq!(ts1[1], 0);
         assert_eq!(ts2[1], 0, "第二段的时间戳必须从 0 重新开始");
-        assert!(script1.is_some() && script2.is_some(), "每段都要有自己的元数据");
+        assert!(
+            script1.is_some() && script2.is_some(),
+            "每段都要有自己的元数据"
+        );
         // 第二段开头必须是新的序列头，而不是旧的
         assert_eq!(bodies2[1].as_slice(), hdr_b);
-        assert!(!bodies2.iter().any(|b| b.as_slice() == hdr_a), "第二段不该混进旧 header");
+        assert!(
+            !bodies2.iter().any(|b| b.as_slice() == hdr_a),
+            "第二段不该混进旧 header"
+        );
         assert!(bodies1.iter().any(|b| b.as_slice() == hdr_a));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -1168,14 +1255,25 @@ mod tests {
 
         let (_, _, script, _) = read_back(&outp);
         let meta = amf::parse_metadata_exact(&script.unwrap()).expect("输出元数据必须自洽");
-        let Value::EcmaArray(fields) = meta else { panic!("不是 ECMA 数组") };
-        assert!(!fields.iter().any(|(k, _)| k == "keyframes"), "keyframes 必须删掉");
+        let Value::EcmaArray(fields) = meta else {
+            panic!("不是 ECMA 数组")
+        };
+        assert!(
+            !fields.iter().any(|(k, _)| k == "keyframes"),
+            "keyframes 必须删掉"
+        );
         assert!(!fields.iter().any(|(k, _)| k == "filesize"));
         assert_eq!(
-            fields.iter().find(|(k, _)| k == "duration").map(|(_, v)| v.clone()),
+            fields
+                .iter()
+                .find(|(k, _)| k == "duration")
+                .map(|(_, v)| v.clone()),
             Some(Value::Number(1.0))
         );
-        let nested = fields.iter().find(|(k, _)| k == "BililiveRecorder").map(|(_, v)| v.clone());
+        let nested = fields
+            .iter()
+            .find(|(k, _)| k == "BililiveRecorder")
+            .map(|(_, v)| v.clone());
         assert!(
             matches!(nested, Some(Value::EcmaArray(ref f)) if f.iter().any(|(k, _)| k == "StartTime")),
             "嵌套的 BililiveRecorder 字段丢了"
@@ -1203,7 +1301,10 @@ mod tests {
     /// 没有元数据时补一份最小的
     #[test]
     fn creates_metadata_when_missing() {
-        let src = build(&[(TAG_VIDEO, &[0x17, 0x00], 0), (TAG_VIDEO, &[0x17, 0x01, 0x01], 40)]);
+        let src = build(&[
+            (TAG_VIDEO, &[0x17, 0x00], 0),
+            (TAG_VIDEO, &[0x17, 0x01, 0x01], 40),
+        ]);
         let dir = tmpdir("rs_autofix_create");
         let inp = dir.join("in.flv");
         let outp = dir.join("out.flv");
@@ -1213,7 +1314,9 @@ mod tests {
         assert_eq!(report.segments[0].metadata, MetaOutcome::Created);
         let (_, _, script, _) = read_back(&outp);
         let meta = amf::parse_metadata_exact(&script.unwrap()).unwrap();
-        let Value::EcmaArray(fields) = meta else { panic!("不是 ECMA 数组") };
+        let Value::EcmaArray(fields) = meta else {
+            panic!("不是 ECMA 数组")
+        };
         assert!(fields.iter().any(|(k, _)| k == "duration"));
         std::fs::remove_dir_all(&dir).ok();
     }

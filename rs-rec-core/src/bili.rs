@@ -72,17 +72,18 @@ impl reqwest::dns::Resolve for FamilyResolver {
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
 
-            let kept = pick_family(looked, fam).map_err(|msg| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("{host} {msg}"),
-                ))
-            })?;
+            let kept = pick_family(looked, fam).map_err(
+                |msg| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("{host} {msg}"),
+                    ))
+                },
+            )?;
             Ok(Box::new(kept.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
-
 
 pub(crate) const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -180,7 +181,14 @@ pub fn parse_bind(s: &str) -> Option<(std::net::IpAddr, Option<String>)> {
     if let Some((ip, zone)) = s.rsplit_once('%') {
         let ip: std::net::IpAddr = ip.trim().parse().ok()?;
         let zone = zone.trim();
-        return Some((ip, if zone.is_empty() { None } else { Some(zone.to_string()) }));
+        return Some((
+            ip,
+            if zone.is_empty() {
+                None
+            } else {
+                Some(zone.to_string())
+            },
+        ));
     }
     s.parse().ok().map(|ip| (ip, None))
 }
@@ -190,7 +198,11 @@ impl NetCfg {
     pub fn from_store(store: &crate::config_api::ConfigStore) -> Self {
         let ms = |key: &str, def: u64| -> Duration {
             let v = store.i64_opt(key);
-            Duration::from_millis(if v <= 0 { def } else { (v as u64).clamp(500, 600_000) })
+            Duration::from_millis(if v <= 0 {
+                def
+            } else {
+                (v as u64).clamp(500, 600_000)
+            })
         };
         let bind = store.str_opt("networkTransportBindAddress");
         let parsed = parse_bind(&bind);
@@ -212,7 +224,11 @@ impl NetCfg {
             .dns_resolver(std::sync::Arc::new(FamilyResolver));
         // C# 默认「不用系统代理」，而 reqwest 默认会读 HTTP(S)_PROXY 环境变量。
         // 所以 false 时必须显式 no_proxy，否则两边行为不一致。
-        let b = if self.use_system_proxy { b } else { b.no_proxy() };
+        let b = if self.use_system_proxy {
+            b
+        } else {
+            b.no_proxy()
+        };
         match self.bind_address {
             Some(ip) => b.local_address(ip),
             None => b,
@@ -330,13 +346,37 @@ pub fn room_base_info(c: &reqwest::blocking::Client, ids: &[i64]) -> Result<Vec<
         out.push(RoomBase {
             room_id: r.get("room_id").and_then(|x| x.as_i64()).unwrap_or(0),
             uid: r.get("uid").and_then(|x| x.as_i64()).unwrap_or(0),
-            title: r.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            uname: r.get("uname").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            title: r
+                .get("title")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            uname: r
+                .get("uname")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
             live_status: r.get("live_status").and_then(|x| x.as_i64()).unwrap_or(0),
-            area_name: r.get("area_name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            parent_area_name: r.get("parent_area_name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            live_time: r.get("live_time").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            cover: r.get("cover").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            area_name: r
+                .get("area_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            parent_area_name: r
+                .get("parent_area_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            live_time: r
+                .get("live_time")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            cover: r
+                .get("cover")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
         });
     }
     Ok(out)
@@ -347,11 +387,7 @@ pub fn room_base_info(c: &reqwest::blocking::Client, ids: &[i64]) -> Result<Vec<
 /// `getRoomBaseInfo` 对 6 这种老号只返回 `by_room_ids["7734200"]`，
 /// 压根没有 "6" 这个 key，所以拿配置里的号去比对永远匹配不上。
 pub fn resolve_room_id(c: &reqwest::blocking::Client, room_id: i64) -> Result<i64, String> {
-    let url = format!(
-        "{}/room/v1/Room/get_info?room_id={}",
-        api_host(),
-        room_id
-    );
+    let url = format!("{}/room/v1/Room/get_info?room_id={}", api_host(), room_id);
     let v = get_json(c, &url)?;
     if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
         return Err(format!(
@@ -440,7 +476,11 @@ pub fn play_url_with(
                 if !allowed.is_empty() {
                     // 命中的就是用户要的第一档，不必再折腾
                     if allowed.first().is_some_and(|w| {
-                        qn == w.qn && codec_matches(w.codec, best.as_ref().map(|b| b.2.codec.as_str()).unwrap_or(""))
+                        qn == w.qn
+                            && codec_matches(
+                                w.codec,
+                                best.as_ref().map(|b| b.2.codec.as_str()).unwrap_or(""),
+                            )
                     }) {
                         matched_wanted = true;
                         break;
@@ -488,12 +528,18 @@ fn play_url_once(
         ));
     }
     // live_status != 1 就是没开播，不算错误
-    let live = v.pointer("/data/live_status").and_then(|x| x.as_i64()).unwrap_or(0);
+    let live = v
+        .pointer("/data/live_status")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
     if live != 1 {
         return Ok(None);
     }
 
-    let streams = match v.pointer("/data/playurl_info/playurl/stream").and_then(|s| s.as_array()) {
+    let streams = match v
+        .pointer("/data/playurl_info/playurl/stream")
+        .and_then(|s| s.as_array())
+    {
         Some(s) => s,
         None => return Ok(None),
     };
@@ -503,13 +549,18 @@ fn play_url_once(
     // 先把所有候选收齐，再交给 pick() 决定——因为“用户要哪一档”只有到齐了才知道。
     let mut cands: Vec<(bool, i64, PlayUrl)> = Vec::new();
     for s in streams {
-        let proto = s.get("protocol_name").and_then(|x| x.as_str()).unwrap_or("");
+        let proto = s
+            .get("protocol_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
         let is_flv = proto == "http_stream";
         let is_hls = proto == "http_hls";
         if !is_flv && !is_hls {
             continue;
         }
-        let Some(formats) = s.get("format").and_then(|f| f.as_array()) else { continue };
+        let Some(formats) = s.get("format").and_then(|f| f.as_array()) else {
+            continue;
+        };
         for f in formats {
             let fmt_name = f.get("format_name").and_then(|x| x.as_str()).unwrap_or("");
             if is_flv && fmt_name != "flv" {
@@ -520,9 +571,14 @@ fn play_url_once(
             if is_hls && fmt_name != "fmp4" {
                 continue;
             }
-            let Some(codecs) = f.get("codec").and_then(|c| c.as_array()) else { continue };
+            let Some(codecs) = f.get("codec").and_then(|c| c.as_array()) else {
+                continue;
+            };
             for cd in codecs {
-                let Some(info) = cd.get("url_info").and_then(|u| u.as_array()).and_then(|a| a.first())
+                let Some(info) = cd
+                    .get("url_info")
+                    .and_then(|u| u.as_array())
+                    .and_then(|a| a.first())
                 else {
                     continue;
                 };
@@ -677,7 +733,8 @@ pub fn download_to_file(
         match resp.read(&mut buf) {
             Ok(0) => break StopReason::StreamEnd,
             Ok(n) => {
-                file.write_all(&buf[..n]).map_err(|e| format!("写盘失败: {e}"))?;
+                file.write_all(&buf[..n])
+                    .map_err(|e| format!("写盘失败: {e}"))?;
                 total += n as u64;
                 on_chunk(total);
             }
@@ -704,8 +761,16 @@ mod net_tests {
         let mut s = crate::config_api::ConfigStore::new();
 
         let d = NetCfg::from_store(&s);
-        assert_eq!(d.api_timeout, Duration::from_millis(10_000), "timingApiTimeout 默认 10s");
-        assert_eq!(d.connect_timeout, Duration::from_millis(5_000), "timingStreamConnect 默认 5s");
+        assert_eq!(
+            d.api_timeout,
+            Duration::from_millis(10_000),
+            "timingApiTimeout 默认 10s"
+        );
+        assert_eq!(
+            d.connect_timeout,
+            Duration::from_millis(5_000),
+            "timingStreamConnect 默认 5s"
+        );
         assert!(!d.use_system_proxy, "C# 默认不用系统代理");
         assert!(d.bind_address.is_none());
 
@@ -719,7 +784,10 @@ mod net_tests {
         assert_eq!(o.api_timeout, Duration::from_millis(3000));
         assert_eq!(o.connect_timeout, Duration::from_millis(1500));
         assert!(o.use_system_proxy);
-        assert_eq!(o.bind_address.map(|ip| ip.to_string()).as_deref(), Some("127.0.0.1"));
+        assert_eq!(
+            o.bind_address.map(|ip| ip.to_string()).as_deref(),
+            Some("127.0.0.1")
+        );
     }
 
     /// 非法值不能把进程带进「0 秒超时」的死路
@@ -731,8 +799,16 @@ mod net_tests {
             "optionalTimingStreamConnect": { "hasValue": true, "value": -5 }
         }));
         let c = NetCfg::from_store(&s);
-        assert_eq!(c.api_timeout, Duration::from_millis(10_000), "0 应回落到默认");
-        assert_eq!(c.connect_timeout, Duration::from_millis(5_000), "负数应回落到默认");
+        assert_eq!(
+            c.api_timeout,
+            Duration::from_millis(10_000),
+            "0 应回落到默认"
+        );
+        assert_eq!(
+            c.connect_timeout,
+            Duration::from_millis(5_000),
+            "负数应回落到默认"
+        );
     }
 
     /// liveApiHost 是进程级变量，空串要回落到官方主机
@@ -759,7 +835,11 @@ mod qn_tests {
                 format: if flv { "flv".into() } else { "fmp4".into() },
                 codec: codec.to_string(),
                 host: "http://x".into(),
-                protocol: if flv { "http_stream".into() } else { "http_hls".into() },
+                protocol: if flv {
+                    "http_stream".into()
+                } else {
+                    "http_hls".into()
+                },
             },
         )
     }
@@ -792,10 +872,7 @@ mod qn_tests {
     #[test]
     fn preference_wins_over_higher_qn() {
         // 用户要 400，即便有 10000 也应该给 400
-        let cands = vec![
-            mk(10000, "avc", true),
-            mk(400, "avc", true),
-        ];
+        let cands = vec![mk(10000, "avc", true), mk(400, "avc", true)];
         let got = pick(cands, &parse_allowed_qn("avc400")).unwrap();
         assert_eq!(got.1, 400);
     }
@@ -803,20 +880,14 @@ mod qn_tests {
     #[test]
     fn preference_follows_user_order_across_codecs() {
         // 写成 hevc 优先就该给 hevc，哪怕 avc 排在前
-        let cands = vec![
-            mk(10000, "avc", true),
-            mk(10000, "hevc", true),
-        ];
+        let cands = vec![mk(10000, "avc", true), mk(10000, "hevc", true)];
         let got = pick(cands, &parse_allowed_qn("hevc10000,avc10000")).unwrap();
         assert_eq!(got.2.codec, "hevc");
     }
 
     #[test]
     fn flv_preferred_within_same_tier() {
-        let cands = vec![
-            mk(10000, "avc", false),
-            mk(10000, "avc", true),
-        ];
+        let cands = vec![mk(10000, "avc", false), mk(10000, "avc", true)];
         let got = pick(cands, &parse_allowed_qn("avc10000")).unwrap();
         assert!(got.0, "同档应该优先 FLV");
     }
@@ -824,10 +895,7 @@ mod qn_tests {
     #[test]
     fn falls_back_to_best_when_preference_missing() {
         // 用户要 10000，但只给到 250 —— 不能空手而归
-        let cands = vec![
-            mk(250, "avc", true),
-            mk(150, "avc", true),
-        ];
+        let cands = vec![mk(250, "avc", true), mk(150, "avc", true)];
         let got = pick(cands, &parse_allowed_qn("avc10000")).unwrap();
         assert_eq!(got.1, 250);
     }
@@ -835,10 +903,7 @@ mod qn_tests {
     #[test]
     fn no_preference_keeps_original_strategy() {
         // 无配置时行为要和改动前一致：FLV 优先，其次 qn 高
-        let cands = vec![
-            mk(10000, "avc", false),
-            mk(400, "avc", true),
-        ];
+        let cands = vec![mk(10000, "avc", false), mk(400, "avc", true)];
         let got = pick(cands, &[]).unwrap();
         assert!(got.0, "FLV 应优先于 HLS");
         assert_eq!(got.1, 400);
@@ -869,11 +934,20 @@ mod family_tests {
     /// 一旦回落，用户设 Ipv4 依然会悄悄走 v6，配置就等于没有。
     #[test]
     fn outbound_family_never_falls_back() {
-        assert_eq!(pick_family(vec![v4(1), v6(2)], Family::Any).unwrap().len(), 2);
+        assert_eq!(
+            pick_family(vec![v4(1), v6(2)], Family::Any).unwrap().len(),
+            2
+        );
 
         // v4 排在前面也不许混进去
-        assert_eq!(pick_family(vec![v4(1), v6(2)], Family::Ipv6).unwrap(), vec![v6(2)]);
-        assert_eq!(pick_family(vec![v6(2), v4(1)], Family::Ipv4).unwrap(), vec![v4(1)]);
+        assert_eq!(
+            pick_family(vec![v4(1), v6(2)], Family::Ipv6).unwrap(),
+            vec![v6(2)]
+        );
+        assert_eq!(
+            pick_family(vec![v6(2), v4(1)], Family::Ipv4).unwrap(),
+            vec![v4(1)]
+        );
 
         let e = pick_family(vec![v4(1)], Family::Ipv6).unwrap_err();
         assert!(e.contains("没有 Ipv6"), "错误要说明原因，实际: {e}");
@@ -922,8 +996,14 @@ mod bind_tests {
     fn parses_plain_and_zoned_addresses() {
         assert_eq!(parse_bind(""), None, "空串就是不绑定");
         assert_eq!(parse_bind("   "), None);
-        assert_eq!(parse_bind("127.0.0.1"), Some(("127.0.0.1".parse::<IpAddr>().unwrap(), None)));
-        assert_eq!(parse_bind("::1"), Some(("::1".parse::<IpAddr>().unwrap(), None)));
+        assert_eq!(
+            parse_bind("127.0.0.1"),
+            Some(("127.0.0.1".parse::<IpAddr>().unwrap(), None))
+        );
+        assert_eq!(
+            parse_bind("::1"),
+            Some(("::1".parse::<IpAddr>().unwrap(), None))
+        );
 
         // 链路本地 + scope id：C# 的 IPAddress.TryParse 认这个，不能直接判非法
         let (ip, zone) = parse_bind("fe80::1%18").expect("带 %zone 也必须解析成功");
@@ -936,7 +1016,10 @@ mod bind_tests {
 
         // 垃圾输入仍然当没填，只是不再牵连正常写法
         assert_eq!(parse_bind("不是地址"), None);
-        assert_eq!(parse_bind("fe80::1%"), Some(("fe80::1".parse::<IpAddr>().unwrap(), None)));
+        assert_eq!(
+            parse_bind("fe80::1%"),
+            Some(("fe80::1".parse::<IpAddr>().unwrap(), None))
+        );
     }
 
     /// 带 zone 时必须留下一条告警，否则就是「看着生效其实没生效」

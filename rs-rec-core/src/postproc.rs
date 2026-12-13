@@ -75,10 +75,7 @@ impl PostProc {
     pub fn new(template: &str, log: Arc<dyn Fn(String) + Send + Sync>) -> Self {
         let template = template.trim().to_string();
         if template.is_empty() {
-            return Self {
-                tx: None,
-                template,
-            };
+            return Self { tx: None, template };
         }
         let (tx, rx) = channel::<Job>();
         let spawned = std::thread::Builder::new()
@@ -141,7 +138,14 @@ fn run_one(job: &Job, log: &Arc<dyn Fn(String) + Send + Sync>) {
         )),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
-            let tail: String = err.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+            let tail: String = err
+                .chars()
+                .rev()
+                .take(300)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
             log(format!(
                 "后处理退出码 {}（{}）：{} | stderr: {}",
                 o.status.code().unwrap_or(-1),
@@ -150,7 +154,10 @@ fn run_one(job: &Job, log: &Arc<dyn Fn(String) + Send + Sync>) {
                 tail.trim()
             ));
         }
-        Err(e) => log(format!("后处理启不来（{}）：{} | {}", job.info.event, job.cmd, e)),
+        Err(e) => log(format!(
+            "后处理启不来（{}）：{} | {}",
+            job.info.event, job.cmd, e
+        )),
     }
 }
 
@@ -169,7 +176,10 @@ mod tests {
             size: 1024,
             event: "segment",
         };
-        let cmd = expand("ffmpeg -i {file} {dir}/{filename}.mp3 # {roomId} {event} {duration}", &info);
+        let cmd = expand(
+            "ffmpeg -i {file} {dir}/{filename}.mp3 # {roomId} {event} {duration}",
+            &info,
+        );
         assert!(cmd.contains("D:/rec/a-1/x.flv"));
         assert!(cmd.contains("D:/rec/a-1"));
         assert!(cmd.contains("# 1 segment 12.500"));

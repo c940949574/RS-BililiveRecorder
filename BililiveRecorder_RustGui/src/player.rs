@@ -1487,6 +1487,24 @@ mod tests {
         assert!(vf.starts_with("scale=1280:720"));
     }
 
+    /// 档位必须构造时就记住。房间列表是"起播前"把档位传进来的，
+    /// 如果只想着起播后再赋 quality，命令行早按原尺寸发出去了（实测踩过：
+    /// RS_AUTO_PLAY=房间:720 打出来的还是 scale=1920:1080）。
+    #[test]
+    fn start_with_keeps_requested_quality() {
+        let p = Player::start_with(
+            PathBuf::from("ffmpeg-not-here.exe"),
+            PathBuf::from("."),
+            Vec::new(),
+            "档位".to_string(),
+            None,
+            Quality::P720,
+        );
+        assert_eq!(p.quality, Quality::P720);
+        let q = Player::start(PathBuf::from("ffmpeg-not-here.exe"), PathBuf::from("."), Vec::new(), "默认".to_string(), None);
+        assert_eq!(q.quality, Quality::Source, "不指定档位时仍按原始分辨率");
+    }
+
     /// 核显兜底：只借 d3d11va 解码，缩放留给 CPU。
     /// 不能用 scale_d3d11（这版 ffmpeg 建不了帧）也不能用 scale_d3d12（画质 25dB）。
     #[test]

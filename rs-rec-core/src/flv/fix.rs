@@ -32,7 +32,13 @@ pub struct TsFixer {
 
 impl TsFixer {
     pub fn new() -> Self {
-        Self { offset: 0, last_original: None, target: 0, last_out: -1, jumps: 0 }
+        Self {
+            offset: 0,
+            last_original: None,
+            target: 0,
+            last_out: -1,
+            jumps: 0,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -70,9 +76,18 @@ impl TsFixer {
                 self.last_original = Some(curr);
                 let raw = (curr - self.offset).max(0);
                 // 严格递增兜底：只在撞车时补 1ms，正常帧不受影响，不会造成漂移累积
-                let out = if raw <= self.last_out { self.last_out + 1 } else { raw };
+                let out = if raw <= self.last_out {
+                    self.last_out + 1
+                } else {
+                    raw
+                };
                 self.last_out = out;
-                self.target = out + if tag_type == TAG_VIDEO { VIDEO_FRAME_MS } else { AUDIO_FRAME_MS };
+                self.target = out
+                    + if tag_type == TAG_VIDEO {
+                        VIDEO_FRAME_MS
+                    } else {
+                        AUDIO_FRAME_MS
+                    };
                 out as u32
             }
         }

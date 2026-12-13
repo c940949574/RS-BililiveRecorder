@@ -87,8 +87,22 @@ pub fn gen_guid() -> String {
     let h: Vec<String> = g.iter().map(|b| format!("{:02x}", b)).collect();
     format!(
         "{}{}{}{}-{}{}-{}{}-{}{}-{}{}{}{}{}{}",
-        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13],
-        h[14], h[15]
+        h[0],
+        h[1],
+        h[2],
+        h[3],
+        h[4],
+        h[5],
+        h[6],
+        h[7],
+        h[8],
+        h[9],
+        h[10],
+        h[11],
+        h[12],
+        h[13],
+        h[14],
+        h[15]
     )
 }
 
@@ -151,11 +165,7 @@ impl Webhook {
         let v1 = split_urls(v1_raw);
         let v2 = split_urls(v2_raw);
         if v1.is_empty() && v2.is_empty() {
-            return Self {
-                tx: None,
-                v1,
-                v2,
-            };
+            return Self { tx: None, v1, v2 };
         }
         let (tx, rx) = channel::<Job>();
         let spawned = std::thread::Builder::new()
@@ -165,7 +175,11 @@ impl Webhook {
                     .timeout(Duration::from_secs(10))
                     .user_agent(format!("BililiveRecorder/{}", env!("CARGO_PKG_VERSION")))
                     .build()
-                    .or_else(|_| reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build());
+                    .or_else(|_| {
+                        reqwest::blocking::Client::builder()
+                            .timeout(Duration::from_secs(10))
+                            .build()
+                    });
                 let client = match client {
                     Ok(c) => c,
                     Err(e) => {
@@ -258,7 +272,11 @@ impl Webhook {
     }
 }
 
-fn send_one(client: &reqwest::blocking::Client, job: &Job, log: &Arc<dyn Fn(String) + Send + Sync>) {
+fn send_one(
+    client: &reqwest::blocking::Client,
+    job: &Job,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+) {
     let mut last = String::new();
     for i in 0..3u64 {
         if i > 0 {

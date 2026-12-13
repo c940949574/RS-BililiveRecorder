@@ -5,6 +5,37 @@ use crate::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// 解析 `RS_AUTO_PLAY` 的值：`720` / `360` / `src`（或空）→ 起播档位。
+/// 也接受 `房间号:档位` 的形式，指定播哪个房间（无论它有没有在录）。
+/// 认不出来就返回 None，交给默认行为（原始分辨率、优先在录的房间）。
+fn auto_play_spec(spec: &str) -> (Option<i64>, Option<player::Quality>) {
+    let mut room = None;
+    let mut rest = spec.trim();
+    if let Some((head, tail)) = rest.split_once(':') {
+        if let Ok(id) = head.trim().parse::<i64>() {
+            room = Some(id);
+            rest = tail.trim();
+        }
+    } else if let Some(q) = quality_of(rest) {
+        // 只写 720 / 360 / src：表示档位，不是房间号
+        return (None, Some(q));
+    } else if let Ok(id) = rest.parse::<i64>() {
+        // 只写房间号：表示播这个房间自己的档位（默认画质）
+        return (Some(id), None);
+    }
+    (room, quality_of(rest))
+}
+
+/// 档位字符串 → Quality；认不出来返回 None
+fn quality_of(s: &str) -> Option<player::Quality> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "720" | "p720" => Some(player::Quality::P720),
+        "360" | "p360" => Some(player::Quality::P360),
+        "src" | "source" => Some(player::Quality::Source),
+        _ => None,
+    }
+}
+
 impl App {
     // ---------- 房间列表 ----------
 
@@ -270,14 +301,34 @@ impl App {
                     if !self.rooms.iter().any(|r| r.key() == k) { self.series.remove(&k); }
                 }
                 // 调试用：设了 RS_AUTO_PLAY 就自动打开第一个在录房间的播放窗口。
+                // 值写 720 / 360 / src 可以顺带指定起播档位（不写就按默认的原始分辨率），
+                // 这样测各档位的真实开销时不用鼠标点档位按钮。
                 // 只能开一次：用户点了 X 之后 player 变成 None，如果这里每轮都补开，
                 // 窗口会在 2 秒内又冒出来，看起来就是"点 X 关不掉"。
                 if !self.auto_play_done
                     && self.player.is_none()
                     && std::env::var_os("RS_AUTO_PLAY").is_some()
                 {
-                    if let Some(r) = self.rooms.iter().find(|r| r.recording).cloned() {
-                        self.play_current(&r);
+                    // 优先播正在录的房间；调试时如果一个都没在录，就退而播已有的录播文件，
+                    // 这样调渲染/播放开销不用等主播开播
+                    let spec = std::env::var("RS_AUTO_PLAY").unwrap_or_default();
+                    let (want_room, want_q) = auto_play_spec(&spec);
+                    let target = match want_room {
+                        Some(id) => self.rooms.iter().find(|r| r.room_id == id).cloned(),
+                        None => self
+                            .rooms
+                            .iter()
+                            .find(|r| r.recording)
+                            .cloned()
+                            .or_else(|| {
+                                self.rooms
+                                    .iter()
+                                    .find(|r| self.find_recording_file(r).is_some())
+                                    .cloned()
+                            }),
+                    };
+                    if let Some(r) = target {
+                        self.play_current_q(&r, want_q);
                         self.auto_play_done = true;
                     }
                 }
@@ -336,6 +387,12 @@ impl App {
     /// 打开内嵌播放器。播放列表、解码、切片衔接都在 player 模块里，
     /// 这里只负责确定保存目录和起播文件。
     pub(crate) fn play_current(&mut self, room: &Room) {
+        self.play_current_q(room, None);
+    }
+
+    /// 起播，顺带指定档位。档位必须在这里就传给 ffmpeg——起播后再改 `quality` 字段
+    /// 只是改了状态，要不要重启解码是另一回事，命令行已经按原尺寸发出去了。
+    pub(crate) fn play_current_q(&mut self, room: &Room, quality: Option<player::Quality>) {
         // 每次点播放前刷新一次真实工作目录（本地缓存失效也无妨，localhost 调用很快）
         if let Ok(wd) = self.client.get_workdir() {
             if !wd.trim().is_empty() { self.api_workdir = Some(wd); }
@@ -348,12 +405,13 @@ impl App {
         let title = room.display_name().to_string();
         let ids = vec![room.room_id.to_string(), room.short_id.to_string()];
         self.player = Some(std::sync::Arc::new(std::sync::Mutex::new({
-            let mut p = player::Player::start(
+            let mut p = player::Player::start_with(
                 ffmpeg,
                 self.record_root(),
                 ids,
                 title.clone(),
                 start,
+                quality.unwrap_or(player::Quality::Source),
             );
             // 弹幕浓淡跟着设置走（默认 0.50），底栏滑块改了只影响这一场
             p.dm_alpha = self.cfg.player_dm_alpha.clamp(0.15, 1.0);
@@ -393,3 +451,25 @@ impl App {
         launcher::PlayerChoice::System
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RS_AUTO_PLAY 的值要能选档位和房间，认不出来的不能瞎猜（会悄悄改变画质）
+    #[test]
+    fn auto_play_spec_picks_room_and_quality() {
+        assert_eq!(auto_play_spec("720"), (None, Some(player::Quality::P720)));
+        assert_eq!(auto_play_spec(" P360 "), (None, Some(player::Quality::P360)));
+        assert_eq!(auto_play_spec("src"), (None, Some(player::Quality::Source)));
+        // 房间号:档位 —— 测渲染开销时用来钉死同一份录播
+        assert_eq!(auto_play_spec("1743783069:720"), (Some(1743783069), Some(player::Quality::P720)));
+        assert_eq!(auto_play_spec("1743783069"), (Some(1743783069), None));
+        // 纯数字且不是档位：当作房间号（找不到这个房间就不会起播，安全）
+        assert_eq!(auto_play_spec("1"), (Some(1), None));
+        // 空串和乱写都当没设置
+        assert_eq!(auto_play_spec(""), (None, None));
+        assert_eq!(auto_play_spec("abc"), (None, None));
+    }
+}
+

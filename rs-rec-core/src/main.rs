@@ -200,7 +200,10 @@ impl RoomState {
     /// 房间级配置的 API 形态：裸 `autoRecord` + 13 个 optional 字段
     fn config_json(&self) -> serde_json::Value {
         let mut out = serde_json::Map::new();
-        out.insert("autoRecord".to_string(), serde_json::json!(self.auto_record));
+        out.insert(
+            "autoRecord".to_string(),
+            serde_json::json!(self.auto_record),
+        );
         for k in ROOM_OPTIONAL_KEYS {
             let node = self
                 .cfg
@@ -267,7 +270,10 @@ impl App {
 
     /// 某个房间的配置表（没有这个房间就给 None，等于纯全局）。
     fn room_cfg(&self, room_id: i64) -> Option<&serde_json::Map<String, serde_json::Value>> {
-        self.rooms.iter().find(|r| r.room_id == room_id).map(|r| &r.cfg)
+        self.rooms
+            .iter()
+            .find(|r| r.room_id == room_id)
+            .map(|r| &r.cfg)
     }
 
     /// 房间级覆盖 → 全局覆盖 → 默认表。key 用 camelCase（和 `/api/config/default` 一致）。
@@ -292,10 +298,14 @@ impl App {
         self.cfg.cutting_limits_for(self.room_cfg(room_id))
     }
 
-    fn rooms_json(&self) -> Vec<Room> {        self.rooms
+    fn rooms_json(&self) -> Vec<Room> {
+        self.rooms
             .iter()
             .map(|r| {
-                let session = r.rec_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                let session = r
+                    .rec_started
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
                 let stats = RecordingStats {
                     session_duration: session,
                     total_input_bytes: r.total_bytes as i64,
@@ -325,7 +335,11 @@ impl App {
                     uid: r.uid,
                     title: r.live_title.clone(),
                     area_name_parent: None,
-                    area_name_child: if r.area.is_empty() { None } else { Some(r.area.clone()) },
+                    area_name_child: if r.area.is_empty() {
+                        None
+                    } else {
+                        Some(r.area.clone())
+                    },
                     recording: r.recording,
                     streaming: r.live_status == 1,
                     danmaku_connected: r.dm_connected,
@@ -353,7 +367,10 @@ fn main() {
     // 探针模式：不改任何配置、不碰任何进程，只是问一句某个核心现在什么状态
     //   rs-rec-core.exe probe http://localhost:7670
     if args.first().map(|s| s.as_str()) == Some("probe") {
-        let url = args.get(1).cloned().unwrap_or_else(|| "http://localhost:7670".to_string());
+        let url = args
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| "http://localhost:7670".to_string());
         match probe(&url) {
             Ok(()) => {}
             Err(e) => {
@@ -412,9 +429,15 @@ fn main() {
             eprintln!("用法: rs-rec-core pull <roomId> [秒数] [输出路径]");
             std::process::exit(2);
         };
-        let secs = args.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(6.0);
+        let secs = args
+            .get(2)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(6.0);
         let out = args.get(3).cloned().unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("rs_pull_{}.flv", room)).to_string_lossy().to_string()
+            std::env::temp_dir()
+                .join(format!("rs_pull_{}.flv", room))
+                .to_string_lossy()
+                .to_string()
         });
         cli_pull(room, secs, PathBuf::from(out));
         return;
@@ -427,7 +450,10 @@ fn main() {
             eprintln!("用法: rs-rec-core hls <m3u8 url> [秒数] [输出路径]");
             std::process::exit(2);
         };
-        let secs = args.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(20.0);
+        let secs = args
+            .get(2)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(20.0);
         let out = args.get(3).cloned().unwrap_or_else(|| {
             std::env::temp_dir()
                 .join("rs_hls_test.mp4")
@@ -444,7 +470,10 @@ fn main() {
             eprintln!("用法: rs-rec-core danmaku <roomId> [秒数] [输出xml]");
             std::process::exit(2);
         };
-        let secs = args.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(15.0);
+        let secs = args
+            .get(2)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(15.0);
         let out = args.get(3).map(PathBuf::from);
         cli_danmaku(room, secs, out);
         return;
@@ -564,10 +593,21 @@ fn main() {
             app.cfg = store;
         }
         Err(e) => {
-            app.log("Error", format!("读配置失败 {}: {}", config_path.display(), e));
+            app.log(
+                "Error",
+                format!("读配置失败 {}: {}", config_path.display(), e),
+            );
         }
     }
-    app.log("Info", format!("rs-rec-core {} 已监听 127.0.0.1:{}，工作目录 {}", env!("CARGO_PKG_VERSION"), port, workdir.display()));
+    app.log(
+        "Info",
+        format!(
+            "rs-rec-core {} 已监听 127.0.0.1:{}，工作目录 {}",
+            env!("CARGO_PKG_VERSION"),
+            port,
+            workdir.display()
+        ),
+    );
 
     let state = Arc::new(Mutex::new(app));
 
@@ -575,10 +615,7 @@ fn main() {
     {
         let (v1, v2) = {
             let a = state.lock().unwrap();
-            (
-                a.cfg.str_opt("webHookUrls"),
-                a.cfg.str_opt("webHookUrlsV2"),
-            )
+            (a.cfg.str_opt("webHookUrls"), a.cfg.str_opt("webHookUrlsV2"))
         };
         let lg = {
             let core = state.clone();
@@ -699,12 +736,22 @@ fn load_rooms(path: &Path) -> Result<(Vec<RoomState>, crate::config_api::ConfigS
     let mut out = Vec::new();
     if let Some(arr) = root.get("rooms").and_then(|v| v.as_array()) {
         for item in arr {
-            let Some(obj) = item.as_object() else { continue };
-            let Some(rid) = obj.get("RoomId") else { continue };
-            if !rid.get("HasValue").and_then(|b| b.as_bool()).unwrap_or(false) {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(rid) = obj.get("RoomId") else {
+                continue;
+            };
+            if !rid
+                .get("HasValue")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+            {
                 continue;
             }
-            let Some(id) = rid.get("Value").and_then(|v| v.as_i64()) else { continue };
+            let Some(id) = rid.get("Value").and_then(|v| v.as_i64()) else {
+                continue;
+            };
             let auto_record = obj
                 .get("AutoRecord")
                 .map(|n| {
@@ -735,7 +782,10 @@ fn load_rooms(path: &Path) -> Result<(Vec<RoomState>, crate::config_api::ConfigS
 }
 
 fn now_string() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
     format!("{:02}:{:02}:{:02}", h, m, s)
 }
@@ -912,7 +962,11 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
 }
 
 fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16, String) {
-    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let segs: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
 
     match (method, segs.as_slice()) {
         // 字段名对齐 C# 核心（Nerdbank.GitVersioning 的那套）。
@@ -923,34 +977,40 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             let major = parts.next().unwrap_or("0");
             let minor = parts.next().unwrap_or("0");
             let patch = parts.next().unwrap_or("0");
-            (200, json(&serde_json::json!({
-                "major": major,
-                "minor": minor,
-                "patch": patch,
-                "semVer": v,
-                "fullSemVer": v,
-                "informationalVersion": format!("rs-rec-core {}", v),
-                "assemblySemVer": format!("{}.0", v),
-                // 自带字段：一眼能分清是 C# 核心还是 Rust 核心
-                "version": v,
-                "kind": "rs-rec-core"
-            })))
+            (
+                200,
+                json(&serde_json::json!({
+                    "major": major,
+                    "minor": minor,
+                    "patch": patch,
+                    "semVer": v,
+                    "fullSemVer": v,
+                    "informationalVersion": format!("rs-rec-core {}", v),
+                    "assemblySemVer": format!("{}.0", v),
+                    // 自带字段：一眼能分清是 C# 核心还是 Rust 核心
+                    "version": v,
+                    "kind": "rs-rec-core"
+                })),
+            )
         }
 
         // 专给探针/验收用：一眼看出这个核心到底在干什么，且只读
         ("GET", ["api", "selftest"]) => {
             let app = state.lock().unwrap();
             let uptime = START.get().map(|s| s.elapsed().as_secs()).unwrap_or(0);
-            (200, json(&serde_json::json!({
-                "kind": "rs-rec-core-skeleton",
-                "version": env!("CARGO_PKG_VERSION"),
-                "workdir": app.workdir.to_string_lossy(),
-                "roomCount": app.rooms.len(),
-                "recordingCount": app.rooms.iter().filter(|r| r.recording).count(),
-                "downloadsAnyStream": true,
-                "uptimeSecs": uptime,
-                "note": "真录制核心：会下载正在录的流，别再把它当骨架"
-            })))
+            (
+                200,
+                json(&serde_json::json!({
+                    "kind": "rs-rec-core-skeleton",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "workdir": app.workdir.to_string_lossy(),
+                    "roomCount": app.rooms.len(),
+                    "recordingCount": app.rooms.iter().filter(|r| r.recording).count(),
+                    "downloadsAnyStream": true,
+                    "uptimeSecs": uptime,
+                    "note": "真录制核心：会下载正在录的流，别再把它当骨架"
+                })),
+            )
         }
 
         ("GET", ["api", "room"]) => {
@@ -985,10 +1045,10 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                     // 立刻落盘：只改内存的话，GUI 重启后房间就没了
                     let path = app.config_path.clone();
                     let list = app
-                    .rooms
-                    .iter()
-                    .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
-                    .collect::<Vec<_>>();
+                        .rooms
+                        .iter()
+                        .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
+                        .collect::<Vec<_>>();
                     if let Err(e) = crate::config_api::save_rooms(&path, &list) {
                         app.log("Warn", format!("房间列表写回失败：{}", e));
                     }
@@ -1001,14 +1061,15 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
         ("DELETE", ["api", "room", key]) => {
             let id: i64 = key.parse().unwrap_or(0);
             let mut app = state.lock().unwrap();
-            app.rooms.retain(|r| r.room_id != id && r.room_id.to_string() != *key);
+            app.rooms
+                .retain(|r| r.room_id != id && r.room_id.to_string() != *key);
             app.log("Info", format!("删除房间 {}", key));
             let path = app.config_path.clone();
             let list = app
-                    .rooms
-                    .iter()
-                    .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
-                    .collect::<Vec<_>>();
+                .rooms
+                .iter()
+                .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
+                .collect::<Vec<_>>();
             if let Err(e) = crate::config_api::save_rooms(&path, &list) {
                 app.log("Warn", format!("房间列表写回失败：{}", e));
             }
@@ -1048,7 +1109,10 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                     };
                     (200, json(&stats))
                 }
-                None => (404, json(&serde_json::json!({ "error": "room not found", "key": key }))),
+                None => (
+                    404,
+                    json(&serde_json::json!({ "error": "room not found", "key": key })),
+                ),
             }
         }
 
@@ -1057,7 +1121,10 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             let app = state.lock().unwrap();
             match app.rooms.iter().find(|r| r.room_id.to_string() == *key) {
                 Some(r) => (200, json(&r.config_json())),
-                None => (404, json(&serde_json::json!({ "error": "room not found", "key": key }))),
+                None => (
+                    404,
+                    json(&serde_json::json!({ "error": "room not found", "key": key })),
+                ),
             }
         }
         ("POST", ["api", "room", key, "config"]) => {
@@ -1086,9 +1153,7 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                             // 只收默认表里真有的键。否则 GUI 传个拼错的键名会被原样写进
                             // config.json，C# 读不懂、Rust 也不会用，纯垃圾数据。
                             let base = crate::config_api::strip_optional_camel(k);
-                            let known = crate::config_api::defaults()
-                                .get(&base)
-                                .is_some();
+                            let known = crate::config_api::defaults().get(&base).is_some();
                             if !known {
                                 unknown.push(k.clone());
                                 continue;
@@ -1122,7 +1187,10 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                 }
                 (200, json(&resp))
             } else {
-                (404, json(&serde_json::json!({ "error": "room not found", "key": key })))
+                (
+                    404,
+                    json(&serde_json::json!({ "error": "room not found", "key": key })),
+                )
             }
         }
 
@@ -1155,7 +1223,8 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                     // 切片：只置位，真正换文件由录制线程在下一个关键帧做。
                     // 以前这里落到 `_ => {}`，GUI 点「切片」拿到 200 却什么都没发生
                     "split" => {
-                        room.split_req.store(true, std::sync::atomic::Ordering::Relaxed);
+                        room.split_req
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         app.log(
                             "Info",
                             format!("房间 {} 收到切片请求，下一个关键帧换文件", key),
@@ -1171,7 +1240,8 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             if manual_start {
                 // 叫醒轮询线程：正常情况下它会立刻查一次开播状态，
                 // 在播就直接开录，没播就落到「等待开播」，而不是傻等下一个 180 秒
-                app.wake_poll.store(true, std::sync::atomic::Ordering::Relaxed);
+                app.wake_poll
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 app.log(
                     "Info",
                     format!("房间 {} 手动开始录制，立即检查开播状态", key),
@@ -1205,11 +1275,16 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
                                         rid,
                                         b.uname,
                                         b.title,
-                                        if b.live_status == 1 { "在播" } else { "未开播" }
+                                        if b.live_status == 1 {
+                                            "在播"
+                                        } else {
+                                            "未开播"
+                                        }
                                     ),
                                 );
                             }
-                            None => app.log("Warn", format!("房间 {} 刷新失败：接口没返回这个房间", rid)),
+                            None => app
+                                .log("Warn", format!("房间 {} 刷新失败：接口没返回这个房间", rid)),
                         },
                         Err(e) => app.log("Warn", format!("房间 {} 刷新失败：{}", rid, e)),
                     }
@@ -1218,10 +1293,10 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             // 启停会改 auto_record，跟着落盘
             let path = app.config_path.clone();
             let list = app
-                    .rooms
-                    .iter()
-                    .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
-                    .collect::<Vec<_>>();
+                .rooms
+                .iter()
+                .map(|r| (r.room_id, r.auto_record, r.cfg.clone()))
+                .collect::<Vec<_>>();
             if let Err(e) = crate::config_api::save_rooms(&path, &list) {
                 app.log("Warn", format!("房间列表写回失败：{}", e));
             }
@@ -1329,16 +1404,28 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
             } else {
                 req.context.session_timestamp.clone()
             };
-            let pick = |v: &str, d: &str| if v.trim().is_empty() { d.to_string() } else { v.to_string() };
+            let pick = |v: &str, d: &str| {
+                if v.trim().is_empty() {
+                    d.to_string()
+                } else {
+                    v.to_string()
+                }
+            };
             let vars = crate::tpl::Vars::new(
-                if req.context.room_id > 0 { req.context.room_id } else { 4493658 },
+                if req.context.room_id > 0 {
+                    req.context.room_id
+                } else {
+                    4493658
+                },
                 &pick(&req.context.name, "测试主播"),
                 &pick(&req.context.title, "测试直播标题"),
                 &pick(&req.context.area_parent, "虚拟主播"),
                 &pick(&req.context.area_child, "日常"),
                 &ts,
             );
-            match crate::tpl::render(&tpl_text, &vars).and_then(|r| crate::tpl::to_segments(&r.text)) {
+            match crate::tpl::render(&tpl_text, &vars)
+                .and_then(|r| crate::tpl::to_segments(&r.text))
+            {
                 Ok(segs) => (
                     200,
                     json(&serde_json::json!({
@@ -1360,7 +1447,10 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<App>>) -> (u16
 
         ("OPTIONS", _) => (204, String::new()),
 
-        _ => (404, json(&serde_json::json!({ "error": "not found", "path": path }))),
+        _ => (
+            404,
+            json(&serde_json::json!({ "error": "not found", "path": path })),
+        ),
     }
 }
 
@@ -1371,7 +1461,6 @@ fn json<T: Serialize>(v: &T) -> String {
 // ---------------------------------------------------------------------------
 // 探针：问一个正在跑的核心"你现在什么样"，只读，不改变任何东西
 // ---------------------------------------------------------------------------
-
 
 #[cfg(test)]
 mod eff_tests {
@@ -1413,9 +1502,21 @@ mod eff_tests {
             }),
             serde_json::json!({ "optionalCuttingNumber": { "hasValue": true, "value": 5 } }),
         );
-        assert_eq!(app.eff_limits(111).max_secs, Some(300.0), "房间 111 按 5 分钟");
-        assert_eq!(app.eff_limits(222).max_secs, Some(6000.0), "房间 222 继承全局 100 分钟");
-        assert_eq!(app.eff_limits(999).max_secs, Some(6000.0), "不存在的房间走全局");
+        assert_eq!(
+            app.eff_limits(111).max_secs,
+            Some(300.0),
+            "房间 111 按 5 分钟"
+        );
+        assert_eq!(
+            app.eff_limits(222).max_secs,
+            Some(6000.0),
+            "房间 222 继承全局 100 分钟"
+        );
+        assert_eq!(
+            app.eff_limits(999).max_secs,
+            Some(6000.0),
+            "不存在的房间走全局"
+        );
     }
 
     /// bool / 显式覆盖两条路径都要按房间分叉
@@ -1432,7 +1533,10 @@ mod eff_tests {
             }),
         );
         assert!(app.eff_bool(111, "saveStreamCover"), "房间 111 开了封面");
-        assert!(!app.eff_bool(222, "saveStreamCover"), "房间 222 继承全局的关");
+        assert!(
+            !app.eff_bool(222, "saveStreamCover"),
+            "房间 222 继承全局的关"
+        );
 
         let q = |id: i64| {
             app.eff_overridden(id, "recordingQuality")
@@ -1473,8 +1577,14 @@ mod eff_tests {
         .unwrap();
 
         let mut cfg = serde_json::Map::new();
-        cfg.insert("optionalCuttingNumber".into(), serde_json::json!({ "hasValue": true, "value": 5 }));
-        cfg.insert("optionalRecordMode".into(), serde_json::json!({ "hasValue": true, "value": 1 }));
+        cfg.insert(
+            "optionalCuttingNumber".into(),
+            serde_json::json!({ "hasValue": true, "value": 5 }),
+        );
+        cfg.insert(
+            "optionalRecordMode".into(),
+            serde_json::json!({ "hasValue": true, "value": 1 }),
+        );
         cfg.insert(
             "optionalRecordingQuality".into(),
             serde_json::json!({ "hasValue": true, "value": "hevc8000" }),
@@ -1490,9 +1600,18 @@ mod eff_tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let disk: serde_json::Value = serde_json::from_str(&text).unwrap();
         let room_txt = serde_json::to_string(&disk["rooms"]).unwrap();
-        assert!(room_txt.contains("\"CuttingNumber\""), "应写 PascalCase 键: {room_txt}");
-        assert!(room_txt.contains("\"RoomId\""), "RoomId 必须保留: {room_txt}");
-        assert!(!room_txt.contains("optional"), "不该出现 API 键名: {room_txt}");
+        assert!(
+            room_txt.contains("\"CuttingNumber\""),
+            "应写 PascalCase 键: {room_txt}"
+        );
+        assert!(
+            room_txt.contains("\"RoomId\""),
+            "RoomId 必须保留: {room_txt}"
+        );
+        assert!(
+            !room_txt.contains("optional"),
+            "不该出现 API 键名: {room_txt}"
+        );
         assert!(
             disk["global"]["optionalCuttingNumber"].is_object(),
             "写 rooms 不应改动 global 段"
@@ -1502,17 +1621,39 @@ mod eff_tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].room_id, 4493658);
         assert!(loaded[0].auto_record);
-        let get = |k: &str| loaded[0].cfg.get(k).cloned().unwrap_or(serde_json::Value::Null);
-        assert_eq!(get("optionalCuttingNumber")["value"].as_i64(), Some(5), "分段值要读回来");
-        assert_eq!(get("optionalRecordMode")["value"].as_i64(), Some(1), "recordMode 要读回来");
+        let get = |k: &str| {
+            loaded[0]
+                .cfg
+                .get(k)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        };
+        assert_eq!(
+            get("optionalCuttingNumber")["value"].as_i64(),
+            Some(5),
+            "分段值要读回来"
+        );
+        assert_eq!(
+            get("optionalRecordMode")["value"].as_i64(),
+            Some(1),
+            "recordMode 要读回来"
+        );
         assert_eq!(
             get("optionalRecordingQuality")["value"].as_str(),
             Some("hevc8000"),
             "画质要读回来"
         );
         let tpl = get("optionalFileNameRecordTemplate");
-        assert_eq!(tpl["hasValue"].as_bool(), Some(false), "HasValue=false 也要保住");
-        assert_eq!(tpl["value"].as_str(), Some("{{roomId}}"), "值即使没启用也不能丢");
+        assert_eq!(
+            tpl["hasValue"].as_bool(),
+            Some(false),
+            "HasValue=false 也要保住"
+        );
+        assert_eq!(
+            tpl["value"].as_str(),
+            Some("{{roomId}}"),
+            "值即使没启用也不能丢"
+        );
 
         // 读回来的房间配置必须真的参与取值，而不是躺在 Map 里
         let mut store2 = store;
@@ -1521,7 +1662,11 @@ mod eff_tests {
             "optionalCuttingNumber": { "hasValue": true, "value": 100 }
         }));
         let lim = store2.cutting_limits_for(Some(&loaded[0].cfg));
-        assert_eq!(lim.max_secs, Some(300.0), "读回来的 5 分钟要生效，不是全局 100 分钟");
+        assert_eq!(
+            lim.max_secs,
+            Some(300.0),
+            "读回来的 5 分钟要生效，不是全局 100 分钟"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

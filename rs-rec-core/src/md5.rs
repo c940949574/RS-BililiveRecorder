@@ -4,10 +4,9 @@
 //! 不做流式，输入就是几条 URL 参数，几十字节，性能无所谓。
 
 const S: [u32; 64] = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
+    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
 ];
 
 /// K[i] = floor(2^32 * |sin(i+1)|)，标准表，用公式算省得手抄 64 个常量抄错。
@@ -89,7 +88,10 @@ mod tests {
     fn md5_known_vectors() {
         assert_eq!(hex(&digest(b"")), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(hex(&digest(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(hex(&digest(b"message digest")), "f96b697d7cb7938d525a2f31aaf161d0");
+        assert_eq!(
+            hex(&digest(b"message digest")),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
         assert_eq!(
             hex(&digest(b"The quick brown fox jumps over the lazy dog")),
             "9e107d9d372bb6826bd81d3542a419d6"
@@ -100,6 +102,9 @@ mod tests {
     #[test]
     fn md5_long_input() {
         let s = "1234567890".repeat(8);
-        assert_eq!(hex(&digest(s.as_bytes())), "57edf4a22be3c955ac49da2e2107b67a");
+        assert_eq!(
+            hex(&digest(s.as_bytes())),
+            "57edf4a22be3c955ac49da2e2107b67a"
+        );
     }
 }

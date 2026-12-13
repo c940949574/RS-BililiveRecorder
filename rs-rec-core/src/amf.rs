@@ -282,7 +282,11 @@ mod tests {
     #[test]
     fn truncated_input_is_none() {
         let mut buf = Vec::new();
-        encode_metadata(&mut buf, &Value::Object(vec![("a".into(), Value::Number(1.0))])).unwrap();
+        encode_metadata(
+            &mut buf,
+            &Value::Object(vec![("a".into(), Value::Number(1.0))]),
+        )
+        .unwrap();
         assert!(parse_metadata(&buf[..buf.len() - 3]).is_none());
     }
 }

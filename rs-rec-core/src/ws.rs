@@ -150,11 +150,7 @@ fn filter_addrs(all: &[SocketAddr], family: Family) -> (Vec<SocketAddr>, bool) {
 ///
 /// WebSocket（明文 / TLS）和 `danmakuTransport=Tcp`（2243 裸协议）都走这里，
 /// 保证地址族过滤和超时行为一致，不会出现「ws 看配置、tcp 不看」的分叉。
-pub fn connect_tcp(
-    host: &str,
-    port: u16,
-    family: Family,
-) -> Result<(TcpStream, bool), String> {
+pub fn connect_tcp(host: &str, port: u16, family: Family) -> Result<(TcpStream, bool), String> {
     let all: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("解析 {host}:{port} 失败: {e}"))?

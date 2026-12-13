@@ -192,7 +192,10 @@ fn parse_interact(v: &serde_json::Value) -> Option<Event> {
         }
         None => (
             d.get("uid").and_then(|x| x.as_i64()).unwrap_or(0),
-            d.get("uname").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            d.get("uname")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
             d.get("msg_type").and_then(|x| x.as_u64()).unwrap_or(1),
         ),
     };
@@ -230,7 +233,11 @@ pub fn parse_event(json: &str) -> Option<Event> {
     match cmd {
         "DANMU_MSG" => {
             let info = v.get("info")?.as_array()?;
-            let text = info.get(1).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let text = info
+                .get(1)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             let user = info.get(2).and_then(|x| x.as_array());
             let uid = user
                 .and_then(|u| u.first())
@@ -242,13 +249,22 @@ pub fn parse_event(json: &str) -> Option<Event> {
                 .unwrap_or("")
                 .to_string();
             let head = info.first().and_then(|x| x.as_array());
-            let mode = head.and_then(|h| h.get(1)).and_then(|x| x.as_i64()).unwrap_or(1);
-            let size = head.and_then(|h| h.get(2)).and_then(|x| x.as_i64()).unwrap_or(25);
+            let mode = head
+                .and_then(|h| h.get(1))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(1);
+            let size = head
+                .and_then(|h| h.get(2))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(25);
             let color = head
                 .and_then(|h| h.get(3))
                 .and_then(|x| x.as_i64())
                 .unwrap_or(0xFF_FFFF);
-            let st = head.and_then(|h| h.get(4)).and_then(|x| x.as_i64()).unwrap_or(0);
+            let st = head
+                .and_then(|h| h.get(4))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0);
             let guard = info.get(7).and_then(|x| x.as_i64()).unwrap_or(0);
             Some(Event::Dm {
                 text,
@@ -266,7 +282,11 @@ pub fn parse_event(json: &str) -> Option<Event> {
         "SEND_GIFT" => {
             let d = v.get("data")?;
             Some(Event::Gift {
-                uname: d.get("uname").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                uname: d
+                    .get("uname")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 uid: d.get("uid").and_then(|x| x.as_i64()).unwrap_or(0),
                 gift_name: d
                     .get("giftName")
@@ -368,15 +388,31 @@ mod live_tests {
 
     #[test]
     fn parses_state_machine_commands() {
-        assert_eq!(parse_live_event(r#"{"cmd":"LIVE","roomid":123}"#), Some(LiveEvent::Start));
-        assert_eq!(parse_live_event(r#"{"cmd":"PREPARING","roomid":123}"#), Some(LiveEvent::End));
-        assert_eq!(parse_live_event(r#"{"cmd":"ROOM_LOCK","data":{}}"#), Some(LiveEvent::RoomLock));
-        assert_eq!(parse_live_event(r#"{"cmd":"CUT_OFF","data":{}}"#), Some(LiveEvent::CutOff));
+        assert_eq!(
+            parse_live_event(r#"{"cmd":"LIVE","roomid":123}"#),
+            Some(LiveEvent::Start)
+        );
+        assert_eq!(
+            parse_live_event(r#"{"cmd":"PREPARING","roomid":123}"#),
+            Some(LiveEvent::End)
+        );
+        assert_eq!(
+            parse_live_event(r#"{"cmd":"ROOM_LOCK","data":{}}"#),
+            Some(LiveEvent::RoomLock)
+        );
+        assert_eq!(
+            parse_live_event(r#"{"cmd":"CUT_OFF","data":{}}"#),
+            Some(LiveEvent::CutOff)
+        );
 
         match parse_live_event(
             r#"{"cmd":"ROOM_CHANGE","data":{"title":"新标题","area_name":"手游","parent_area_name":"手游"}}"#,
         ) {
-            Some(LiveEvent::RoomChange { title, area, parent_area }) => {
+            Some(LiveEvent::RoomChange {
+                title,
+                area,
+                parent_area,
+            }) => {
                 assert_eq!(title.as_deref(), Some("新标题"));
                 assert_eq!(area.as_deref(), Some("手游"));
                 assert_eq!(parent_area.as_deref(), Some("手游"));
@@ -422,9 +458,12 @@ mod live_tests {
             raw.push(0x28);
             put_varint(&mut raw, ty);
             let pb = base64::engine::general_purpose::STANDARD.encode(&raw);
-            let json = format!(r#"{{"cmd":"INTERACT_WORD_V2","data":{{"dmscore":10,"pb":"{pb}"}}}}"#);
+            let json =
+                format!(r#"{{"cmd":"INTERACT_WORD_V2","data":{{"dmscore":10,"pb":"{pb}"}}}}"#);
             match parse_event(&json) {
-                Some(Event::Dm { text, uname, uid, .. }) => {
+                Some(Event::Dm {
+                    text, uname, uid, ..
+                }) => {
                     assert_eq!(text, want, "msg_type {ty} 的文本不对");
                     assert_eq!(uname, "阿甲");
                     assert_eq!(uid, 91412430);

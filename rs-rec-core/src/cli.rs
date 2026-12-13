@@ -47,8 +47,16 @@ pub(crate) fn cli_bili(ids: &[i64]) {
                 println!("房间 {}  {} · {}", r.room_id, r.uname, r.title);
                 println!(
                     "  状态    {}{}",
-                    if r.live_status == 1 { "直播中" } else { "未开播" },
-                    if r.live_time.is_empty() { String::new() } else { format!("  开播于 {}", r.live_time) }
+                    if r.live_status == 1 {
+                        "直播中"
+                    } else {
+                        "未开播"
+                    },
+                    if r.live_time.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  开播于 {}", r.live_time)
+                    }
                 );
                 println!("  分区    {}/{}", r.parent_area_name, r.area_name);
                 println!("  主播uid {}", r.uid);
@@ -68,7 +76,11 @@ pub(crate) fn cli_bili(ids: &[i64]) {
                 p.format,
                 p.codec,
                 p.qn,
-                p.host.trim_start_matches("https://").split('/').next().unwrap_or("")
+                p.host
+                    .trim_start_matches("https://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
             ),
             Ok(None) => println!("房间 {}  没开播，没有流", id),
             Err(e) => println!("房间 {}  取流地址失败: {}", id, e),
@@ -106,7 +118,9 @@ pub(crate) fn cli_danmaku(room: i64, secs: f64, out: Option<PathBuf>) {
     println!("已连上 {}:{}", conn.ws_host(), conn.ws_port());
 
     // 房间信息只用于 XML 头部，拿不到也不影响收弹幕
-    let base = bili::room_base_info(&c, &[room]).ok().and_then(|v| v.into_iter().next());
+    let base = bili::room_base_info(&c, &[room])
+        .ok()
+        .and_then(|v| v.into_iter().next());
     let mut writer = match &out {
         Some(p) => {
             let meta = dmlog::RoomMeta {
@@ -118,7 +132,10 @@ pub(crate) fn cli_danmaku(room: i64, secs: f64, out: Option<PathBuf>) {
                     .as_ref()
                     .map(|b| b.parent_area_name.clone())
                     .unwrap_or_default(),
-                area_child: base.as_ref().map(|b| b.area_name.clone()).unwrap_or_default(),
+                area_child: base
+                    .as_ref()
+                    .map(|b| b.area_name.clone())
+                    .unwrap_or_default(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             };
             match dmlog::DmWriter::create(p, &meta, dmlog::WriteOpts::default()) {
@@ -296,7 +313,11 @@ pub(crate) fn cli_pull(room: i64, secs: f64, out: PathBuf) {
         if last_report.elapsed().as_secs() >= 1 {
             last_report = Instant::now();
             let mb = total as f64 / 1_048_576.0;
-            print!("\r  {:.2} MB  {:.2} MB/s   ", mb, mb / t0.elapsed().as_secs_f64());
+            print!(
+                "\r  {:.2} MB  {:.2} MB/s   ",
+                mb,
+                mb / t0.elapsed().as_secs_f64()
+            );
             let _ = std::io::stdout().flush();
         }
     };
@@ -420,7 +441,13 @@ pub(crate) fn cli_autofix(input: PathBuf, output: Option<PathBuf>) {
             }
             println!(
                 "  丢弃    重复包 {} · 重复序列头 {} · 旧 script {}",
-                r.duplicate_chunks, r.duplicate_headers, r.segments.iter().map(|s| s.scripts_dropped).sum::<u64>().saturating_sub(r.segments.len() as u64)
+                r.duplicate_chunks,
+                r.duplicate_headers,
+                r.segments
+                    .iter()
+                    .map(|s| s.scripts_dropped)
+                    .sum::<u64>()
+                    .saturating_sub(r.segments.len() as u64)
             );
             println!(
                 "  时间戳  修正跳变 {} 次 · 总时长 {:.1} 秒",

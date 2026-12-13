@@ -150,7 +150,8 @@ fn resolve_master(c: &reqwest::blocking::Client, url: &str) -> Result<String, St
     Ok(join_url(&parts.dir, &parts.query, &rel))
 }
 
-fn fetch(c: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {    let mut resp = c
+fn fetch(c: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
+    let mut resp = c
         .get(url)
         .header("Referer", "https://live.bilibili.com/")
         .header("Origin", "https://live.bilibili.com")
@@ -160,7 +161,8 @@ fn fetch(c: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> { 
         return Err(format!("HTTP {}", resp.status()));
     }
     let mut buf = Vec::new();
-    resp.read_to_end(&mut buf).map_err(|e| format!("读响应失败: {e}"))?;
+    resp.read_to_end(&mut buf)
+        .map_err(|e| format!("读响应失败: {e}"))?;
     Ok(buf)
 }
 

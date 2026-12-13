@@ -7,8 +7,8 @@
 
 use crate::bili::StopReason;
 use crate::flv::{
-    has_annexb_sps_pps, is_aac_sequence_header, is_avc_sequence_header, is_video_keyframe, write_tag,
-    FlvReader, TsFixer, TAG_AUDIO, TAG_SCRIPT, TAG_VIDEO,
+    has_annexb_sps_pps, is_aac_sequence_header, is_video_keyframe, is_video_sequence_header,
+    write_tag, FlvReader, TsFixer, TAG_AUDIO, TAG_SCRIPT, TAG_VIDEO,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -28,7 +28,9 @@ impl Limits {
     }
 
     fn exceeded(&self, seg_elapsed_secs: f64, seg_bytes: u64) -> bool {
-        self.max_secs.map(|s| seg_elapsed_secs >= s).unwrap_or(false)
+        self.max_secs
+            .map(|s| seg_elapsed_secs >= s)
+            .unwrap_or(false)
             || self.max_bytes.map(|b| seg_bytes >= b).unwrap_or(false)
     }
 
@@ -143,15 +145,15 @@ impl MetaInfo {
             kv,
             "BililiveRecorder",
             Value::EcmaArray(vec![
-                (
-                    "RecordedBy".into(),
-                    Value::String("RS录播姬 (Rust)".into()),
-                ),
+                ("RecordedBy".into(), Value::String("RS录播姬 (Rust)".into())),
                 (
                     "RecordedFrom".into(),
                     Value::String(self.stream_host.clone()),
                 ),
-                ("RecorderVersion".into(), Value::String(env!("CARGO_PKG_VERSION").into())),
+                (
+                    "RecorderVersion".into(),
+                    Value::String(env!("CARGO_PKG_VERSION").into()),
+                ),
                 ("StartTime".into(), Value::Date(unix_ms() as f64, 0)),
                 ("RoomId".into(), Value::String(self.room_id.to_string())),
                 ("Name".into(), Value::String(self.anchor.clone())),
@@ -225,7 +227,9 @@ where
     let mut meta: Option<CachedTag> = None;
     // 首份 script tag 的**原始**字节，用来判断后续 script tag 是否换了内容
     let mut meta_raw: Option<Vec<u8>> = None;
-    let mut avc_seq: Option<CachedTag> = None;
+    // 视频序列头（AVC 的 SPS/PPS 或 HEVC 的 hvcC）。切段时要把这份补到新文件开头，
+    // 否则新文件从裸关键帧开始，播放器建不起解码器。
+    let mut video_seq: Option<CachedTag> = None;
     let mut aac_seq: Option<CachedTag> = None;
     // Annex-B 识别：连续命中次数，够了就锁定为「不再因 header 切段」
     let mut annexb_hits: u32 = 0;
@@ -287,7 +291,10 @@ where
                     Some(mi) => mi.inject(&body),
                     None => body.clone(),
                 };
-                meta = Some(CachedTag { tag_type: h.tag_type, body: injected })
+                meta = Some(CachedTag {
+                    tag_type: h.tag_type,
+                    body: injected,
+                })
             }
             // 第二份及以后的 script tag：官方 SplitOnScriptTag 打开时按新元数据切段。
             // 比较的是**原始** body——注入过的和源站本来就不同，拿它比会一直误判。
@@ -299,17 +306,26 @@ where
                         Some(mi) => mi.inject(&body),
                         None => body.clone(),
                     };
-                    meta = Some(CachedTag { tag_type: h.tag_type, body: injected });
+                    meta = Some(CachedTag {
+                        tag_type: h.tag_type,
+                        body: injected,
+                    });
                     script_changed = true;
                 }
             }
-            TAG_VIDEO if is_avc_sequence_header(&body) => {
-                header_changed = avc_seq.as_ref().is_some_and(|old| old.body != body);
-                avc_seq = Some(CachedTag { tag_type: h.tag_type, body: body.clone() })
+            TAG_VIDEO if is_video_sequence_header(&body) => {
+                header_changed = video_seq.as_ref().is_some_and(|old| old.body != body);
+                video_seq = Some(CachedTag {
+                    tag_type: h.tag_type,
+                    body: body.clone(),
+                })
             }
             TAG_AUDIO if is_aac_sequence_header(&body) => {
                 header_changed = aac_seq.as_ref().is_some_and(|old| old.body != body);
-                aac_seq = Some(CachedTag { tag_type: h.tag_type, body: body.clone() })
+                aac_seq = Some(CachedTag {
+                    tag_type: h.tag_type,
+                    body: body.clone(),
+                })
             }
             _ => {}
         }
@@ -345,7 +361,9 @@ where
             // 否则后面每个关键帧都会切一次
             if split_req.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 split_now = true;
-            } else if !limits.is_none() && limits.exceeded(seg_started.elapsed().as_secs_f64(), seg_bytes) {
+            } else if !limits.is_none()
+                && limits.exceeded(seg_started.elapsed().as_secs_f64(), seg_bytes)
+            {
                 split_now = true;
             } else if cut_by_title
                 && seg_title.is_some()
@@ -357,8 +375,7 @@ where
             }
         }
 
-        if split_now
-        {
+        if split_now {
             if let Some(mut f) = file.take() {
                 let _ = f.flush();
             }
@@ -386,8 +403,10 @@ where
             // 非首段才补发缓存头，首段不能重发否则会写两遍
             if !first_segment {
                 write_cached(&mut f, meta.as_ref()).map_err(|e| format!("写元数据失败: {e}"))?;
-                write_cached(&mut f, avc_seq.as_ref()).map_err(|e| format!("写 SPS/PPS 失败: {e}"))?;
-                write_cached(&mut f, aac_seq.as_ref()).map_err(|e| format!("写 AAC 头失败: {e}"))?;
+                write_cached(&mut f, video_seq.as_ref())
+                    .map_err(|e| format!("写视频序列头失败: {e}"))?;
+                write_cached(&mut f, aac_seq.as_ref())
+                    .map_err(|e| format!("写 AAC 头失败: {e}"))?;
             }
             file = Some(f);
             cur_path = p;
@@ -414,7 +433,11 @@ where
         if seg_base_ts.is_none() && h.tag_type != TAG_SCRIPT {
             seg_base_ts = Some(h.timestamp);
         }
-        let rel_ts = if raw { h.timestamp } else { ts_fix.fix(h.tag_type, h.timestamp) };
+        let rel_ts = if raw {
+            h.timestamp
+        } else {
+            ts_fix.fix(h.tag_type, h.timestamp)
+        };
         if h.tag_type != TAG_SCRIPT {
             if seg_tags == 0 {
                 seg_first_ts = rel_ts;
@@ -435,8 +458,9 @@ where
             match &raw_bytes {
                 // 原始模式：11 字节 tag header + body + PreviousTagSize 原样落盘
                 Some(rb) => f.write_all(rb).map_err(|e| format!("写盘失败: {e}"))?,
-                None => write_tag(f, h.tag_type, &body, rel_ts)
-                    .map_err(|e| format!("写盘失败: {e}"))?,
+                None => {
+                    write_tag(f, h.tag_type, &body, rel_ts).map_err(|e| format!("写盘失败: {e}"))?
+                }
             }
         }
         seg_bytes += (body.len() + 15) as u64;
@@ -467,7 +491,12 @@ where
     }
     on_progress(seg_bytes, total_bytes);
 
-    Ok(SessionOut { engine: "flv", segments, total_bytes, reason })
+    Ok(SessionOut {
+        engine: "flv",
+        segments,
+        total_bytes,
+        reason,
+    })
 }
 
 fn open_segment(path: &PathBuf, flv_header: &[u8]) -> Result<std::fs::File, String> {
@@ -545,7 +574,10 @@ mod tests {
             }
             v => panic!("Comment 类型不对: {v:?}"),
         }
-        assert!(matches!(get("BililiveRecorder"), crate::amf::Value::EcmaArray(_)));
+        assert!(matches!(
+            get("BililiveRecorder"),
+            crate::amf::Value::EcmaArray(_)
+        ));
     }
 
     /// 关掉开关时走的路径：不给 MetaInfo，body 原封不动
@@ -666,7 +698,13 @@ mod tests {
         src.extend_from_slice(&9u32.to_be_bytes());
         src.extend_from_slice(&0u32.to_be_bytes());
         write_tag(&mut src, TAG_SCRIPT, &meta_body, 0).unwrap();
-        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x00, 0x00, 0x00, 0x00, 0xAA], 0).unwrap();
+        write_tag(
+            &mut src,
+            TAG_VIDEO,
+            &[0x17, 0x00, 0x00, 0x00, 0x00, 0xAA],
+            0,
+        )
+        .unwrap();
         write_tag(&mut src, TAG_VIDEO, &[0x17, 0x01, 0x00, 0x11], 40).unwrap();
 
         let url = serve_flv(src);
@@ -700,8 +738,7 @@ mod tests {
         let mut body: Option<&[u8]> = None;
         while p + 11 <= bytes.len() {
             let t = bytes[p];
-            let size =
-                u32::from_be_bytes([0, bytes[p + 1], bytes[p + 2], bytes[p + 3]]) as usize;
+            let size = u32::from_be_bytes([0, bytes[p + 1], bytes[p + 2], bytes[p + 3]]) as usize;
             if p + 11 + size > bytes.len() {
                 break;
             }
@@ -753,7 +790,13 @@ mod tests {
         src.extend_from_slice(&9u32.to_be_bytes());
         src.extend_from_slice(&0u32.to_be_bytes());
         write_tag(&mut src, TAG_SCRIPT, &enc(0.0), 0).unwrap();
-        write_tag(&mut src, TAG_VIDEO, &[0x17, 0x00, 0x00, 0x00, 0x00, 0xAA], 0).unwrap();
+        write_tag(
+            &mut src,
+            TAG_VIDEO,
+            &[0x17, 0x00, 0x00, 0x00, 0x00, 0xAA],
+            0,
+        )
+        .unwrap();
         write_tag(&mut src, TAG_VIDEO, &[0x17, 0x01, 0x00, 0x11], 40).unwrap();
         write_tag(&mut src, TAG_SCRIPT, &enc(5.0), 60).unwrap();
         write_tag(&mut src, TAG_VIDEO, &[0x17, 0x01, 0x00, 0x22], 80).unwrap();
@@ -811,7 +854,8 @@ mod tests {
         src.push(0x05);
         src.extend_from_slice(&9u32.to_be_bytes());
         src.extend_from_slice(&0u32.to_be_bytes());
-        write_tag(&mut src, TAG_VIDEO, &annexb_key, 0).unwrap();        write_tag(&mut src, TAG_VIDEO, &annexb_key2, 40).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &annexb_key, 0).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &annexb_key2, 40).unwrap();
         // 之后序列头变了：默认逻辑会切段
         write_tag(&mut src, TAG_VIDEO, &hdr_a, 80).unwrap();
         write_tag(&mut src, TAG_VIDEO, &hdr_b, 120).unwrap();
@@ -851,7 +895,8 @@ mod tests {
     }
 
     #[test]
-    fn header_change_starts_a_new_segment() {        let dir = std::env::temp_dir().join(format!("rsses_{}", std::process::id()));
+    fn header_change_starts_a_new_segment() {
+        let dir = std::env::temp_dir().join(format!("rsses_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -902,6 +947,88 @@ mod tests {
             !second.windows(6).any(|w| w == &hdr_a[..]),
             "新文件里不该再出现旧 SPS/PPS"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HEVC 切片后，新文件开头必须补上 hvcC。
+    ///
+    /// 这是 2026-12-13 双吉堡堡三片黑屏的根因回归：
+    /// 序列头判定只认 AVC（CodecID 7）时，HEVC 的 `0x1C 00` 一路漏过去，
+    /// `video_seq` 永远是 None，切片出来的新文件就从裸关键帧开始，播放器建不起解码器。
+    #[test]
+    fn hevc_split_writes_sequence_header_into_new_segment() {
+        let dir = std::env::temp_dir().join(format!("rsses_hevc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 真实的 HEVC hvcC：0x1C（关键帧 + CodecID 12）+ PacketType 0
+        let hvcc: [u8; 6] = [0x1C, 0x00, 0x00, 0x00, 0x00, 0xAA];
+        let key_a: [u8; 6] = [0x1C, 0x01, 0x00, 0x00, 0x85, 0x11];
+        let key_b: [u8; 6] = [0x1C, 0x01, 0x00, 0x00, 0x85, 0x22];
+
+        let mut src = Vec::new();
+        src.extend_from_slice(b"FLV");
+        src.push(1);
+        src.push(0x05);
+        src.extend_from_slice(&9u32.to_be_bytes());
+        src.extend_from_slice(&0u32.to_be_bytes());
+        write_tag(&mut src, TAG_VIDEO, &hvcc, 0).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &key_a, 40).unwrap();
+        write_tag(&mut src, TAG_VIDEO, &key_b, 80).unwrap();
+
+        let url = serve_flv(src);
+        let mut idx = 0;
+        let out = record_session(
+            &reqwest::blocking::Client::new(),
+            &url,
+            // 字节阈值 30：hvcC 写完约 21 字节还不到，key_a 写完约 42 字节超阈值，
+            // 于是 key_b 处切一刀，正好只切一段
+            Limits {
+                max_secs: None,
+                max_bytes: Some(30),
+            },
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            false,
+            false,
+            None,
+            false,
+            false,
+            String::new,
+            || {
+                idx += 1;
+                dir.join(format!("hevc-{idx}.flv"))
+            },
+            |_, _| {},
+            |_| {},
+        )
+        .expect("录制应当成功");
+
+        assert_eq!(out.segments.len(), 2, "字节到阈值应当切出一段");
+
+        // 首段是顺序透传，hvcC 只在流里出现的那一次
+        let first = std::fs::read(&out.segments[0].path).unwrap();
+        assert_eq!(
+            first.windows(6).filter(|w| *w == &hvcc[..]).count(),
+            1,
+            "首段不该重复写 hvcC"
+        );
+
+        // 新段：FLV 头(13) + tag 头(11) + body，第一个 tag 必须是 hvcC
+        let second = std::fs::read(&out.segments[1].path).unwrap();
+        assert!(second.len() > 13 + 11 + hvcc.len());
+        assert_eq!(second[13], TAG_VIDEO, "新段第一个 tag 应当是视频");
+        assert_eq!(
+            &second[24..24 + hvcc.len()],
+            &hvcc[..],
+            "新段第一个 tag 的 body 必须是 hvcC，否则整段黑屏"
+        );
+        assert_eq!(
+            second.windows(6).filter(|w| *w == &hvcc[..]).count(),
+            1,
+            "补发的序列头不该写两遍"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -88,7 +88,11 @@ pub fn strip_optional_camel(api_key: &str) -> String {
 /// 从「房间级配置表」里读一个覆盖值。形态与全局一致：`{hasValue, value}`。
 fn overridden_in<'a>(m: &'a Map<String, Value>, api_key: &str) -> Option<&'a Value> {
     let node = m.get(api_key)?;
-    if !node.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false) {
+    if !node
+        .get("hasValue")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false)
+    {
         return None;
     }
     let v = node.get("value")?;
@@ -125,7 +129,10 @@ impl ConfigStore {
                     .or_else(|| v.get("value"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                global.insert(file_key_to_api(k), json!({ "hasValue": has_value, "value": value }));
+                global.insert(
+                    file_key_to_api(k),
+                    json!({ "hasValue": has_value, "value": value }),
+                );
             }
         }
         Self { global }
@@ -164,7 +171,8 @@ impl ConfigStore {
             }
             let has_value = v.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false);
             let value = v.get("value").cloned().unwrap_or(Value::Null);
-            self.global.insert(k.clone(), json!({ "hasValue": has_value, "value": value }));
+            self.global
+                .insert(k.clone(), json!({ "hasValue": has_value, "value": value }));
         }
     }
 
@@ -175,7 +183,11 @@ impl ConfigStore {
     /// “配置明明填了却不生效”。要么用 `with_default`，要么自己补 `optional` 前缀。
     pub fn overridden(&self, api_key: &str) -> Option<&Value> {
         let node = self.global.get(api_key)?;
-        if node.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false) {
+        if node
+            .get("hasValue")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
             let v = node.get("value")?;
             if v.is_null() {
                 None
@@ -191,12 +203,7 @@ impl ConfigStore {
     ///
     /// 调用方传 camelCase 名（与默认表一致）；磁盘/API 里的覆盖形态是 `optional` + 首字母大写，
     /// 这里统一转换，避免调用处自己拼前缀拼错（拼错就永远读不到覆盖值）。
-    fn with_default<T>(
-        &self,
-        api_key: &str,
-        pick: impl Fn(&Value) -> Option<T>,
-        fallback: T,
-    ) -> T {
+    fn with_default<T>(&self, api_key: &str, pick: impl Fn(&Value) -> Option<T>, fallback: T) -> T {
         let opt_key = file_key_to_api(&upper_first(api_key));
         if let Some(v) = self.overridden(&opt_key).and_then(&pick) {
             return v;
@@ -218,7 +225,10 @@ impl ConfigStore {
         fallback: T,
     ) -> T {
         let opt_key = file_key_to_api(&upper_first(api_key));
-        if let Some(v) = room.and_then(|m| overridden_in(m, &opt_key)).and_then(&pick) {
+        if let Some(v) = room
+            .and_then(|m| overridden_in(m, &opt_key))
+            .and_then(&pick)
+        {
             return v;
         }
         self.with_default(api_key, pick, fallback)
@@ -226,7 +236,11 @@ impl ConfigStore {
 
     /// 只认「显式覆盖」的取值（房间 → 全局，不含默认表）。
     /// 给那些「默认值语义特殊、不能无脑回落到官方默认」的字段用，比如文件名模板与画质偏好。
-    pub fn overridden_for(&self, room: Option<&Map<String, Value>>, api_key: &str) -> Option<Value> {
+    pub fn overridden_for(
+        &self,
+        room: Option<&Map<String, Value>>,
+        api_key: &str,
+    ) -> Option<Value> {
         let opt_key = file_key_to_api(&upper_first(api_key));
         if let Some(v) = room.and_then(|m| overridden_in(m, &opt_key)) {
             return Some(v.clone());
@@ -243,7 +257,11 @@ impl ConfigStore {
     }
 
     pub fn str_opt(&self, api_key: &str) -> String {
-        self.with_default(api_key, |v| v.as_str().map(|s| s.to_string()), String::new())
+        self.with_default(
+            api_key,
+            |v| v.as_str().map(|s| s.to_string()),
+            String::new(),
+        )
     }
 
     /// 分段策略：房间覆盖 → 全局覆盖 → 默认表
@@ -252,18 +270,22 @@ impl ConfigStore {
     }
 
     /// 分段策略（含房间级覆盖）。每个房间可以有自己的时长/大小上限。
-    pub fn cutting_limits_for(
-        &self,
-        room: Option<&Map<String, Value>>,
-    ) -> crate::session::Limits {
+    pub fn cutting_limits_for(&self, room: Option<&Map<String, Value>>) -> crate::session::Limits {
         let d = defaults();
         let pick = |key: &str, dflt: i64| -> i64 {
-            if let Some(v) = room.and_then(|m| overridden_in(m, key)).and_then(|v| v.as_i64()) {
+            if let Some(v) = room
+                .and_then(|m| overridden_in(m, key))
+                .and_then(|v| v.as_i64())
+            {
                 return v;
             }
             self.overridden(key)
                 .and_then(|v| v.as_i64())
-                .unwrap_or_else(|| d.get(strip_optional_camel(key)).and_then(|v| v.as_i64()).unwrap_or(dflt))
+                .unwrap_or_else(|| {
+                    d.get(strip_optional_camel(key))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(dflt)
+                })
         };
         let mode = pick("optionalCuttingMode", 0);
         let number = pick("optionalCuttingNumber", 100).max(1) as u64;
@@ -291,8 +313,13 @@ impl ConfigStore {
         }
         let mut g = Map::new();
         for (api_key, node) in &self.global {
-            let Some(file_key) = api_key_to_file(api_key) else { continue };
-            let has_value = node.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false);
+            let Some(file_key) = api_key_to_file(api_key) else {
+                continue;
+            };
+            let has_value = node
+                .get("hasValue")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
             let value = node.get("value").cloned().unwrap_or(Value::Null);
             g.insert(file_key, json!({ "HasValue": has_value, "Value": value }));
         }
@@ -308,10 +335,7 @@ impl ConfigStore {
 /// 房间级覆盖平铺成 `{"CuttingNumber": {"HasValue":..,"Value":..}}`。
 /// 不带覆盖一起写，GUI 里给单个房间设的东西重启就没了——只改内存看起来一切正常，
 /// 属于最难发现的那类洞。
-pub fn save_rooms(
-    path: &Path,
-    rooms: &[(i64, bool, Map<String, Value>)],
-) -> Result<(), String> {
+pub fn save_rooms(path: &Path, rooms: &[(i64, bool, Map<String, Value>)]) -> Result<(), String> {
     let mut root: Value = std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -324,10 +348,18 @@ pub fn save_rooms(
         .map(|(id, auto, cfg)| {
             let mut o = Map::new();
             o.insert("RoomId".into(), json!({ "HasValue": true, "Value": id }));
-            o.insert("AutoRecord".into(), json!({ "HasValue": true, "Value": auto }));
+            o.insert(
+                "AutoRecord".into(),
+                json!({ "HasValue": true, "Value": auto }),
+            );
             for (api_key, node) in cfg {
-                let Some(file_key) = api_key_to_file(api_key) else { continue };
-                let has_value = node.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false);
+                let Some(file_key) = api_key_to_file(api_key) else {
+                    continue;
+                };
+                let has_value = node
+                    .get("hasValue")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
                 let value = node.get("value").cloned().unwrap_or(Value::Null);
                 o.insert(file_key, json!({ "HasValue": has_value, "Value": value }));
             }
@@ -345,7 +377,10 @@ mod tests {
 
     #[test]
     fn key_conversion_roundtrip() {
-        assert_eq!(api_key_to_file("optionalCuttingMode").as_deref(), Some("CuttingMode"));
+        assert_eq!(
+            api_key_to_file("optionalCuttingMode").as_deref(),
+            Some("CuttingMode")
+        );
         assert_eq!(file_key_to_api("CuttingMode"), "optionalCuttingMode");
         assert_eq!(upper_first("cuttingMode"), "CuttingMode");
         assert_eq!(api_key_to_file("cuttingMode"), None);
@@ -362,8 +397,15 @@ mod tests {
             "rooms": []
         });
         let s = ConfigStore::from_root(&root);
-        assert_eq!(s.overridden("optionalCuttingMode").and_then(|v| v.as_i64()), Some(1));
-        assert_eq!(s.overridden("optionalCuttingNumber").and_then(|v| v.as_i64()), Some(39));
+        assert_eq!(
+            s.overridden("optionalCuttingMode").and_then(|v| v.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            s.overridden("optionalCuttingNumber")
+                .and_then(|v| v.as_i64()),
+            Some(39)
+        );
         assert!(s.overridden("optionalCookie").is_none());
         // 1 → 按时间，39 分钟
         assert_eq!(s.cutting_limits().max_secs, Some(39.0 * 60.0));
@@ -473,14 +515,18 @@ mod tests {
     }
 
     #[test]
-    fn patch_then_view() {        let mut s = ConfigStore::new();
+    fn patch_then_view() {
+        let mut s = ConfigStore::new();
         s.patch(&json!({
             "optionalCuttingMode": { "hasValue": true, "value": 2 },
             "optionalCuttingNumber": { "hasValue": true, "value": 300 },
             "autoRecord": { "hasValue": true, "value": true }
         }));
         // autoRecord 不是 optional 前缀，必须被忽略
-        assert_eq!(s.overridden("optionalCuttingMode").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(
+            s.overridden("optionalCuttingMode").and_then(|v| v.as_i64()),
+            Some(2)
+        );
         let lim = s.cutting_limits();
         assert_eq!(lim.max_bytes, Some(300 * 1_048_576));
         assert!(lim.max_secs.is_none());
@@ -488,7 +534,9 @@ mod tests {
         // 默认表的键必须全在
         assert!(view.get("optionalRecordMode").is_some());
         assert_eq!(
-            view.get("optionalCuttingMode").and_then(|v| v.get("hasValue")).and_then(|b| b.as_bool()),
+            view.get("optionalCuttingMode")
+                .and_then(|v| v.get("hasValue"))
+                .and_then(|b| b.as_bool()),
             Some(true)
         );
     }
@@ -516,9 +564,13 @@ mod key_name_tests {
         });
         s.patch(&patch);
 
-        assert!(s.overridden("recordingQuality").is_none(), "camelCase 不应命中");
+        assert!(
+            s.overridden("recordingQuality").is_none(),
+            "camelCase 不应命中"
+        );
         assert_eq!(
-            s.overridden("optionalRecordingQuality").and_then(|v| v.as_str()),
+            s.overridden("optionalRecordingQuality")
+                .and_then(|v| v.as_str()),
             Some("avc400")
         );
     }

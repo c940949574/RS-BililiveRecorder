@@ -16,7 +16,6 @@ mod write;
 pub use parse::*;
 pub use write::*;
 
-
 /// 内嵌样式，从 C# 源码 `BasicDanmakuWriter.cs` 原样提取。
 const STYLE: &str = include_str!("dmlog_style.xsl");
 
@@ -154,7 +153,16 @@ mod tests {
     fn parses_danmu_msg() {
         let json = r#"{"cmd":"DANMU_MSG:4:0:2:2:2:0","info":[[1,1,25,16777215,1796582928947,0,0,"",0],"\u5f39\u5e55\u5185\u5bb9",[123456,"\u7528\u6237"],0,0,null,0,3]}"#;
         match parse_event(json).unwrap() {
-            Event::Dm { text, uname, uid, mode, size, color, st, guard } => {
+            Event::Dm {
+                text,
+                uname,
+                uid,
+                mode,
+                size,
+                color,
+                st,
+                guard,
+            } => {
                 assert_eq!(text, "弹幕内容");
                 assert_eq!(uname, "用户");
                 assert_eq!(uid, 123456);
@@ -172,7 +180,12 @@ mod tests {
     fn parses_gift_and_sc() {
         let gift = r#"{"cmd":"SEND_GIFT","data":{"giftName":"辣条","uname":"A","uid":7,"num":3}}"#;
         match parse_event(gift).unwrap() {
-            Event::Gift { gift_name, count, uid, .. } => {
+            Event::Gift {
+                gift_name,
+                count,
+                uid,
+                ..
+            } => {
                 assert_eq!(gift_name, "辣条");
                 assert_eq!(count, 3);
                 assert_eq!(uid, 7);
@@ -181,7 +194,13 @@ mod tests {
         }
         let sc = r#"{"cmd":"SUPER_CHAT_MESSAGE","data":{"message":"加油","uid":9,"price":30,"time":60,"user_info":{"uname":"B"}}}"#;
         match parse_event(sc).unwrap() {
-            Event::Sc { text, uname, price, keep, .. } => {
+            Event::Sc {
+                text,
+                uname,
+                price,
+                keep,
+                ..
+            } => {
                 assert_eq!(text, "加油");
                 assert_eq!(uname, "B");
                 assert_eq!(price, 30.0);
@@ -241,7 +260,12 @@ mod tests {
         let evs = parse_events(&json);
         assert_eq!(evs.len(), 1, "应拆出一条礼物");
         match &evs[0] {
-            Event::Gift { uname, uid, gift_name, count } => {
+            Event::Gift {
+                uname,
+                uid,
+                gift_name,
+                count,
+            } => {
                 assert_eq!(uname, "江北-花已开");
                 assert_eq!(*uid, 43_616_385);
                 assert_eq!(gift_name, "粉丝团灯牌");
@@ -307,7 +331,9 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["辣条", "小花花"]);
         match &evs[1] {
-            Event::Gift { uname, uid, count, .. } => {
+            Event::Gift {
+                uname, uid, count, ..
+            } => {
                 assert_eq!(uname, "甲");
                 assert_eq!(*uid, 42);
                 assert_eq!(*count, 5);
@@ -379,13 +405,17 @@ mod raw_attr_tests {
         o.raw = true;
         let mut w = DmWriter::create(&p, &RoomMeta::default(), o).unwrap();
         // 带双引号的内容，验证属性内的引号被转义
-        w.on_json(r#"{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1,0,0,"x",0,0],"说\"你好\"",[9,"甲"]]}"#);
+        w.on_json(
+            r#"{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1,0,0,"x",0,0],"说\"你好\"",[9,"甲"]]}"#,
+        );
         w.finish();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains(" raw=\""), "应有 raw 属性: {text}");
-        assert!(!text.contains(r#"raw="{"#), "属性里的引号必须转义，否则 XML 断掉");
+        assert!(
+            !text.contains(r#"raw="{"#),
+            "属性里的引号必须转义，否则 XML 断掉"
+        );
         assert!(text.contains("&quot;"), "引号应转成 &quot;");
         let _ = std::fs::remove_file(&p);
     }
 }
-

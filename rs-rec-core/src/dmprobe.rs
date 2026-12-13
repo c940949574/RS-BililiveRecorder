@@ -37,10 +37,7 @@ fn read_cookie(path: &str) -> Result<String, String> {
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let room: i64 = args
-        .first()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(545068);
+    let room: i64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(545068);
     let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(75);
     let cfg_path = args.get(2).map(|s| s.as_str()).unwrap_or(DEFAULT_CONFIG);
 
@@ -182,7 +179,11 @@ pub fn run(args: &[String]) -> i32 {
         println!("{s}");
     }
 
-    let danmu = list.iter().find(|(k, _)| k == "DANMU_MSG").map(|(_, n)| *n).unwrap_or(0);
+    let danmu = list
+        .iter()
+        .find(|(k, _)| k == "DANMU_MSG")
+        .map(|(_, n)| *n)
+        .unwrap_or(0);
     if danmu > 0 {
         0
     } else {

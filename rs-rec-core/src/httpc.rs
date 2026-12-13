@@ -21,7 +21,10 @@ pub(crate) fn parse_url(url: &str) -> Result<Target, String> {
         None => (rest, ""),
     };
     let (host, port) = match hostpart.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| format!("端口不合法: {p}"))?),
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>().map_err(|_| format!("端口不合法: {p}"))?,
+        ),
         None => (hostpart.to_string(), 80),
     };
     if host.is_empty() {
@@ -29,8 +32,20 @@ pub(crate) fn parse_url(url: &str) -> Result<Target, String> {
     }
     // localhost 在 Windows 上会先解析到 ::1，而核心只监听 127.0.0.1，
     // 那样每次都要等一次连接被拒。直接钉死到 IPv4，探针才够快。
-    let host = if host.eq_ignore_ascii_case("localhost") { "127.0.0.1".to_string() } else { host };
-    let label = format!("http://{}:{}", if host == "127.0.0.1" { "localhost" } else { &host }, port);
+    let host = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1".to_string()
+    } else {
+        host
+    };
+    let label = format!(
+        "http://{}:{}",
+        if host == "127.0.0.1" {
+            "localhost"
+        } else {
+            &host
+        },
+        port
+    );
     Ok(Target { host, port, label })
 }
 
@@ -49,7 +64,9 @@ pub(crate) fn http_get(t: &Target, path: &str) -> Result<(u16, String), String> 
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         path, addr
     );
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.flush().ok();
 
     let mut raw = Vec::new();
@@ -103,7 +120,9 @@ pub(crate) fn dechunk(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < data.len() {
-        let Some(pos) = find_subsequence(&data[i..], b"\r\n") else { break };
+        let Some(pos) = find_subsequence(&data[i..], b"\r\n") else {
+            break;
+        };
         let size_line = String::from_utf8_lossy(&data[i..i + pos]).to_string();
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let size = match usize::from_str_radix(size_hex, 16) {
@@ -137,7 +156,10 @@ pub(crate) fn probe(url: &str) -> Result<(), String> {
         .iter()
         .find_map(|k| ver.get(*k).and_then(|v| v.as_str()).map(|s| s.to_string()))
         .unwrap_or_else(|| vbody.trim().trim_matches('"').to_string());
-    let kind = ver.get("kind").and_then(|v| v.as_str()).unwrap_or("bililive-recorder (C#)");
+    let kind = ver
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bililive-recorder (C#)");
 
     println!("核心      {}", t.label);
     println!("版本      {}  ({})", version_text, kind);
@@ -154,8 +176,8 @@ pub(crate) fn probe(url: &str) -> Result<(), String> {
     if rcode != 200 {
         return Err(format!("/api/room 返回 HTTP {}", rcode));
     }
-    let rooms: Vec<serde_json::Value> = serde_json::from_str(&rbody)
-        .map_err(|e| format!("/api/room 不是数组: {e}"))?;
+    let rooms: Vec<serde_json::Value> =
+        serde_json::from_str(&rbody).map_err(|e| format!("/api/room 不是数组: {e}"))?;
 
     println!("房间数    {}", rooms.len());
     if rooms.is_empty() {
@@ -175,9 +197,18 @@ pub(crate) fn probe(url: &str) -> Result<(), String> {
     println!("{}", "-".repeat(100));
     for r in &rooms {
         let id = r.get("roomId").and_then(|v| v.as_i64()).unwrap_or(0);
-        let auto = r.get("autoRecord").and_then(|v| v.as_bool()).unwrap_or(false);
-        let rec = r.get("recording").and_then(|v| v.as_bool()).unwrap_or(false);
-        let live = r.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false);
+        let auto = r
+            .get("autoRecord")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let rec = r
+            .get("recording")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let live = r
+            .get("streaming")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("-");
         let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
         println!(
@@ -194,13 +225,32 @@ pub(crate) fn probe(url: &str) -> Result<(), String> {
     // 优先看正在录的那个房间，统计字段才有内容
     let sample = rooms
         .iter()
-        .find(|r| r.get("recording").and_then(|v| v.as_bool()).unwrap_or(false))
+        .find(|r| {
+            r.get("recording")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
         .or_else(|| rooms.first());
     if let Some(s) = sample.and_then(|r| r.get("recordingStats")) {
-        let keys = ["sessionDuration", "totalInputBytes", "currentFileSize", "addedDuration", "passedTime", "durationRatio"];
+        let keys = [
+            "sessionDuration",
+            "totalInputBytes",
+            "currentFileSize",
+            "addedDuration",
+            "passedTime",
+            "durationRatio",
+        ];
         let filled: Vec<String> = keys
             .iter()
-            .map(|k| format!("{}={}", k, s.get(*k).map(|v| v.to_string()).unwrap_or_else(|| "缺".into())))
+            .map(|k| {
+                format!(
+                    "{}={}",
+                    k,
+                    s.get(*k)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "缺".into())
+                )
+            })
             .collect();
         println!();
         println!("录制统计  {}", filled.join("  "));

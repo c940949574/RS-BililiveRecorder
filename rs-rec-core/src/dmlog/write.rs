@@ -73,7 +73,8 @@ impl DmWriter {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let f = File::create(path).map_err(|e| format!("创建弹幕文件 {} 失败: {e}", path.display()))?;
+        let f =
+            File::create(path).map_err(|e| format!("创建弹幕文件 {} 失败: {e}", path.display()))?;
         let flush_every = opts.flush_interval.max(1);
         // 只有配了过滤规则才建 dropped 文件：没规则就没有“被丢掉的东西”，
         // 免得每个弹幕文件旁边白多一个空文件
@@ -200,7 +201,9 @@ impl DmWriter {
     /// 把被过滤掉的消息原样写进 dropped.jsonl（一行一条原始 JSON）。
     /// 主文件那边不写，这里也不能因为写失败就去写主文件——过滤的语义是「这条不要」。
     fn push_dropped(&mut self, json: &str) {
-        let Some(d) = self.dropped.as_mut() else { return };
+        let Some(d) = self.dropped.as_mut() else {
+            return;
+        };
         let _ = d.write_all(json.as_bytes());
         let _ = d.write_all(b"\n");
         self.pending_dropped += 1;
@@ -452,7 +455,11 @@ impl DmSink {
             .read()
             .map(|g| g.clone())
             .map_err(|_| "弹幕配置锁坏了".to_string())?;
-        let mut g = self.0.writer.lock().map_err(|_| "弹幕写入锁坏了".to_string())?;
+        let mut g = self
+            .0
+            .writer
+            .lock()
+            .map_err(|_| "弹幕写入锁坏了".to_string())?;
         if let Some(mut old) = g.take() {
             old.finish();
             if let Ok(mut t) = self.0.totals.lock() {
@@ -509,7 +516,11 @@ impl DmSink {
             self.0.msgs.load(Ordering::Relaxed),
             self.0.connects.load(Ordering::Relaxed),
             self.0.errors.load(Ordering::Relaxed),
-            self.0.last_error.lock().map(|s| s.clone()).unwrap_or_default(),
+            self.0
+                .last_error
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default(),
         )
     }
 
@@ -567,7 +578,11 @@ impl DmSession {
         let cookie = cfg.cookie.clone();
         let retry = Duration::from_millis(cfg.retry_ms.max(200));
         // 主播 uid 只在开关打开时才用来鉴权，否则维持观众身份
-        let auth_uid = if cfg.auth_with_streamer_uid { streamer_uid } else { 0 };
+        let auth_uid = if cfg.auth_with_streamer_uid {
+            streamer_uid
+        } else {
+            0
+        };
         let family = crate::ws::Family::from_cfg(&cfg.family);
         let family_name = cfg.family.clone();
         // 弹幕线程自己上报，不等录像循环回来取
@@ -611,7 +626,10 @@ impl DmSession {
                                 } else {
                                     lg(
                                         "Info",
-                                        &format!("已连上 {}:{}（地址族 {}）", c.host, c.port, family_name),
+                                        &format!(
+                                            "已连上 {}:{}（地址族 {}）",
+                                            c.host, c.port, family_name
+                                        ),
                                     );
                                 }
                             }
@@ -650,7 +668,9 @@ impl DmSession {
                 }
                 while !shared.stop.load(Ordering::Relaxed) {
                     let mut batch: Vec<String> = Vec::new();
-                    match conn.pump(Duration::from_millis(500), &mut |j| batch.push(j.to_string())) {
+                    match conn.pump(Duration::from_millis(500), &mut |j| {
+                        batch.push(j.to_string())
+                    }) {
                         Ok(_) => {}
                         Err(e) => {
                             let n = shared.errors.fetch_add(1, Ordering::Relaxed) + 1;
@@ -779,9 +799,11 @@ mod cfg_tests {
         let got: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let g = got.clone();
-        let hook = Some(DmLiveHook(std::sync::Arc::new(move |ev: &crate::dmlog::LiveEvent| {
-            g.lock().unwrap().push(format!("{ev:?}"));
-        })));
+        let hook = Some(DmLiveHook(std::sync::Arc::new(
+            move |ev: &crate::dmlog::LiveEvent| {
+                g.lock().unwrap().push(format!("{ev:?}"));
+            },
+        )));
 
         let batch = vec![
             // 普通弹幕、礼物：不该触发
@@ -795,9 +817,16 @@ mod cfg_tests {
         dispatch_live_events(&batch, &hook);
 
         let v = got.lock().unwrap().clone();
-        assert_eq!(v.len(), 3, "只该派发 LIVE / ROOM_CHANGE / PREPARING，实际 {v:?}");
+        assert_eq!(
+            v.len(),
+            3,
+            "只该派发 LIVE / ROOM_CHANGE / PREPARING，实际 {v:?}"
+        );
         assert!(v[0].contains("Start"), "{v:?}");
-        assert!(v[1].contains("RoomChange") && v[1].contains("新标题"), "{v:?}");
+        assert!(
+            v[1].contains("RoomChange") && v[1].contains("新标题"),
+            "{v:?}"
+        );
         assert!(v[2].contains("End"), "{v:?}");
     }
 
@@ -848,13 +877,19 @@ mod cfg_tests {
         };
         let mut w = DmWriter::create(&xml, &meta(), opts).unwrap();
 
-        assert!(!w.on_json(&dm_json("来抽奖了", "甲")), "命中过滤不该写主文件");
+        assert!(
+            !w.on_json(&dm_json("来抽奖了", "甲")),
+            "命中过滤不该写主文件"
+        );
         assert!(w.on_json(&dm_json("正常弹幕", "乙")), "没命中照常写");
         w.finish();
 
         let xml_text = std::fs::read_to_string(&xml).unwrap();
         assert!(xml_text.contains("正常弹幕"), "{xml_text}");
-        assert!(!xml_text.contains("来抽奖了"), "被过滤的不该出现在 XML：{xml_text}");
+        assert!(
+            !xml_text.contains("来抽奖了"),
+            "被过滤的不该出现在 XML：{xml_text}"
+        );
 
         let dropped = std::fs::read_to_string(dropped_path(&xml)).unwrap();
         assert!(dropped.contains("来抽奖了"), "{dropped}");
@@ -909,10 +944,7 @@ mod cfg_tests {
 
         let a_xml = std::fs::read_to_string(&a).unwrap();
         assert!(a_xml.contains("我进来了"), "旧段没规则，不该过滤：{a_xml}");
-        assert!(
-            !dropped_path(&a).exists(),
-            "旧段没规则，不该凭空建 dropped"
-        );
+        assert!(!dropped_path(&a).exists(), "旧段没规则，不该凭空建 dropped");
 
         let b_xml = std::fs::read_to_string(&b).unwrap();
         assert!(!b_xml.contains("我进来了"), "新段该把目标弹幕滤掉：{b_xml}");

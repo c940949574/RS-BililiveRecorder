@@ -208,9 +208,8 @@ pub fn fetch_server_info(
     }
 
     // 新接口失败就回落老接口（匿名、不签名）：至少还有进场/榜单，不至于完全空转
-    let legacy = format!(
-        "{api_host}/room/v1/Danmu/getConf?room_id={room_id}&platform=pc&room_type=0"
-    );
+    let legacy =
+        format!("{api_host}/room/v1/Danmu/getConf?room_id={room_id}&platform=pc&room_type=0");
     let mut req = c
         .get(&legacy)
         .header("Referer", format!("https://live.bilibili.com/{room_id}"))
@@ -221,7 +220,9 @@ pub fn fetch_server_info(
     let _ = cookie;
     let resp = req.send().map_err(|e| format!("请求 getConf 失败: {e}"))?;
     let status = resp.status();
-    let text = resp.text().map_err(|e| format!("读 getConf 响应失败: {e}"))?;
+    let text = resp
+        .text()
+        .map_err(|e| format!("读 getConf 响应失败: {e}"))?;
     if !status.is_success() {
         return Err(format!("getConf HTTP {status}: {}", truncate(&text, 200)));
     }
@@ -582,10 +583,8 @@ impl DanmakuConn {
         let (mut link, fell_back) = match info.mode {
             // 裸 TCP：没有 HTTP 升级、没有帧，连上直接发协议包
             Mode::Tcp => {
-                let (s, fb) =
-                    crate::ws::connect_tcp(&info.host, info.port, family).map_err(|e| {
-                        format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port)
-                    })?;
+                let (s, fb) = crate::ws::connect_tcp(&info.host, info.port, family)
+                    .map_err(|e| format!("连弹幕服务器 {}:{} 失败: {e}", info.host, info.port))?;
                 (Link::Raw(s), fb)
             }
             Mode::Ws => {
@@ -621,13 +620,25 @@ impl DanmakuConn {
             .unwrap_or(2);
 
         // buvid 优先用 cookie 里的，其次用调用方给的，最后本地生成
-        let buvid_eff = cookie_get(cookie, "buvid3")
-            .unwrap_or_else(|| if buvid.is_empty() { gen_buvid3() } else { buvid.to_string() });
+        let buvid_eff = cookie_get(cookie, "buvid3").unwrap_or_else(|| {
+            if buvid.is_empty() {
+                gen_buvid3()
+            } else {
+                buvid.to_string()
+            }
+        });
         // 登录态下用真实 uid：token 是新接口按登录身份签的，认证里的 uid 跟它
         // 对不上服务端会一句话不说直接关连接。没 cookie 时才退回 0（匿名）。
         let uid = uid_from_cookie(cookie);
 
-        let auth = auth_packet(uid, room_id, &buvid_eff, &info.token, protover, streamer_uid);
+        let auth = auth_packet(
+            uid,
+            room_id,
+            &buvid_eff,
+            &info.token,
+            protover,
+            streamer_uid,
+        );
         link.send(&build_packet(7, 1, auth.to_string().as_bytes()))
             .map_err(|e| format!("发认证包失败: {e}"))?;
         link.send(&build_packet(2, 1, b""))
@@ -745,7 +756,10 @@ mod tests {
         );
 
         let only_old = vec![serde_json::json!({"host": "broadcastlv.chat.bilibili.com"})];
-        assert_eq!(pick_host(&only_old).unwrap()["host"], "broadcastlv.chat.bilibili.com");
+        assert_eq!(
+            pick_host(&only_old).unwrap()["host"],
+            "broadcastlv.chat.bilibili.com"
+        );
 
         let odd = vec![serde_json::json!({"host": "x.example.com"})];
         assert_eq!(pick_host(&odd).unwrap()["host"], "x.example.com");
@@ -777,7 +791,8 @@ mod tests {
     }
 
     #[test]
-    fn packet_layout_is_big_endian() {        let p = build_packet(7, 1, b"{}");
+    fn packet_layout_is_big_endian() {
+        let p = build_packet(7, 1, b"{}");
         assert_eq!(&p[0..4], &[0, 0, 0, 18]);
         assert_eq!(&p[4..6], &[0, 16]);
         assert_eq!(&p[6..8], &[0, 1]);
@@ -862,7 +877,11 @@ mod tests {
 
         // 缺端口就不能硬凑：调用方要整体回落默认集群
         let only_wss = serde_json::json!({ "host": "x", "wss_port": 443 });
-        assert_eq!(pick_port(&only_wss, Mode::Ws), None, "没有 ws_port 就返回 None");
+        assert_eq!(
+            pick_port(&only_wss, Mode::Ws),
+            None,
+            "没有 ws_port 就返回 None"
+        );
         assert_eq!(pick_port(&only_wss, Mode::Tcp), None);
         // 端口写成 0 等于没有
         let zero = serde_json::json!({ "host": "x", "port": 0, "ws_port": 0, "wss_port": 0 });
@@ -891,7 +910,8 @@ mod tests {
 
     /// 兜底集群的端口与 C# DefaultServers 完全一致
     #[test]
-    fn default_servers_match_csharp() {        assert_eq!(DEFAULT_DM_HOST, "broadcastlv.chat.bilibili.com");
+    fn default_servers_match_csharp() {
+        assert_eq!(DEFAULT_DM_HOST, "broadcastlv.chat.bilibili.com");
         assert_eq!(default_server(Mode::Tcp), (Mode::Tcp, 2243));
         assert_eq!(default_server(Mode::Ws), (Mode::Ws, 2244));
         assert_eq!(default_server(Mode::Wss), (Mode::Wss, 443));

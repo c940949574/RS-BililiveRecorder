@@ -25,20 +25,32 @@ fn should_record(r: &crate::RoomState) -> bool {
 /// 设成 0 会把取流接口打爆，设成一天等于不刷新。
 fn poll_interval(cfg: &crate::config_api::ConfigStore) -> Duration {
     let s = cfg.i64_opt("timingCheckInterval");
-    Duration::from_secs(if s <= 0 { 180 } else { (s as u64).clamp(2, 3600) })
+    Duration::from_secs(if s <= 0 {
+        180
+    } else {
+        (s as u64).clamp(2, 3600)
+    })
 }
 
 /// 断流后等多久重连：`timingStreamRetry`（毫秒），C# 默认 6000。
 fn reconnect_delay(cfg: &crate::config_api::ConfigStore) -> Duration {
     let ms = cfg.i64_opt("timingStreamRetry");
-    Duration::from_millis(if ms <= 0 { 6_000 } else { (ms as u64).clamp(500, 600_000) })
+    Duration::from_millis(if ms <= 0 {
+        6_000
+    } else {
+        (ms as u64).clamp(500, 600_000)
+    })
 }
 
 /// 没有匹配到可用画质时的退避：`timingStreamRetryNoQn`（秒，C# 默认 90）。
 /// 注意单位与 `timingStreamRetry` 不同，C# 那边也是 `*1000` 才对。
 fn no_qn_delay(cfg: &crate::config_api::ConfigStore) -> Duration {
     let s = cfg.i64_opt("timingStreamRetryNoQn");
-    Duration::from_secs(if s <= 0 { 90 } else { (s as u64).clamp(5, 3600) })
+    Duration::from_secs(if s <= 0 {
+        90
+    } else {
+        (s as u64).clamp(5, 3600)
+    })
 }
 
 /// 把 `titleFilterPatterns` 的多行文本编译成正则表：跳过空行，非法正则静默丢弃
@@ -71,7 +83,9 @@ fn cover_ext(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let name = path.rsplit('/').next().unwrap_or("");
     match name.rsplit_once('.') {
-        Some((_, e)) if !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()) => {
+        Some((_, e))
+            if !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
             format!(".{}", e.to_ascii_lowercase())
         }
         _ => ".jpg".to_string(),
@@ -120,12 +134,19 @@ pub fn spawn(core: Arc<Mutex<App>>) {
             // 每轮按当前配置重建：GUI 改了超时/代理/主机，不用重启进程就生效。
             let (poll, client) = {
                 let app = core.lock().unwrap();
-                (poll_interval(&app.cfg), bili::NetCfg::from_store(&app.cfg).client())
+                (
+                    poll_interval(&app.cfg),
+                    bili::NetCfg::from_store(&app.cfg).client(),
+                )
             };
             // 等下一次轮询。点「开始/停止录制」会把 wake_poll 置位，
             // 这里每 250ms 看一眼：被叫醒就立刻去查，没叫醒就照常等到周期结束。
             // 以前是直接 sleep(180s)，用户点了开始要等三分钟才真正开录，看起来像没反应。
-            let wait = if first_round { Duration::from_millis(1500) } else { poll };
+            let wait = if first_round {
+                Duration::from_millis(1500)
+            } else {
+                poll
+            };
             let deadline = Instant::now() + wait;
             loop {
                 let woken = {
@@ -208,14 +229,21 @@ pub fn spawn(core: Arc<Mutex<App>>) {
                     r.real_id = real;
                     app.log(
                         "Info",
-                        format!("房间 {} 被重定向到真实房间 {}，以后按真实号查状态", cfg_id, real),
+                        format!(
+                            "房间 {} 被重定向到真实房间 {}，以后按真实号查状态",
+                            cfg_id, real
+                        ),
                     );
                 }
             }
             for info in list {
                 if let Some(r) = app.rooms.iter_mut().find(|r| r.real_id == info.room_id) {
                     r.anchor_name = Some(info.uname.clone());
-                    r.live_title = if info.title.is_empty() { None } else { Some(info.title.clone()) };
+                    r.live_title = if info.title.is_empty() {
+                        None
+                    } else {
+                        Some(info.title.clone())
+                    };
                     r.uid = info.uid;
                     r.live_status = info.live_status;
                     r.area = info.area_name.clone();
@@ -243,9 +271,7 @@ pub fn spawn(core: Arc<Mutex<App>>) {
                     let own = r
                         .cfg
                         .get("optionalTitleFilterPatterns")
-                        .filter(|n| {
-                            n.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false)
-                        })
+                        .filter(|n| n.get("hasValue").and_then(|b| b.as_bool()).unwrap_or(false))
                         .and_then(|n| n.get("value"))
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
@@ -253,10 +279,8 @@ pub fn spawn(core: Arc<Mutex<App>>) {
                 })
                 .collect();
             // 同一份文本在一轮里只编译一次
-            let mut filter_cache: std::collections::HashMap<
-                Option<String>,
-                Vec<regex::Regex>,
-            > = std::collections::HashMap::new();
+            let mut filter_cache: std::collections::HashMap<Option<String>, Vec<regex::Regex>> =
+                std::collections::HashMap::new();
 
             let mut to_start: Vec<i64> = Vec::new();
             let mut stopped: Vec<i64> = Vec::new();
@@ -301,7 +325,10 @@ pub fn spawn(core: Arc<Mutex<App>>) {
                     if blocked {
                         format!("房间 {} 标题命中过滤规则，跳过录制：{}", id, title)
                     } else {
-                        format!("房间 {} 标题已不再命中过滤规则，恢复录制判断：{}", id, title)
+                        format!(
+                            "房间 {} 标题已不再命中过滤规则，恢复录制判断：{}",
+                            id, title
+                        )
                     },
                 );
             }
@@ -325,7 +352,10 @@ pub fn spawn(core: Arc<Mutex<App>>) {
 fn dm_cfg_for(core: &Arc<Mutex<App>>, room_id: i64) -> crate::dmlog::DmCfg {
     let app = core.lock().unwrap();
     let mut c = app.dm_cfg.clone();
-    if let Some(v) = app.eff_overridden(room_id, "recordDanmaku").and_then(|v| v.as_bool()) {
+    if let Some(v) = app
+        .eff_overridden(room_id, "recordDanmaku")
+        .and_then(|v| v.as_bool())
+    {
         c.enabled = v;
     }
     if let Some(v) = app
@@ -412,7 +442,11 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                         }
                         app.log("Info", format!("房间 {rid} 弹幕推送：下播"));
                     }
-                    E::RoomChange { title, parent_area, area } => {
+                    E::RoomChange {
+                        title,
+                        parent_area,
+                        area,
+                    } => {
                         let mut changed = Vec::new();
                         if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == rid) {
                             if let Some(t) = title {
@@ -541,7 +575,10 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             Ok(None) => {
                 // 没匹配到画质属于「等下一档上架」，用比断流更长的退避，
                 // 否则会以 6 秒一次的频率空打取流接口。
-                let d = { let app = core.lock().unwrap(); no_qn_delay(&app.cfg) };
+                let d = {
+                    let app = core.lock().unwrap();
+                    no_qn_delay(&app.cfg)
+                };
                 std::thread::sleep(d);
                 continue;
             }
@@ -549,7 +586,10 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 let mut app = core.lock().unwrap();
                 app.log("Warn", format!("房间 {} 取流地址失败: {}", room_id, e));
                 drop(app);
-                let d = { let app = core.lock().unwrap(); reconnect_delay(&app.cfg) };
+                let d = {
+                    let app = core.lock().unwrap();
+                    reconnect_delay(&app.cfg)
+                };
                 std::thread::sleep(d);
                 continue;
             }
@@ -596,7 +636,12 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                     r.area.clone(),
                     r.cover.clone(),
                 ),
-                None => (room_id.to_string(), String::new(), String::new(), String::new()),
+                None => (
+                    room_id.to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
             };
             // recordMode: 0 标准、1 原始数据（官方只有这两个值）
             let raw = app.eff_i64(room_id, "recordMode") == 1;
@@ -713,7 +758,10 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 std::thread::spawn(move || match save_cover_file(&cl, &url, &video) {
                     Some(t) => {
                         let mut app = core_cv.lock().unwrap();
-                        app.log("Info", format!("房间 {} 封面已保存: {}", room_id, t.display()));
+                        app.log(
+                            "Info",
+                            format!("房间 {} 封面已保存: {}", room_id, t.display()),
+                        );
                     }
                     None => {
                         let mut app = core_cv.lock().unwrap();
@@ -748,7 +796,10 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 let mut d = eb.to_map();
                 d.insert("SessionId".into(), serde_json::json!(session_id));
                 d.insert("RelativePath".into(), serde_json::json!(rel_of(&wd, &p)));
-                d.insert("FileOpenTime".into(), serde_json::json!(crate::dmlog::iso_now()));
+                d.insert(
+                    "FileOpenTime".into(),
+                    serde_json::json!(crate::dmlog::iso_now()),
+                );
                 d.insert("Qn".into(), serde_json::json!(0));
                 d.insert("QnDescription".into(), serde_json::json!(""));
                 hook_open.send_v2("FileOpening", serde_json::Value::Object(d));
@@ -775,10 +826,9 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 return;
             }
             let dt = last_upd.elapsed().as_secs_f64();
-            let mbps = (session_bytes.saturating_sub(last_total)) as f64
-                / dt.max(0.001)
-                / 1_048_576.0
-                * 8.0;
+            let mbps =
+                (session_bytes.saturating_sub(last_total)) as f64 / dt.max(0.001) / 1_048_576.0
+                    * 8.0;
             last_upd = Instant::now();
             last_total = session_bytes;
             if let Ok(mut app) = core_prog.lock() {
@@ -826,7 +876,9 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
                 hook_seg.send_v2("FileClosed", serde_json::Value::Object(d));
             }
             if hook_seg.v1_enabled() {
-                hook_seg.send_v1(room_id, &anchor_c, &title_c, &rel, s.bytes, &open_s, &close_s);
+                hook_seg.send_v1(
+                    room_id, &anchor_c, &title_c, &rel, s.bytes, &open_s, &close_s,
+                );
             }
         };
 
@@ -856,7 +908,10 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         // 单独建一个 client 是为了不把普通 API 请求也套上这个（更短的）超时。
         let stream_client = {
             let app = core.lock().unwrap();
-            let ms = app.cfg.i64_opt("timingWatchdogTimeout").clamp(1000, 600_000) as u64;
+            let ms = app
+                .cfg
+                .i64_opt("timingWatchdogTimeout")
+                .clamp(1000, 600_000) as u64;
             bili::NetCfg::from_store(&app.cfg).stream_client(Duration::from_millis(ms))
         };
 
@@ -1065,7 +1120,10 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
         match out.reason {
             bili::StopReason::Stopped => break,
             _ => {
-                let d = { let app = core.lock().unwrap(); reconnect_delay(&app.cfg) };
+                let d = {
+                    let app = core.lock().unwrap();
+                    reconnect_delay(&app.cfg)
+                };
                 std::thread::sleep(d)
             }
         }
@@ -1099,7 +1157,11 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
     {
         let mut app = core.lock().unwrap();
         if let Some(r) = app.rooms.iter_mut().find(|r| r.room_id == room_id) {
-            let mine = r.stop.as_ref().map(|s| Arc::ptr_eq(s, &stop)).unwrap_or(false);
+            let mine = r
+                .stop
+                .as_ref()
+                .map(|s| Arc::ptr_eq(s, &stop))
+                .unwrap_or(false);
             if mine {
                 r.stop = None;
             }
@@ -1107,7 +1169,10 @@ fn record_worker(core: Arc<Mutex<App>>, room_id: i64, stop: Arc<AtomicBool>, wor
             r.rec_started = None;
             r.last_mbps = 0.0;
         }
-        app.log("Info", format!("房间 {} 录制线程结束，累计 {}", room_id, total_all));
+        app.log(
+            "Info",
+            format!("房间 {} 录制线程结束，累计 {}", room_id, total_all),
+        );
     }
 }
 
@@ -1179,7 +1244,8 @@ fn dedupe(path: PathBuf, ext: &str) -> PathBuf {
 fn sanitize(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for c in s.chars().take(max_chars) {
-        let bad = matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) < 0x20;
+        let bad =
+            matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) < 0x20;
         out.push(if bad { '_' } else { c });
     }
     let trimmed = out.trim().trim_end_matches('.').to_string();
@@ -1234,8 +1300,16 @@ mod timing_tests {
     #[test]
     fn poll_and_reconnect_follow_config() {
         let mut s = crate::config_api::ConfigStore::new();
-        assert_eq!(poll_interval(&s), Duration::from_secs(180), "C# 默认 180 秒");
-        assert_eq!(reconnect_delay(&s), Duration::from_millis(6000), "C# 默认 6000 毫秒");
+        assert_eq!(
+            poll_interval(&s),
+            Duration::from_secs(180),
+            "C# 默认 180 秒"
+        );
+        assert_eq!(
+            reconnect_delay(&s),
+            Duration::from_millis(6000),
+            "C# 默认 6000 毫秒"
+        );
 
         s.patch(&json!({
             "optionalTimingCheckInterval": { "hasValue": true, "value": 30 },
@@ -1247,20 +1321,29 @@ mod timing_tests {
 
     /// 边界：0 回落默认，过小/过大被钳住，不能让轮询变忙等或变永不
     #[test]
-    fn poll_and_reconnect_are_clamped() {        let mut s = crate::config_api::ConfigStore::new();
+    fn poll_and_reconnect_are_clamped() {
+        let mut s = crate::config_api::ConfigStore::new();
         s.patch(&json!({
             "optionalTimingCheckInterval": { "hasValue": true, "value": 0 },
             "optionalTimingStreamRetry": { "hasValue": true, "value": 1 }
         }));
         assert_eq!(poll_interval(&s), Duration::from_secs(180), "0 回落默认");
-        assert_eq!(reconnect_delay(&s), Duration::from_millis(500), "过小钳到 0.5 秒");
+        assert_eq!(
+            reconnect_delay(&s),
+            Duration::from_millis(500),
+            "过小钳到 0.5 秒"
+        );
 
         s.patch(&json!({
             "optionalTimingCheckInterval": { "hasValue": true, "value": 999999 },
             "optionalTimingStreamRetry": { "hasValue": true, "value": 9999999 }
         }));
         assert_eq!(poll_interval(&s), Duration::from_secs(3600), "上限 1 小时");
-        assert_eq!(reconnect_delay(&s), Duration::from_millis(600_000), "上限 10 分钟");
+        assert_eq!(
+            reconnect_delay(&s),
+            Duration::from_millis(600_000),
+            "上限 10 分钟"
+        );
     }
 
     /// timingStreamRetryNoQn 的单位是**秒**，与 timingStreamRetry 的毫秒不同，
@@ -1286,7 +1369,10 @@ mod title_filter_tests {
     use super::*;
 
     fn filters(patterns: &[&str]) -> Vec<regex::Regex> {
-        patterns.iter().map(|p| regex::Regex::new(p).unwrap()).collect()
+        patterns
+            .iter()
+            .map(|p| regex::Regex::new(p).unwrap())
+            .collect()
     }
 
     #[test]
