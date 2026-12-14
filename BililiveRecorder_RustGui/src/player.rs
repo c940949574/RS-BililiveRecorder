@@ -627,7 +627,14 @@ impl Player {
         }
     }
 
-    /// 该房间的所有 flv，按修改时间升序
+    /// 录播姬能落两种文件：AVC/HEVC 走 FLV，AV1 走 HLS，产物是 fMP4（扩展名 mp4）
+    fn is_rec(p: &Path) -> bool {
+        p.extension()
+            .map(|x| x.eq_ignore_ascii_case("flv") || x.eq_ignore_ascii_case("mp4"))
+            .unwrap_or(false)
+    }
+
+    /// 该房间的所有录播文件，按修改时间升序
     fn scan(&self) -> Vec<PathBuf> {
         let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
@@ -641,12 +648,7 @@ impl Player {
                 if Self::matches(&name, &self.ids) {
                     Self::walk(&path, 0, &mut found);
                 }
-            } else if path
-                .extension()
-                .map(|x| x.eq_ignore_ascii_case("flv"))
-                .unwrap_or(false)
-                && Self::matches(&name, &self.ids)
-            {
+            } else if Self::is_rec(&path) && Self::matches(&name, &self.ids) {
                 if let Ok(t) = meta.modified() {
                     found.push((t, path));
                 }
@@ -678,11 +680,7 @@ impl Player {
             let Ok(m) = e.metadata() else { continue };
             if m.is_dir() {
                 Self::walk(&p, depth + 1, out);
-            } else if p
-                .extension()
-                .map(|x| x.eq_ignore_ascii_case("flv"))
-                .unwrap_or(false)
-            {
+            } else if Self::is_rec(&p) {
                 if let Ok(t) = m.modified() {
                     out.push((t, p));
                 }

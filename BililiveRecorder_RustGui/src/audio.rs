@@ -104,7 +104,7 @@ impl Audio {
     /// 纯 Rust 起播。返回 false 表示调用方应该退回 ffmpeg。
     /// 只有「非 AAC 音轨」和「打开出错」才退回；纯视频文件直接静音，不白起进程。
     fn play_rust(&mut self, file: &Path, offset: f64) -> bool {
-        let mut st = match crate::media::AudioStream::open(file) {
+        let mut st = match crate::media::open_audio(file) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("音轨打不开（{e}），退回 ffmpeg");
@@ -116,11 +116,11 @@ impl Audio {
             eprintln!("扫音轨失败（{e}），退回 ffmpeg");
             return false;
         }
-        if let Some(name) = st.other {
+        if let Some(name) = st.other() {
             eprintln!("音轨是 {name}，纯 Rust 只解 AAC，这一条交给 ffmpeg 兜底");
             return false;
         }
-        if !st.saw_audio {
+        if !st.saw_audio() {
             // 纯视频：静音播放，别为了没有的声音白起一个 ffmpeg
             return true;
         }
@@ -274,7 +274,7 @@ impl symphonia::core::io::MediaSource for GrowSrc {
 /// 纯 Rust 解码线程：symphonia 解 AAC，边解边等新录进来的帧，
 /// 按已解出的帧数打节拍灌进环形缓冲。
 fn decode_loop_grow(
-    mut st: crate::media::AudioStream,
+    mut st: Box<dyn crate::media::AudioSrc>,
     first: Vec<u8>,
     offset: f64,
     dev_rate: u32,
@@ -289,8 +289,8 @@ fn decode_loop_grow(
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
 
-    let src_ch = st.channels.max(1) as usize;
-    let src_rate = st.rate.max(1);
+    let src_ch = st.channels().max(1) as usize;
+    let src_rate = st.rate().max(1);
     let frame_dur = 1024.0 / src_rate as f64;
 
     let data = Arc::new(Mutex::new(first));

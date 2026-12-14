@@ -105,7 +105,7 @@ pub const FIELDS: &[Field] = &[
         group: "录制",
         label: "录制画质 ID",
         kind: Kind::Text,
-        hint: "逗号分割，如 avc10000,hevc10000；留空用核心默认值",
+        hint: "逗号分割，如 avc10000,hevc10000；写 av110000 会走 HLS 录 AV1（av1 只有 HLS 档）",
     },
     Field {
         key: "optionalFlvProcessorSplitOnScriptTag",

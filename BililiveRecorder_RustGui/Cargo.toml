@@ -14,7 +14,9 @@ serde_json = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
 cpal = "0.18.2"
-# AAC 解码：只留需要的两个特性，别把整套容器/元数据都拖进来
+# AAC 解码：只留需要的特性，别把整套容器/元数据都拖进来。
+# HLS 录制的 fMP4 由我们自己拆（media.rs 的 Mp4Stream），音频补上 ADTS 头后
+# 走的还是这条 AAC 路径，所以不需要 symphonia 的 isomp4 容器解析。
 symphonia = { version = "0.5", default-features = false, features = ["aac"] }
 
 # 纯 Rust 解码：H.264 / H.265 / AV1。默认关掉 asm，由下面的开关统一决定，

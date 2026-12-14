@@ -401,11 +401,13 @@ pub fn resolve_room_id(c: &reqwest::blocking::Client, room_id: i64) -> Result<i6
         .ok_or_else(|| "响应里没有 data.room_id".to_string())
 }
 
-/// 画质偏好里的编码类型，对应官方 `recordingQuality` 的 `avc` / `hevc`。
+/// 画质偏好里的编码类型，对应官方 `recordingQuality` 的 `avc` / `hevc` / `av1`。
+/// 注意 AV1 在 B 站只有 HLS fMP4 档，没有 FLV，选它必然落到 HLS 录制。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     Avc,
     Hevc,
+    Av1,
 }
 
 /// 一项画质偏好：编码 + qn，顺序即优先级。
@@ -429,6 +431,8 @@ pub fn parse_allowed_qn(spec: &str) -> Vec<WantQn> {
             (Codec::Avc, rest)
         } else if let Some(rest) = lower.strip_prefix("hevc") {
             (Codec::Hevc, rest)
+        } else if let Some(rest) = lower.strip_prefix("av1") {
+            (Codec::Av1, rest)
         } else {
             continue;
         };
@@ -443,6 +447,7 @@ fn codec_matches(want: Codec, actual: &str) -> bool {
     match want {
         Codec::Avc => actual.eq_ignore_ascii_case("avc"),
         Codec::Hevc => actual.eq_ignore_ascii_case("hevc"),
+        Codec::Av1 => actual.eq_ignore_ascii_case("av1"),
     }
 }
 
@@ -514,7 +519,7 @@ fn play_url_once(
     allowed: &[WantQn],
 ) -> Result<Option<(bool, i64, PlayUrl)>, String> {
     let url = format!(
-        "{}/xlive/web-room/v2/index/getRoomPlayInfo?room_id={}&protocol=0,1&format=0,1,2&codec=0,1&qn=10000&platform=web&ptype=8&dolby=5&panorama=1",
+        "{}/xlive/web-room/v2/index/getRoomPlayInfo?room_id={}&protocol=0,1&format=0,1,2&codec=0,1,2&qn=10000&platform=web&ptype=8&dolby=5&panorama=1",
         api_host(),
         room_id
     );
