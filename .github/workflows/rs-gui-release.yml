@@ -62,12 +62,57 @@ jobs:
       - name: 取独立 ffmpeg（ffmpeg.exe + ffprobe.exe）
         shell: pwsh
         run: |
+          # gyan.dev 单站点会 503（它自己的限流），所以备几个源轮流试：
+          #   1) gyan.dev 官方 essentials 包
+          #   2) GitHub 上的同一份包（GyanD/codexffmpeg 的 release 附件）
+          #   3) BtbN 的 win64-gpl 包（体积大些，兜底用）
           $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $zip = Join-Path $env:RUNNER_TEMP 'ff.zip'
-          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip
+
+          function Get-Zip([string]$url, [string]$out, [int]$tries = 3) {
+            for ($i = 1; $i -le $tries; $i++) {
+              try {
+                Write-Host "下载（第 $i 次）：$url"
+                Invoke-WebRequest -Uri $url -OutFile $out -MaximumRedirection 5 -TimeoutSec 600
+                if ((Get-Item $out).Length -gt 1MB) { return $true }
+                Write-Warning "下载到的文件太小（$((Get-Item $out).Length) 字节）"
+              } catch {
+                Write-Warning "失败 $i/$tries：$($_.Exception.Message)"
+              }
+              Start-Sleep -Seconds (10 * $i)
+            }
+            return $false
+          }
+
+          function Resolve-GyanMirror {
+            # 不写死版本号：从 GitHub API 取最新 release 里带 essentials_build 的附件
+            $hdr = @{ 'User-Agent' = 'rs-gui-ci'; 'Accept' = 'application/vnd.github+json' }
+            if ($env:GITHUB_TOKEN) { $hdr['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/GyanD/codexffmpeg/releases/latest' -Headers $hdr
+            $asset = $rel.assets | Where-Object { $_.name -like '*essentials_build.zip' } | Select-Object -First 1
+            if (-not $asset) { return $null }
+            Write-Host "GitHub 镜像：$($asset.name)"
+            return $asset.browser_download_url
+          }
+
+          $sources = [System.Collections.Generic.List[string]]::new()
+          $sources.Add('https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip')
+          try { $mirror = Resolve-GyanMirror; if ($mirror) { $sources.Add($mirror) } }
+          catch { Write-Warning "查 GitHub 镜像失败：$($_.Exception.Message)" }
+          $sources.Add('https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip')
+
+          $ok = $false
+          foreach ($u in $sources) {
+            if (Get-Zip $u $zip) { $ok = $true; break }
+          }
+          if (-not $ok) { throw '三个 ffmpeg 源都下载失败，稍后重跑即可（站点限流）' }
+
           Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'ff') -Force
           $bin = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'ff') -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           if (-not $bin) { throw '下载的 ffmpeg 包里没有 ffmpeg.exe' }
+          $probe = Join-Path $bin.DirectoryName 'ffprobe.exe'
+          if (-not (Test-Path $probe)) { throw '下载的 ffmpeg 包里没有 ffprobe.exe' }
           "RS_FFMPEG_DIR=$($bin.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           & $bin.FullName -version | Select-Object -First 1
 
