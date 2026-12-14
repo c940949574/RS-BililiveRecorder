@@ -205,24 +205,26 @@ mod imp {
             _clip: *mut Rect,
             data: isize,
         ) -> i32 {
-            let out = &mut *(data as *mut Vec<(i32, i32, f32)>);
-            let mut info = MonitorInfo {
-                size: std::mem::size_of::<MonitorInfo>() as u32,
-                monitor: Rect::default(),
-                work: Rect::default(),
-                flags: 0,
-            };
-            if GetMonitorInfoW(monitor, &mut info) != 0 {
-                let (mut x, mut y) = (0u32, 0u32);
-                let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-                let scale = if x == 0 { 1.0 } else { x as f32 / 96.0 };
-                out.push((
-                    info.work.right - info.work.left,
-                    info.work.bottom - info.work.top,
-                    scale,
-                ));
+            unsafe {
+                let out = &mut *(data as *mut Vec<(i32, i32, f32)>);
+                let mut info = MonitorInfo {
+                    size: std::mem::size_of::<MonitorInfo>() as u32,
+                    monitor: Rect::default(),
+                    work: Rect::default(),
+                    flags: 0,
+                };
+                if GetMonitorInfoW(monitor, &mut info) != 0 {
+                    let (mut x, mut y) = (0u32, 0u32);
+                    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+                    let scale = if x == 0 { 1.0 } else { x as f32 / 96.0 };
+                    out.push((
+                        info.work.right - info.work.left,
+                        info.work.bottom - info.work.top,
+                        scale,
+                    ));
+                }
+                1
             }
-            1
         }
         let mut out: Vec<(i32, i32, f32)> = Vec::new();
         unsafe {
@@ -241,22 +243,24 @@ mod imp {
     /// 实测请求 1134 点只得到 1512 像素（应为 2268），所以这里绕开它自己来。
     pub fn resize_main_window(w_px: i32, h_px: i32) -> bool {
         unsafe extern "system" fn cb(hwnd: *mut c_void, data: isize) -> i32 {
-            let out = &mut *(data as *mut (*mut c_void, i32));
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != GetCurrentProcessId() || IsWindowVisible(hwnd) == 0 {
-                return 1;
+            unsafe {
+                let out = &mut *(data as *mut (*mut c_void, i32));
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != GetCurrentProcessId() || IsWindowVisible(hwnd) == 0 {
+                    return 1;
+                }
+                let mut r = Rect::default();
+                if GetWindowRect(hwnd, &mut r) == 0 {
+                    return 1;
+                }
+                let area = (r.right - r.left) * (r.bottom - r.top);
+                if area > out.1 {
+                    out.0 = hwnd;
+                    out.1 = area;
+                }
+                1
             }
-            let mut r = Rect::default();
-            if GetWindowRect(hwnd, &mut r) == 0 {
-                return 1;
-            }
-            let area = (r.right - r.left) * (r.bottom - r.top);
-            if area > out.1 {
-                out.0 = hwnd;
-                out.1 = area;
-            }
-            1
         }
 
         let mut best: (*mut c_void, i32) = (std::ptr::null_mut(), 0);

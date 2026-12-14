@@ -56,6 +56,23 @@ opt-level = 3
 [target."cfg(windows)".dependencies]
 winreg = "0.52"
 winapi = { version = "0.3", features = ["winuser", "wingdi", "impl-default"] }
+# 硬解 + 零拷贝上屏要用的系统接口：D3D11 / DXGI / Media Foundation / WGL interop
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
 
 [build-dependencies]
 winresource = "0.1"
+
+# 只给测试/探针用（正式的 windows 依赖已提到上面 target 段里）
+[dev-dependencies]

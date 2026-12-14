@@ -5,6 +5,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -223,6 +224,7 @@ fn lag_seconds(len: u64, eof_size: u64, bytes_per_sec: f64) -> f64 {
 
 /// 起播位置：文件还在录就跳到末尾前 2 秒跟播，别让用户从这场直播的第 0 秒看起。
 /// 返回 (跳到的秒数, 是否交给 -sseof)。拿不到时长时第二项为 true。
+#[allow(dead_code)] // 老 ffmpeg 路径用，硬解路径不需要
 fn live_start(ffmpeg: &Path, file: &Path) -> (Option<f64>, bool) {
     live_start_if(ffmpeg, file, is_writing(file))
 }
@@ -455,6 +457,59 @@ pub fn find_ffmpeg(exe_dir: &Path, player_path: &str) -> Option<PathBuf> {
     None
 }
 
+/// 硬解播放任务。解码在后台线程，纹理递给上屏器。
+#[cfg(windows)]
+struct GpuPlay {
+    pb: crate::media::MediaGpuPlayback,
+    rx: Receiver<crate::media::MediaGpuFrame>,
+}
+
+/// 上屏链路一旦确定不可用（没有 interop 扩展、注册不上），就整场不再试，
+/// 免得每次拖进度条都要白摔一跤
+#[cfg(windows)]
+static GPU_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn gpu_off() -> bool {
+    GPU_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn set_gpu_off() {
+    GPU_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 用户点名「不要碰显卡」：纯软解。设置页的「解码方式」落到这里。
+static CPU_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 起播时是否允许试硬解。
+/// 三层开关依次是：设置页选纯软解 → 环境变量 `RS_PLAYER=cpu/ffmpeg` → 本场已判定不可用。
+#[cfg(windows)]
+fn want_gpu() -> bool {
+    !CPU_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+        && !gpu_off()
+        && std::env::var("RS_PLAYER")
+            .map(|v| v != "cpu")
+            .unwrap_or(true)
+}
+
+/// 把设置页里的播放器选项同步到运行时开关。改完要下次起播才生效。
+pub(crate) fn apply_prefs(decode: &str, gpu: &str, low_latency: bool) {
+    CPU_ONLY.store(decode == "cpu", std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    let vendor = match gpu {
+        "nvidia" => 0x10DE,
+        "amd" => 0x1002,
+        "intel" => 0x8086,
+        _ => 0,
+    };
+    #[cfg(windows)]
+    crate::gpu_view::set_preferred_vendor(vendor);
+    #[cfg(windows)]
+    crate::media::set_low_latency(low_latency);
+    let _ = (gpu, low_latency);
+}
+
 pub struct Player {
     pub title: String,
     pub state: State,
@@ -465,7 +520,13 @@ pub struct Player {
     idx: usize,
     proc: Option<Child>,
     /// 纯 Rust 解码播放任务；走这条时 `proc` 为 None
-    rust: Option<crate::media::Playback>,
+    rust: Option<crate::media::MediaPlayback>,
+    /// 硬解 + 零拷贝上屏任务；走这条时 `rust` 和 `proc` 都是 None
+    #[cfg(windows)]
+    gpu: Option<GpuPlay>,
+    /// 上屏器全程只建一份：interop 的打开/关闭都必须在 GL 线程，反复建容易出事
+    #[cfg(windows)]
+    gview: Option<Arc<crate::gpu_view::GpuPresenter>>,
     rx: Receiver<Vec<u8>>,
     tx: SyncSender<Vec<u8>>,
     tex: Option<egui::TextureHandle>,
@@ -522,6 +583,7 @@ pub struct Player {
     pub show_dm_list: bool,
 }
 
+#[allow(dead_code)] // start/ui 是给 e2e 示例直接驱动的入口
 impl Player {
     pub fn start(
         ffmpeg: PathBuf,
@@ -557,6 +619,10 @@ impl Player {
             idx: 0,
             proc: None,
             rust: None,
+            #[cfg(windows)]
+            gpu: None,
+            #[cfg(windows)]
+            gview: None,
             rx,
             tx,
             tex: None,
@@ -608,6 +674,19 @@ impl Player {
     }
 
     fn kill_proc(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(g) = self.gview.as_ref() {
+                // 先把 GL 那边的注册拆掉再让解码器死，否则纹理会带着注册一起释放
+                g.reset();
+            }
+            if let Some(mut g) = self.gpu.take() {
+                // 先丢掉接收端：解码线程可能正卡在「队列满的 send」上，
+                // 直接 join 会等成死锁
+                drop(g.rx);
+                g.pb.stop();
+            }
+        }
         if let Some(mut r) = self.rust.take() {
             r.stop();
         }
@@ -648,13 +727,14 @@ impl Player {
                 if Self::matches(&name, &self.ids) {
                     Self::walk(&path, 0, &mut found);
                 }
-            } else if Self::is_rec(&path) && Self::matches(&name, &self.ids) {
-                if let Ok(t) = meta.modified() {
-                    found.push((t, path));
-                }
+            } else if Self::is_rec(&path)
+                && Self::matches(&name, &self.ids)
+                && let Ok(t) = meta.modified()
+            {
+                found.push((t, path));
             }
         }
-        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found.sort_by_key(|a| a.0);
         found.into_iter().map(|(_, p)| p).collect()
     }
 
@@ -680,10 +760,10 @@ impl Player {
             let Ok(m) = e.metadata() else { continue };
             if m.is_dir() {
                 Self::walk(&p, depth + 1, out);
-            } else if Self::is_rec(&p) {
-                if let Ok(t) = m.modified() {
-                    out.push((t, p));
-                }
+            } else if Self::is_rec(&p)
+                && let Ok(t) = m.modified()
+            {
+                out.push((t, p));
             }
         }
     }
@@ -732,7 +812,50 @@ impl Player {
                     off = f64::INFINITY;
                 }
             }
-            match crate::media::Playback::start(
+            // 先试硬解 + 零拷贝上屏。解码在显卡上、画面不进内存，1080p60 才有余量
+            #[cfg(windows)]
+            if !cfg!(test)
+                && want_gpu()
+                && let Some(dev) = crate::gpu_view::auto_device()
+            {
+                let (gtx, grx) = sync_channel::<crate::media::MediaGpuFrame>(2);
+                match crate::media::MediaGpuPlayback::start(file.clone(), off, dev.clone(), gtx) {
+                    Ok(pb) => {
+                        if self.gview.is_none() {
+                            self.gview = Some(Arc::new(crate::gpu_view::GpuPresenter::new(dev)));
+                        }
+                        self.frame_w = pb.width;
+                        self.frame_h = pb.height;
+                        self.fps = pb.fps;
+                        self.dur = pb.duration;
+                        self.dur_ref_size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                        self.bytes_per_sec = if pb.duration > 0.5 {
+                            self.dur_ref_size as f64 / pb.duration
+                        } else {
+                            0.0
+                        };
+                        self.played = if off.is_finite() {
+                            pb.start.min(pb.duration)
+                        } else {
+                            pb.duration
+                        };
+                        let audio_at = pb.start;
+                        self.gpu = Some(GpuPlay { pb, rx: grx });
+                        self.tex = None;
+                        self.state = State::Playing;
+                        self.error = None;
+                        if let Some(a) = &mut self.audio {
+                            a.set_volume(self.volume);
+                            a.play(&file, audio_at);
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("硬解没起来，退回纯 Rust：{e}"));
+                    }
+                }
+            }
+            match crate::media::MediaPlayback::start(
                 file.clone(),
                 off,
                 self.quality.target_height(),
@@ -749,8 +872,10 @@ impl Player {
                     } else {
                         0.0
                     };
+                    // 进度条回填用真实出画时间：拖到 25 秒就是从 25 秒开始出画，
+                    // 不是从它前面那个关键帧（AV1 的 GOP 有 4 秒，差得看得见）
                     self.played = if off.is_finite() {
-                        off.min(pb.duration)
+                        pb.start.min(pb.duration)
                     } else {
                         pb.duration
                     };
@@ -955,6 +1080,25 @@ impl Player {
 
     /// 收帧：只留最新一帧，积压的直接丢掉。返回这一轮有没有新帧。
     fn pump(&mut self) -> bool {
+        // 硬解路径：帧是显存里的纹理，直接递给上屏器，不经过 self.pending
+        #[cfg(windows)]
+        if let Some(g) = self.gpu.as_ref() {
+            let mut latest = None;
+            while let Ok(f) = g.rx.try_recv() {
+                latest = Some(f);
+            }
+            return match latest {
+                Some(f) => {
+                    self.frames += 1;
+                    self.played += 1.0 / self.fps;
+                    if let Some(v) = self.gview.as_ref() {
+                        v.push(f);
+                    }
+                    true
+                }
+                None => false,
+            };
+        }
         let mut latest = None;
         while let Ok(f) = self.rx.try_recv() {
             latest = Some(f);
@@ -974,10 +1118,19 @@ impl Player {
     /// 跟界面无关，单测可以直接调。
     fn poll_state(&mut self) {
         let rust_done = self.rust.as_ref().map(|r| r.finished()).unwrap_or(false);
-        let exited =
-            rust_done || matches!(self.proc.as_mut().map(|c| c.try_wait()), Some(Ok(Some(_))));
+        #[cfg(windows)]
+        let gpu_done = self.gpu.as_ref().map(|g| g.pb.finished()).unwrap_or(false);
+        #[cfg(not(windows))]
+        let gpu_done = false;
+        let exited = rust_done
+            || gpu_done
+            || matches!(self.proc.as_mut().map(|c| c.try_wait()), Some(Ok(Some(_))));
         if exited {
             self.rust = None;
+            #[cfg(windows)]
+            {
+                self.gpu = None;
+            }
             self.proc = None;
             self.on_eof();
         }
@@ -1058,10 +1211,10 @@ impl Player {
             // 刚刚停止写入：用 ffprobe 的真实总长校准一次，之后不再动
             self.dur_live = false;
             if !self.dur_calibrated {
-                if let Some(d) = probe_duration(&self.ffmpeg, &f) {
-                    if d > 0.0 {
-                        self.dur = d;
-                    }
+                if let Some(d) = probe_duration(&self.ffmpeg, &f)
+                    && d > 0.0
+                {
+                    self.dur = d;
                 }
                 self.dur_calibrated = true;
             }
@@ -1098,6 +1251,23 @@ impl Player {
 
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.pump();
+        // 后台建解码器失败（没装对应的解码器扩展）→ 退回纯软解
+        #[cfg(windows)]
+        if let Some(e) = self.gpu.as_ref().and_then(|g| g.pb.take_error()) {
+            self.gpu = None;
+            self.error = Some(format!("硬解没起来，已退回纯 Rust：{e}"));
+            let at = self.played.max(0.0);
+            self.spawn(at);
+        }
+        // 上屏链路自己报错（没扩展 / 注册失败）→ 整场退回纯软解，别让用户对着黑屏
+        #[cfg(windows)]
+        if self.gview.as_ref().map(|v| v.失败了吗()).unwrap_or(false) {
+            set_gpu_off();
+            self.gpu = None;
+            self.error = Some("这台机器上不了零拷贝上屏，已退回纯 Rust 解码".into());
+            let at = self.played.max(0.0);
+            self.spawn(at);
+        }
         self.tick_duration();
         // 弹幕跟着当前这一片走：换片自动重读，内容按 500ms 增量拉
         if let Some(f) = self.files.get(self.idx).cloned() {
@@ -1273,6 +1443,9 @@ impl Player {
     fn draw(&mut self, ui: &mut egui::Ui, overlay_alpha: f32, act: &mut Acts) {
         let ctx = ui.ctx().clone();
         let tex_id = self.tex.as_ref().map(|t| t.id());
+        // 硬解路径：不需要 CPU 上传的纹理，改成在 GL 阶段插一段自己的绘制
+        #[cfg(windows)]
+        let gpu_view = self.gview.as_ref().map(Arc::clone);
         // 画面吃满整个窗口：控制条改成浮在画面底部的半透明层，不再挤压画面高度
         let full = ui.available_rect_before_wrap();
         let (rect, _) = ui.allocate_exact_size(full.size(), egui::Sense::hover());
@@ -1287,7 +1460,7 @@ impl Player {
             egui::pos2(rect.left(), rect.bottom() - (bar_h + 70.0)),
             rect.max,
         );
-        let hovered = ctx.pointer_hover_pos().map_or(false, |p| hot.contains(p));
+        let hovered = ctx.pointer_hover_pos().is_some_and(|p| hot.contains(p));
         let hold_id = egui::Id::new("rs_player_bar_hold");
         let now = ctx.input(|i| i.time);
         if hovered {
@@ -1304,32 +1477,51 @@ impl Player {
         {
             let painter = ui.painter();
             painter.rect_filled(rect, 4.0, egui::Color32::from_gray(18));
-            if let Some(id) = tex_id {
-                let (dw, dh) = if self.keep_aspect {
-                    fit(
-                        rect.width(),
-                        rect.height(),
-                        self.frame_w.max(1) as f32,
-                        self.frame_h.max(1) as f32,
-                    )
-                } else {
-                    (rect.width(), rect.height())
-                };
-                let draw = egui::Rect::from_center_size(rect.center(), egui::vec2(dw, dh));
-                painter.image(
-                    id,
-                    draw,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
+            let (dw, dh) = if self.keep_aspect {
+                fit(
+                    rect.width(),
+                    rect.height(),
+                    self.frame_w.max(1) as f32,
+                    self.frame_h.max(1) as f32,
+                )
             } else {
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "等待画面…",
-                    egui::FontId::proportional(14.0),
-                    egui::Color32::GRAY,
-                );
+                (rect.width(), rect.height())
+            };
+            let draw = egui::Rect::from_center_size(rect.center(), egui::vec2(dw, dh));
+            #[cfg(windows)]
+            let mut drawn = false;
+            #[cfg(not(windows))]
+            let drawn = false;
+            #[cfg(windows)]
+            if let Some(view) = gpu_view
+                && self.gpu.is_some()
+            {
+                let gv = Arc::clone(&view);
+                painter.add(egui::PaintCallback {
+                    rect: draw,
+                    callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                        gv.paint(info, painter)
+                    })),
+                });
+                drawn = true;
+            }
+            if !drawn {
+                if let Some(id) = tex_id {
+                    painter.image(
+                        id,
+                        draw,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "等待画面…",
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::GRAY,
+                    );
+                }
             }
             // 弹幕压在画面上：只画播放进度对得上的那一批
             if self.show_danmaku {
@@ -1432,14 +1624,14 @@ impl Player {
                     );
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     let mut shown = self.played.clamp(0.0, dur);
-                    if let Some(p) = resp.interact_pointer_pos() {
-                        if resp.dragged() || resp.clicked() {
-                            let f = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0)
-                                as f64;
-                            shown = f * dur;
-                            if resp.drag_stopped() || resp.clicked() {
-                                act.seek_to = Some(shown);
-                            }
+                    if let Some(p) = resp.interact_pointer_pos()
+                        && (resp.dragged() || resp.clicked())
+                    {
+                        let f =
+                            ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+                        shown = f * dur;
+                        if resp.drag_stopped() || resp.clicked() {
+                            act.seek_to = Some(shown);
                         }
                     }
                     let track =
@@ -1930,6 +2122,10 @@ mod tests {
             idx: 0,
             proc: None,
             rust: None,
+            #[cfg(windows)]
+            gpu: None,
+            #[cfg(windows)]
+            gview: None,
             rx,
             tx,
             tex: None,
@@ -2049,6 +2245,7 @@ mod tests {
     }
 
     /// 读不到帧率就按 30 算：帧数阈值用它按「素材时长 × 帧率」推导，不再写死 240 这种数
+    #[allow(dead_code)] // 帧率探测留给按素材算阈值的地方，当前测试没用到
     fn probe_fps(ff: &Path, p: &Path) -> f64 {
         let out = Command::new(ffprobe_bin(ff))
             .args([
@@ -2868,10 +3065,10 @@ mod tests {
                 last = now;
                 frames += 1;
                 let (fw, fh) = (p.frame_w, p.frame_h);
-                if let Some(buf) = p.pending.take() {
-                    if buf.len() != fw * fh * 4 {
-                        bad_len += 1;
-                    }
+                if let Some(buf) = p.pending.take()
+                    && buf.len() != fw * fh * 4
+                {
+                    bad_len += 1;
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(5));
@@ -3106,6 +3303,10 @@ mod tests {
             idx: 0,
             proc: None,
             rust: None,
+            #[cfg(windows)]
+            gpu: None,
+            #[cfg(windows)]
+            gview: None,
             rx,
             tx,
             tex: None,

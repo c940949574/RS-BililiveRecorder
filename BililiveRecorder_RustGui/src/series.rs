@@ -26,6 +26,7 @@ pub struct Series {
     capacity: usize,
 }
 
+#[allow(dead_code)] // 曲线数据的取点/统计方法，UI 现在只用 push 与 slice
 impl Series {
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -87,6 +88,7 @@ impl Series {
         self.data[i].disk_mbps = prev + (next - prev) * w;
     }
 
+    #[allow(dead_code)] // len/is_empty 等容器方法暂时没被 UI 调
     pub fn len(&self) -> usize {
         self.data.len()
     }
@@ -99,7 +101,7 @@ impl Series {
         self.data.back().map(|s| s.time)
     }
 
-    pub fn points(&self) -> egui_plot::PlotPoints {
+    pub fn points(&self) -> egui_plot::PlotPoints<'_> {
         egui_plot::PlotPoints::from(
             self.data
                 .iter()
@@ -120,7 +122,7 @@ impl Series {
         pts
     }
 
-    pub fn disk_points(&self) -> egui_plot::PlotPoints {
+    pub fn disk_points(&self) -> egui_plot::PlotPoints<'_> {
         egui_plot::PlotPoints::from(
             self.data
                 .iter()
@@ -129,7 +131,7 @@ impl Series {
         )
     }
 
-    pub fn ma(&self, window: usize) -> egui_plot::PlotPoints {
+    pub fn ma(&self, window: usize) -> egui_plot::PlotPoints<'_> {
         let mut pts = Vec::with_capacity(self.data.len());
         let v: Vec<&Sample> = self.data.iter().collect();
         for i in 0..v.len() {

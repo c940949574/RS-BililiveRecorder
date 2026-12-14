@@ -115,6 +115,7 @@ pub fn theme_dark_for(mode: &str) -> bool {
     }
 }
 
+#[allow(dead_code)] // 目前只有单测在核对它
 pub fn next_theme_mode(dark: bool) -> &'static str {
     if dark { "light" } else { "dark" }
 }
@@ -134,16 +135,16 @@ pub fn apply_style(ctx: &egui::Context, th: &Theme) {
     v.extreme_bg_color = th.input;
     v.faint_bg_color = th.card;
     v.override_text_color = Some(th.text);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.5, th.line);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, th.text);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.5_f32, th.line);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, th.text);
     v.widgets.inactive.bg_fill = th.card;
     v.widgets.inactive.weak_bg_fill = th.card;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, th.line);
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, th.text);
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, th.line);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, th.text);
     v.widgets.hovered.bg_fill = th.hover;
     v.widgets.hovered.weak_bg_fill = th.hover;
     v.widgets.hovered.bg_stroke = egui::Stroke::new(
-        0.5,
+        0.5_f32,
         if th.dark {
             egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60)
         } else {
@@ -151,12 +152,12 @@ pub fn apply_style(ctx: &egui::Context, th: &Theme) {
         },
     );
     // strong()/weak() 文本不走 override_text_color，分别取 active/inactive 的字色
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, th.text);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, th.text);
     v.widgets.active.bg_fill = th.hover;
     v.widgets.active.weak_bg_fill = th.hover;
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, th.text);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, th.text);
     v.selection.bg_fill = th.area;
-    v.selection.stroke = egui::Stroke::new(1.0, th.up);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, th.up);
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 4.0);
     // 统一控件高度，避免同一行里按钮 / 输入框 / 下拉框高低不齐

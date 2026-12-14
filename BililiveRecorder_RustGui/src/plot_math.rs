@@ -2,6 +2,7 @@
 
 /// 末端趋势外推：按最后两点的斜率把序列延到 x1，补掉 60fps 滑动与 1s 采样之间的空隙。
 /// 直接横着延会拖出一条明显的水平红线，按斜率接才像曲线自己走到边上。
+#[allow(dead_code)] // 曲线现在改用平滑收尾，外推留着备用
 pub fn extrapolate(seq: &mut Vec<(f64, f64)>, x1: f64) {
     let Some(&(lt, lv)) = seq.last() else {
         return;

@@ -29,6 +29,12 @@ pub(crate) struct Config {
     pub(crate) player_overlay_alpha: f32,
     /// 弹幕默认不透明度（0.15–1.0）。默认 0.50：半透明既能看清又不糊画面
     pub(crate) player_dm_alpha: f32,
+    /// 解码方式：auto 硬解优先、失败退回软解 / cpu 纯软解（不碰显卡）
+    pub(crate) player_decode: String,
+    /// 首选显卡：auto 跟随显示器 / nvidia / amd / intel
+    pub(crate) player_gpu: String,
+    /// 硬解低延迟（MF_LOW_LATENCY）。关掉会攒满一个 GOP 才吐帧，只用于排错对比
+    pub(crate) player_low_latency: bool,
     /// 录制文件保存目录；空 = 程序同目录下的「录播文件」
     pub(crate) work_dir: String,
     /// 点关闭按钮时只最小化，录制核心继续跑（从任务栏点回来即可）
@@ -54,6 +60,9 @@ impl Default for Config {
             player_geometry: None,
             player_overlay_alpha: 0.70,
             player_dm_alpha: 0.50,
+            player_decode: "auto".into(),
+            player_gpu: "auto".into(),
+            player_low_latency: true,
             work_dir: String::new(),
             minimize_on_close: false,
             theme_mode: "system".into(),
@@ -71,6 +80,7 @@ pub(crate) struct FieldState {
     pub(crate) value: Value,
 }
 
+#[derive(Default)]
 pub(crate) struct SettingsState {
     pub(crate) loaded: bool,
     pub(crate) error: Option<String>,
@@ -81,22 +91,9 @@ pub(crate) struct SettingsState {
     pub(crate) note: Option<String>,
 }
 
-impl Default for SettingsState {
-    fn default() -> Self {
-        Self {
-            loaded: false,
-            error: None,
-            fields: std::collections::HashMap::new(),
-            defaults: std::collections::HashMap::new(),
-            template_check: None,
-            template_check_error: None,
-            note: None,
-        }
-    }
-}
-
 /// 单个房间的设置弹窗
 pub(crate) struct RoomDialog {
+    #[allow(dead_code)] // 弹窗的身份键，现在只靠 room_id 对上，留着防重
     pub(crate) key: String,
     pub(crate) room_id: i64,
     pub(crate) name: String,

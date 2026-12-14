@@ -56,10 +56,10 @@ impl App {
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
                 Self::collect_recordings(&path, depth + 1, out);
-            } else if Self::is_record_file(&path) {
-                if let Ok(mtime) = meta.modified() {
-                    out.push((mtime, meta.len(), path));
-                }
+            } else if Self::is_record_file(&path)
+                && let Ok(mtime) = meta.modified()
+            {
+                out.push((mtime, meta.len(), path));
             }
         }
     }

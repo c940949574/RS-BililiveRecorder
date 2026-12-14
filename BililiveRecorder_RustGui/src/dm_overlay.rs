@@ -50,6 +50,7 @@ impl DmTrack {
         }
     }
 
+    #[allow(dead_code)] // 只在测试里数条数
     pub fn len(&self) -> usize {
         self.items.len()
     }

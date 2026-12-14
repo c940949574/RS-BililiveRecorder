@@ -204,10 +204,10 @@ impl App {
         }
         if logs {
             self.show_logs = !self.show_logs;
-            if self.show_logs {
-                if let Ok(l) = self.client.fetch_logs() {
-                    self.logs = l;
-                }
+            if self.show_logs
+                && let Ok(l) = self.client.fetch_logs()
+            {
+                self.logs = l;
             }
         }
     }

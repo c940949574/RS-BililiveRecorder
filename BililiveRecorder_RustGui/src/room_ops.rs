@@ -45,10 +45,10 @@ impl App {
         if s.is_empty() {
             return Err("请输入房间号或直播间链接".into());
         }
-        if let Ok(v) = s.parse::<i64>() {
-            if v > 0 {
-                return Ok(v);
-            }
+        if let Ok(v) = s.parse::<i64>()
+            && v > 0
+        {
+            return Ok(v);
         }
         let lower = s.to_ascii_lowercase();
         if lower.contains("space.bilibili.com") {
@@ -60,20 +60,20 @@ impl App {
                 // 先看路径段：/12345、/blanc/12345、/h5/12345（h5 这种带数字的前缀不能直接取）
                 let path = rest.split(['?', '#']).next().unwrap_or(rest);
                 for seg in path.split('/') {
-                    if !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()) {
-                        if let Ok(v) = seg.parse::<i64>() {
-                            if v > 0 {
-                                return Ok(v);
-                            }
-                        }
+                    if !seg.is_empty()
+                        && seg.chars().all(|c| c.is_ascii_digit())
+                        && let Ok(v) = seg.parse::<i64>()
+                        && v > 0
+                    {
+                        return Ok(v);
                     }
                 }
                 // 再看 ?room_id=12345 这类参数
                 let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(v) = digits.parse::<i64>() {
-                    if v > 0 {
-                        return Ok(v);
-                    }
+                if let Ok(v) = digits.parse::<i64>()
+                    && v > 0
+                {
+                    return Ok(v);
                 }
             }
         }
@@ -414,10 +414,10 @@ impl App {
                 }
             }
         }
-        if self.show_logs {
-            if let Ok(logs) = self.client.fetch_logs() {
-                self.logs = logs;
-            }
+        if self.show_logs
+            && let Ok(logs) = self.client.fetch_logs()
+        {
+            self.logs = logs;
         }
     }
 
@@ -455,10 +455,10 @@ impl App {
     /// 只是改了状态，要不要重启解码是另一回事，命令行已经按原尺寸发出去了。
     pub(crate) fn play_current_q(&mut self, room: &Room, quality: Option<player::Quality>) {
         // 每次点播放前刷新一次真实工作目录（本地缓存失效也无妨，localhost 调用很快）
-        if let Ok(wd) = self.client.get_workdir() {
-            if !wd.trim().is_empty() {
-                self.api_workdir = Some(wd);
-            }
+        if let Ok(wd) = self.client.get_workdir()
+            && !wd.trim().is_empty()
+        {
+            self.api_workdir = Some(wd);
         }
         let Some(ffmpeg) = player::find_ffmpeg(&self.exe_dir, &self.cfg.player_path) else {
             self.status =

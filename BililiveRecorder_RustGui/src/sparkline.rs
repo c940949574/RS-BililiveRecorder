@@ -31,7 +31,7 @@ impl App {
             return;
         }
 
-        let grid = egui::Stroke::new(0.5, th.line.gamma_multiply(0.8));
+        let grid = egui::Stroke::new(0.5_f32, th.line.gamma_multiply(0.8));
         let font = egui::FontId::proportional(8.5);
 
         // 横向网格 + Y 刻度
@@ -92,19 +92,17 @@ impl App {
         let all: Vec<(f64, f64)> = s.samples().map(|x| (x.time, x.mbps)).collect();
 
         // 左边界外多留两秒：曲线从窗口左侧自然滑入，而不是到点就整段断掉
-        let mut pts: Vec<(f64, f64)> = all
+        let pts: Vec<(f64, f64)> = all
             .iter()
             .copied()
             .filter(|p| p.0 >= x0 - 2.0 && p.1.is_finite())
             .collect();
         // 面积单独一份：右端只水平补到边界（不按斜率抬升），否则会沿边缘拖出一条竖直窄条
         let mut fill_pts = pts.clone();
-        if recording {
-            if let Some(&(lt, lv)) = pts.last() {
-                let gap = x1 - lt;
-                if gap > 0.02 && gap < 3.0 {
-                    fill_pts.push((x1, lv));
-                }
+        if recording && let Some(&(lt, lv)) = pts.last() {
+            let gap = x1 - lt;
+            if gap > 0.02 && gap < 3.0 {
+                fill_pts.push((x1, lv));
             }
         }
 
@@ -138,7 +136,7 @@ impl App {
             }
             // 主线只画真实采样点，末端那一小截用淡出补到边界，不留一条假的红线
             let line: Vec<egui::Pos2> = chaikin(&pts, 2).iter().map(|&(t, v)| map(t, v)).collect();
-            painter.add(egui::Shape::line(line, egui::Stroke::new(1.8, th.up)));
+            painter.add(egui::Shape::line(line, egui::Stroke::new(1.8_f32, th.up)));
             fading_tail(&pts, x1, th.up, 1.8, &map, &painter);
 
             // 均线：用全量样本算滑动均值（前面补上窗口外的历史，左边才不会空一段），
@@ -164,7 +162,7 @@ impl App {
                 }
                 let line: Vec<egui::Pos2> =
                     chaikin(&out, 2).iter().map(|&(t, v)| map(t, v)).collect();
-                painter.add(egui::Shape::line(line, egui::Stroke::new(1.1, color)));
+                painter.add(egui::Shape::line(line, egui::Stroke::new(1.1_f32, color)));
                 fading_tail(&out, x1, color, 1.1, &map, &painter);
             }
         } else {
@@ -173,7 +171,7 @@ impl App {
                     egui::pos2(plot.left(), plot.bottom() - 0.5),
                     egui::pos2(plot.right(), plot.bottom() - 0.5),
                 ],
-                egui::Stroke::new(1.2, th.up.gamma_multiply(0.6)),
+                egui::Stroke::new(1.2_f32, th.up.gamma_multiply(0.6)),
             );
         }
     }

@@ -69,7 +69,10 @@ impl App {
         cfg.work_dir = self.work_dir_str.trim_matches('"').trim().to_string();
         let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
         std::fs::write(self.settings_file(), json)
-            .map_err(|e| format!("{}：{e}", self.settings_file().display()))
+            .map_err(|e| format!("{}：{e}", self.settings_file().display()))?;
+        // 存完立刻让播放器用上新选项；正在播的片子下次起播/拖动才换
+        crate::player::apply_prefs(&cfg.player_decode, &cfg.player_gpu, cfg.player_low_latency);
+        Ok(())
     }
 
     pub(crate) fn set_theme_mode(&mut self, mode: &str, ctx: &egui::Context) {

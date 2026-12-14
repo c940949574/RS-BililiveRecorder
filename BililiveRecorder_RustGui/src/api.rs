@@ -283,6 +283,7 @@ impl ApiClient {
             .collect())
     }
 
+    #[allow(dead_code)] // 健康检查留着给将来的连接自检用
     pub fn health(&self) -> bool {
         self.req(reqwest::Method::GET, "/api/version")
             .send()

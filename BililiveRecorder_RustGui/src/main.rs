@@ -5,6 +5,8 @@ mod config_edit;
 mod dialogs;
 mod dm_overlay;
 mod dm_panel;
+#[cfg(windows)]
+mod gpu_view;
 mod launcher;
 mod logs_panel;
 mod media;
@@ -44,10 +46,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{
-    Theme, apply_style, follows_system, install_chinese_font, next_theme_mode, read_system_dark,
-    theme_dark_for,
+    Theme, apply_style, follows_system, install_chinese_font, read_system_dark, theme_dark_for,
 };
-use util::{DEFAULT_PORT, civil_from_days, now_secs};
+use util::{DEFAULT_PORT, now_secs};
 use widgets::load_auto_icon;
 
 mod state;
@@ -130,6 +131,8 @@ impl App {
         // 旧版本可能存下过 ffplay 初始化阶段的迷你窗口（162×77 之类），
         // 这种尺寸会让播放窗口小到看不见，读到就丢掉。
         cfg.player_geometry = launcher::usable_geometry(cfg.player_geometry);
+        // 播放器选项（解码方式 / 首选显卡 / 低延迟）在起播前就位
+        crate::player::apply_prefs(&cfg.player_decode, &cfg.player_gpu, cfg.player_low_latency);
         let client = ApiClient::new(cfg.base_url.clone(), None, None);
         let exe_dir = std::env::current_exe()
             .ok()
@@ -352,8 +355,8 @@ impl App {
                     && born.elapsed() > Duration::from_millis(600);
                 let alive = match p_cb.lock() {
                     Ok(mut g) => {
-                        g.tick(&vctx);
-                        g.ui_viewport(&vctx, alpha)
+                        g.tick(vctx);
+                        g.ui_viewport(vctx, alpha)
                     }
                     Err(_) => false,
                 };
@@ -535,7 +538,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             install_chinese_font(&cc.egui_ctx);
-            let mut app = App::new();
+            let app = App::new();
             // 内置缩放只认 Shift+=（Key::Plus），Ctrl+= 按下去没反应；
             // 统一关掉，交给 shortcuts 模块处理并落盘
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -656,7 +659,7 @@ mod tests {
         let (avg, max, min) = s.stats();
         assert!((avg - 4.28).abs() < 0.01, "avg={avg}");
         assert!((min - 3.6).abs() < 0.001, "min={min}");
-        assert!(max <= 5.0 && max >= 4.8, "max={max}");
+        assert!((4.8..=5.0).contains(&max), "max={max}");
 
         // 有效样本不足：谷值应为 NaN，界面显示「—」
         let mut tiny = Series::new(180);
@@ -682,9 +685,9 @@ mod tests {
 
     #[test]
     fn civil_days_to_date() {
-        assert_eq!(super::civil_from_days(0), (1970, 1, 1));
+        assert_eq!(super::util::civil_from_days(0), (1970, 1, 1));
         // 2026-11-30 距 1970-01-01 的天数
-        assert_eq!(super::civil_from_days(20_787), (2026, 11, 30));
+        assert_eq!(super::util::civil_from_days(20_787), (2026, 11, 30));
     }
 
     #[test]
@@ -692,8 +695,8 @@ mod tests {
         // 手动选过深色/浅色后，不再由系统主题决定
         assert!(super::theme_dark_for("dark"));
         assert!(!super::theme_dark_for("light"));
-        assert_eq!(super::next_theme_mode(true), "light");
-        assert_eq!(super::next_theme_mode(false), "dark");
+        assert_eq!(super::theme::next_theme_mode(true), "light");
+        assert_eq!(super::theme::next_theme_mode(false), "dark");
         // 只有 system 才走每 5 秒检查系统主题的分支，手动选定后必须完全停掉
         assert!(super::follows_system("system"));
         assert!(super::follows_system(""));

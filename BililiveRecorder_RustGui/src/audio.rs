@@ -47,28 +47,13 @@ impl Audio {
         let cfg = supported.config();
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device
-                .build_output_stream(
-                    cfg.clone(),
-                    move |d: &mut [f32], _| fill(d, &q, &v),
-                    err_fn,
-                    None,
-                )
+                .build_output_stream(cfg, move |d: &mut [f32], _| fill(d, &q, &v), err_fn, None)
                 .ok(),
             cpal::SampleFormat::I16 => device
-                .build_output_stream(
-                    cfg.clone(),
-                    move |d: &mut [i16], _| fill(d, &q, &v),
-                    err_fn,
-                    None,
-                )
+                .build_output_stream(cfg, move |d: &mut [i16], _| fill(d, &q, &v), err_fn, None)
                 .ok(),
             cpal::SampleFormat::U16 => device
-                .build_output_stream(
-                    cfg.clone(),
-                    move |d: &mut [u16], _| fill(d, &q, &v),
-                    err_fn,
-                    None,
-                )
+                .build_output_stream(cfg, move |d: &mut [u16], _| fill(d, &q, &v), err_fn, None)
                 .ok(),
             other => {
                 eprintln!("音频设备采样格式不支持：{other:?}");
@@ -179,7 +164,7 @@ impl Audio {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let mut q = q.lock().unwrap();
-                            for c in buf[..n].chunks_exact(2) {
+                            for c in buf[..n].as_chunks::<2>().0 {
                                 q.push_back(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
                             }
                             while q.len() > cap {
@@ -214,6 +199,7 @@ impl Audio {
             .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
+    #[allow(dead_code)] // 读取侧暂时没人用，留着配合 set_volume
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Relaxed))
     }
@@ -274,7 +260,7 @@ impl symphonia::core::io::MediaSource for GrowSrc {
 /// 纯 Rust 解码线程：symphonia 解 AAC，边解边等新录进来的帧，
 /// 按已解出的帧数打节拍灌进环形缓冲。
 fn decode_loop_grow(
-    mut st: Box<dyn crate::media::AudioSrc>,
+    mut st: Box<dyn crate::media::MediaAudioSrc>,
     first: Vec<u8>,
     offset: f64,
     dev_rate: u32,
@@ -310,10 +296,10 @@ fn decode_loop_grow(
                 if st.poll(&mut add, offset).is_err() {
                     break;
                 }
-                if !add.is_empty() {
-                    if let Ok(mut d) = data.lock() {
-                        d.extend_from_slice(&add);
-                    }
+                if !add.is_empty()
+                    && let Ok(mut d) = data.lock()
+                {
+                    d.extend_from_slice(&add);
                 }
                 if st.idle() >= Duration::from_secs(10) {
                     break;
@@ -390,10 +376,10 @@ fn decode_loop_grow(
 
         // 节拍：按已经解出的帧数算时刻，超前就等
         let target = Duration::from_secs_f64(idx as f64 * frame_dur);
-        if let Some(rest) = target.checked_sub(t0.elapsed()) {
-            if rest > Duration::from_millis(3) {
-                std::thread::sleep(rest - Duration::from_millis(2));
-            }
+        if let Some(rest) = target.checked_sub(t0.elapsed())
+            && rest > Duration::from_millis(3)
+        {
+            std::thread::sleep(rest - Duration::from_millis(2));
         }
         if stop.load(Ordering::Relaxed) {
             break;
@@ -588,7 +574,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("rs_agrow_{}.flv", std::process::id()));
         std::fs::write(&tmp, &full[..cut]).unwrap();
 
-        let mut st = match crate::media::AudioStream::open(&tmp) {
+        let mut st = match crate::media::MediaAudioStream::open(&tmp) {
             Ok(s) => s,
             Err(e) => panic!("打开失败：{e}"),
         };

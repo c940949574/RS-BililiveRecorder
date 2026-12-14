@@ -3,7 +3,8 @@
 //! 素材取 `RS_MP4_CLIP`，默认 `D:\temp\rstest\av1_live.mp4`（真实 B 站 AV1 档录制，
 //! av1 1920x1080@30 + aac）。文件不在就跳过。
 
-#[path = "../src/media.rs"]
+#![allow(dead_code, unused_imports)] // 这些文件用 #[path] 把 src 整个编进来，未用到的分支不算问题
+#[path = "../src/media/mod.rs"]
 mod media;
 
 use std::path::PathBuf;
@@ -22,7 +23,7 @@ fn parses_fmp4_frames_counts_and_size() {
         eprintln!("没有 mp4 样片，跳过");
         return;
     };
-    let mut st = media::Mp4Stream::open(&path).expect("打不开 fMP4");
+    let mut st = media::MediaMp4Stream::open(&path).expect("打不开 fMP4");
     st.poll().expect("扫 box 失败");
     eprintln!(
         "帧数 {} / 编码 {:?} / fps {:.2} / 时长 {:.2}s / 音频 {:?}",
@@ -34,7 +35,7 @@ fn parses_fmp4_frames_counts_and_size() {
             .as_ref()
             .map(|a| (a.scale, a.asc.len(), a.samples.len()))
     );
-    assert_eq!(st.codec, Some(media::Codec::Av1), "编码判定错了");
+    assert_eq!(st.codec, Some(media::MediaCodec::Av1), "编码判定错了");
     assert!(st.frames.len() > 200, "帧太少：{}", st.frames.len());
     assert!(st.frames.iter().any(|f| f.key), "一个关键帧都没有");
     assert!(
@@ -66,7 +67,7 @@ fn plays_av1_fmp4_into_rgba() {
         return;
     };
     let (tx, rx) = sync_channel(8);
-    let mut pb = media::Playback::start(path, 0.0, Some(720), tx).expect("AV1 起播失败");
+    let mut pb = media::MediaPlayback::start(path, 0.0, Some(720), tx).expect("AV1 起播失败");
     eprintln!("起播 {}x{} @ {:.2}", pb.width, pb.height, pb.fps);
     assert_eq!(pb.width, 1280);
     assert_eq!(pb.height, 720);
@@ -99,7 +100,7 @@ fn mp4_audio_turns_into_decodable_adts() {
         eprintln!("没有 mp4 样片，跳过");
         return;
     };
-    let mut st = media::Mp4AudioStream::open(&path).expect("打开 mp4 音轨失败");
+    let mut st = media::MediaMp4AudioStream::open(&path).expect("打开 mp4 音轨失败");
     assert_eq!(st.other(), None, "应该认出是 AAC");
     assert!(st.saw_audio(), "没看到音轨");
     let mut adts = Vec::new();
@@ -157,6 +158,27 @@ fn mp4_audio_turns_into_decodable_adts() {
 }
 
 #[test]
+fn seek_lands_on_requested_time_not_keyframe() {
+    let Some(path) = clip() else {
+        eprintln!("没有 mp4 样片，跳过");
+        return;
+    };
+    // AV1 的 GOP 有好几秒，直接停在"目标前一个关键帧"会让拖到 10 秒变成 6 秒。
+    // 正确行为：从关键帧开始解码、把中间帧只解不显示，出画点必须就是 10 秒。
+    let (tx, rx) = sync_channel(8);
+    let mut pb = media::MediaPlayback::start(path, 10.0, Some(360), tx).expect("seek 起播失败");
+    assert!(
+        (pb.start - 10.0).abs() < 0.05,
+        "落点是 {} 秒，不是请求的 10 秒",
+        pb.start
+    );
+    // 并且真的能出画
+    let got = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+    pb.stop();
+    assert!(got, "seek 之后没有画面");
+}
+
+#[test]
 fn mp4_keeps_playing_while_file_grows() {
     let Some(path) = clip() else {
         eprintln!("没有 mp4 样片，跳过");
@@ -169,7 +191,7 @@ fn mp4_keeps_playing_while_file_grows() {
     std::fs::write(&tmp, &all[..cut]).unwrap();
 
     let (tx, rx) = sync_channel(32);
-    let mut pb = media::Playback::start(tmp.clone(), 0.0, Some(360), tx).expect("起播失败");
+    let mut pb = media::MediaPlayback::start(tmp.clone(), 0.0, Some(360), tx).expect("起播失败");
     let mut got = 0;
     let t = Instant::now();
     while got < 10 && t.elapsed() < Duration::from_secs(15) {

@@ -2,7 +2,8 @@
 //!
 //! 不按时间戳 sleep（那是播放器的事），这里只压 CPU 上限。
 
-#[path = "../src/media.rs"]
+#![allow(dead_code, unused_imports)] // 这些文件用 #[path] 把 src 整个编进来，未用到的分支不算问题
+#[path = "../src/media/mod.rs"]
 mod media;
 
 use std::time::Instant;
@@ -22,7 +23,7 @@ fn decode_plus_convert_keeps_up_with_60fps() {
         return;
     };
     let f = media::load(&path).expect("解析失败");
-    let mut dec = media::Decoder::new(f.codec).expect("建解码器失败");
+    let mut dec = media::MediaDecoder::new(f.codec).expect("建解码器失败");
     let (mut n, mut worst) = (0usize, 0f64);
     let (mut t_dec, mut t_cvt) = (0f64, 0f64);
     let mut full = vec![0u8; f.width * f.height * 4];

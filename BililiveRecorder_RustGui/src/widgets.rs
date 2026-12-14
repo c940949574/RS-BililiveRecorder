@@ -48,7 +48,7 @@ pub fn card_icon_btn(
         rect,
         egui::CornerRadius::same(6),
         fill,
-        egui::Stroke::new(1.0, bd),
+        egui::Stroke::new(1.0_f32, bd),
         egui::StrokeKind::Inside,
     );
     if let Some(tex) = icon {
@@ -82,7 +82,7 @@ pub fn card_rec_btn(ui: &mut egui::Ui, recording: bool, th: &Theme) -> egui::Res
         rect,
         egui::CornerRadius::same(6),
         egui::Color32::TRANSPARENT,
-        egui::Stroke::new(1.0, th.line),
+        egui::Stroke::new(1.0_f32, th.line),
         egui::StrokeKind::Inside,
     );
     let c = rect.center();
@@ -102,6 +102,7 @@ pub fn card_rec_btn(ui: &mut egui::Ui, recording: bool, th: &Theme) -> egui::Res
 }
 
 /// 图例：一段彩色短线 + 灰色文字
+#[allow(dead_code)] // 留作图例组件，当前曲线没挂图
 pub fn card_legend(ui: &mut egui::Ui, label: &str, color: egui::Color32, th: &Theme) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 10.0), egui::Sense::hover());
     let cy = rect.center().y;
@@ -111,7 +112,7 @@ pub fn card_legend(ui: &mut egui::Ui, label: &str, color: egui::Color32, th: &Th
             egui::pos2(rect.left(), cy),
             egui::pos2(rect.left() + 9.0, cy),
         ],
-        egui::Stroke::new(2.0, color),
+        egui::Stroke::new(2.0_f32, color),
     );
     p.text(
         egui::pos2(rect.left() + 12.0, cy),
@@ -137,7 +138,7 @@ pub fn card_ghost_btn(
         rect,
         egui::CornerRadius::same(5),
         egui::Color32::TRANSPARENT,
-        egui::Stroke::new(1.0, th.line),
+        egui::Stroke::new(1.0_f32, th.line),
         egui::StrokeKind::Inside,
     );
     p.text(

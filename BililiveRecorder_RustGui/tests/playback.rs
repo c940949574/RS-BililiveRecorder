@@ -3,7 +3,8 @@
 //! 素材路径取 `RS_TEST_CLIP`，默认 `D:\temp\rstest\avc.flv`；文件不在就跳过，
 //! 免得在没有样片的机器上红。
 
-#[path = "../src/media.rs"]
+#![allow(dead_code, unused_imports)] // 这些文件用 #[path] 把 src 整个编进来，未用到的分支不算问题
+#[path = "../src/media/mod.rs"]
 mod media;
 
 use std::collections::HashSet;
@@ -23,7 +24,7 @@ fn plays_real_recording_and_yields_rgba() {
         return;
     };
     let (tx, rx) = sync_channel(8);
-    let mut pb = media::Playback::start(path, 0.0, None, tx).expect("起播失败");
+    let mut pb = media::MediaPlayback::start(path, 0.0, None, tx).expect("起播失败");
     assert!(pb.width > 0 && pb.height > 0, "宽高没解出来");
     assert!(pb.fps > 10.0 && pb.fps < 200.0, "帧率不合理：{}", pb.fps);
 
@@ -46,7 +47,9 @@ fn plays_real_recording_and_yields_rgba() {
     // 画面不能是纯色：真画面几千个不同颜色，解错了往往是一片灰
     let f = first.unwrap();
     let distinct: HashSet<(u8, u8, u8)> = f
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .take(200_000)
         .map(|p| (p[0], p[1], p[2]))
         .collect();
@@ -55,7 +58,10 @@ fn plays_real_recording_and_yields_rgba() {
         "画面疑似纯色，只有 {} 种颜色",
         distinct.len()
     );
-    assert!(f.chunks_exact(4).all(|p| p[3] == 255), "alpha 必须是 255");
+    assert!(
+        f.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+        "alpha 必须是 255"
+    );
 }
 
 /// AV1 目前手上的真实样片只有 IVF，没有 B 站的 AV1-FLV，所以这里验解码环节。
@@ -69,7 +75,7 @@ fn av1_decoder_works_on_ivf() {
     }
     let buf = std::fs::read(path).unwrap();
     assert!(buf.len() > 1024 && &buf[..4] == b"DKIF");
-    let mut dec = media::Decoder::new(media::Codec::Av1).expect("建 AV1 解码器失败");
+    let mut dec = media::MediaDecoder::new(media::MediaCodec::Av1).expect("建 AV1 解码器失败");
     let mut pos = 32usize;
     let (mut frames, mut w, mut h) = (0usize, 0usize, 0usize);
     while pos + 12 <= buf.len() && frames < 60 {
@@ -100,7 +106,7 @@ fn start_with_720_outputs_720() {
         return;
     };
     let (tx, rx) = sync_channel(4);
-    let mut pb = media::Playback::start(path, 0.0, Some(720), tx).expect("起播失败");
+    let mut pb = media::MediaPlayback::start(path, 0.0, Some(720), tx).expect("起播失败");
     assert_eq!((pb.width, pb.height), (1280, 720), "720 档没缩对");
     let buf = rx
         .recv_timeout(Duration::from_secs(10))
@@ -138,7 +144,7 @@ fn stream_polls_only_complete_tags() {
     let tmp = std::env::temp_dir().join(format!("rs_part_{}.flv", std::process::id()));
     std::fs::write(&tmp, &full[..cut]).unwrap();
 
-    let mut st = media::FlvStream::open(&tmp).expect("打开失败");
+    let mut st = media::MediaFlvStream::open(&tmp).expect("打开失败");
     st.poll().expect("首轮解析失败");
     let partial = st.frames.len();
     assert!(partial > 10, "截断的一半里应该有帧，实际 {partial}");
@@ -179,7 +185,7 @@ fn keeps_playing_while_file_grows() {
     std::fs::write(&tmp, &full[..cut]).unwrap();
 
     let (tx, rx) = sync_channel(8);
-    let mut pb = media::Playback::start(tmp.clone(), 0.0, Some(360), tx).expect("起播失败");
+    let mut pb = media::MediaPlayback::start(tmp.clone(), 0.0, Some(360), tx).expect("起播失败");
     let mut got = 0usize;
     let t1 = Instant::now();
     while got < 20 && t1.elapsed() < Duration::from_secs(10) {
@@ -220,7 +226,7 @@ fn accepts_1080p60() {
         return;
     }
     let (tx, rx) = sync_channel(8);
-    let mut pb = match media::Playback::start(p.to_path_buf(), 0.0, Some(720), tx) {
+    let mut pb = match media::MediaPlayback::start(p.to_path_buf(), 0.0, Some(720), tx) {
         Ok(pb) => pb,
         Err(e) => panic!("1080p60 应该接住，实际拒绝：{e}"),
     };

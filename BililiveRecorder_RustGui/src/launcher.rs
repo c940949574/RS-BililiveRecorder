@@ -134,10 +134,10 @@ impl Launcher {
         log_file: &Path,
     ) -> Result<u16, String> {
         // 崩溃/被杀的旧进程先收尸，否则下面的 child.is_some() 会把重试永远挡在「启动中」
-        if let Some(c) = self.child.as_mut() {
-            if c.try_wait().ok().flatten().is_some() {
-                self.child = None;
-            }
+        if let Some(c) = self.child.as_mut()
+            && c.try_wait().ok().flatten().is_some()
+        {
+            self.child = None;
         }
         if self.child.is_some() {
             self.set_state(CoreState::Starting);
@@ -412,10 +412,10 @@ pub fn find_cli(exe_dir: &Path) -> Option<PathBuf> {
     if let Some(p) = search_in(&exe_dir.join("cli"), exe_name, 3) {
         return Some(p);
     }
-    if let Some(parent) = exe_dir.parent() {
-        if let Some(p) = search_in(&parent.join("cli"), exe_name, 2) {
-            return Some(p);
-        }
+    if let Some(parent) = exe_dir.parent()
+        && let Some(p) = search_in(&parent.join("cli"), exe_name, 2)
+    {
+        return Some(p);
     }
     None
 }
@@ -635,7 +635,7 @@ pub fn watch_player_geometry(pid: u32, settings_path: PathBuf) {
     use std::sync::mpsc;
     let (tx, rx) = mpsc::channel::<Option<[i32; 4]>>();
     // 采样线程：500ms 一次，窗口消失后把最后一次矩形交给保存线程
-    std::thread::spawn(move || unsafe {
+    std::thread::spawn(move || {
         let mut last: Option<[i32; 4]> = None;
         let mut seen = false;
         // 上限 8 小时，防播放器永不退出时线程常驻
@@ -657,14 +657,14 @@ pub fn watch_player_geometry(pid: u32, settings_path: PathBuf) {
     });
     // 保存线程：读设置 JSON → 更新 playerGeometry → 写回
     std::thread::spawn(move || {
-        if let Ok(Some(rect)) = rx.recv() {
-            if let Some(mut v) = read_settings_value(&settings_path) {
-                v["playerGeometry"] = serde_json::json!(rect);
-                let _ = std::fs::write(
-                    &settings_path,
-                    serde_json::to_string_pretty(&v).unwrap_or_default(),
-                );
-            }
+        if let Ok(Some(rect)) = rx.recv()
+            && let Some(mut v) = read_settings_value(&settings_path)
+        {
+            v["playerGeometry"] = serde_json::json!(rect);
+            let _ = std::fs::write(
+                &settings_path,
+                serde_json::to_string_pretty(&v).unwrap_or_default(),
+            );
         }
     });
 }
@@ -683,21 +683,23 @@ fn find_player_window(pid: u32) -> Option<[i32; 4]> {
         rect: Option<[i32; 4]>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
-        let ctx = &mut *(lparam as *mut Ctx);
-        let mut wpid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut wpid);
-        // 只要可见、非最小化、尺寸像个正常播放窗口的；ffplay 初始化阶段的
-        // 162×77 小窗必须排除，否则会被当成用户的窗口大小记下来。
-        if wpid == ctx.pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r) != 0 {
-                let (w, h) = (r.right - r.left, r.bottom - r.top);
-                if w >= 320 && h >= 240 && w <= 8000 && h <= 8000 {
-                    ctx.rect = Some([r.left, r.top, w, h]);
+        unsafe {
+            let ctx = &mut *(lparam as *mut Ctx);
+            let mut wpid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut wpid);
+            // 只要可见、非最小化、尺寸像个正常播放窗口的；ffplay 初始化阶段的
+            // 162×77 小窗必须排除，否则会被当成用户的窗口大小记下来。
+            if wpid == ctx.pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r) != 0 {
+                    let (w, h) = (r.right - r.left, r.bottom - r.top);
+                    if w >= 320 && h >= 240 && w <= 8000 && h <= 8000 {
+                        ctx.rect = Some([r.left, r.top, w, h]);
+                    }
                 }
             }
+            1
         }
-        1
     }
     let mut ctx = Ctx { pid, rect: None };
     unsafe {
@@ -716,6 +718,29 @@ fn read_settings_value(p: &Path) -> Option<serde_json::Value> {
 #[cfg(not(windows))]
 fn read_settings_value(_p: &Path) -> Option<serde_json::Value> {
     None
+}
+
+/// 用系统默认处理程序打开一个协议链接（如 `ms-settings:display-advancedgraphics`）。
+/// 和 `open_with_default` 的区别：这里不要求路径存在，专给 URI 用。
+pub fn open_uri(uri: &str) -> Result<(), String> {
+    let mut cmd;
+    #[cfg(windows)]
+    {
+        cmd = Command::new("rundll32");
+        cmd.arg("url.dll,FileProtocolHandler").arg(uri);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        cmd = Command::new("xdg-open");
+        cmd.arg(uri);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.status()
+        .map(|_| ())
+        .map_err(|e| format!("打不开 {uri}：{e}"))
 }
 
 /// 用系统默认程序打开文件或文件夹

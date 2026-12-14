@@ -27,10 +27,10 @@ impl App {
             .default_size(egui::vec2(880.0, 480.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("刷新").clicked() {
-                        if let Ok(logs) = self.client.fetch_logs() {
-                            self.logs = logs;
-                        }
+                    if ui.button("刷新").clicked()
+                        && let Ok(logs) = self.client.fetch_logs()
+                    {
+                        self.logs = logs;
                     }
                     egui::ComboBox::from_id_salt("log_level")
                         .selected_text(match self.log_level.as_str() {

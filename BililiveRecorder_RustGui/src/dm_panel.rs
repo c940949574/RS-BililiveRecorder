@@ -67,83 +67,81 @@ pub(crate) fn draw(
 
     // 时间窗和 `draw_danmaku` 一个标尺：都是相对本片开头，边录边播自动对齐
     let items = v.track.window((v.played - SPAN).max(0.0), v.played);
-    let seek = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(panel.shrink(8.0)), |ui| {
-            ui.set_clip_rect(panel.shrink(3.0));
-            ui.multiply_opacity(v.vis);
-            let mut seek = None;
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("弹幕评论")
-                        .size(12.0)
-                        .strong()
-                        .color(egui::Color32::from_gray(236)),
-                );
-                ui.label(
-                    egui::RichText::new(format!("最近 {} 条", items.len()))
-                        .size(11.0)
-                        .color(egui::Color32::from_gray(158)),
-                );
-            });
-            ui.separator();
+    ui.scope_builder(egui::UiBuilder::new().max_rect(panel.shrink(8.0)), |ui| {
+        ui.set_clip_rect(panel.shrink(3.0));
+        ui.multiply_opacity(v.vis);
+        let mut seek = None;
 
-            egui::ScrollArea::vertical()
-                .id_salt("rs_dm_panel_scroll")
-                .auto_shrink([false, false])
-                .stick_to_bottom(v.vis > 0.9)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    if items.is_empty() {
-                        ui.label(
-                            egui::RichText::new("这一段还没有弹幕")
-                                .size(12.0)
-                                .color(egui::Color32::from_gray(150)),
-                        );
-                    }
-                    for (n, it) in items.iter().enumerate() {
-                        // 正在播的这一秒旁边点一个标记，滚到哪儿了一眼能看出来
-                        let live = (it.t - v.played).abs() < 1.5;
-                        let row = ui.horizontal(|ui| {
-                            if live {
-                                ui.label(
-                                    egui::RichText::new("▶")
-                                        .size(9.0)
-                                        .color(ui.visuals().selection.stroke.color),
-                                );
-                            }
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("弹幕评论")
+                    .size(12.0)
+                    .strong()
+                    .color(egui::Color32::from_gray(236)),
+            );
+            ui.label(
+                egui::RichText::new(format!("最近 {} 条", items.len()))
+                    .size(11.0)
+                    .color(egui::Color32::from_gray(158)),
+            );
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .id_salt("rs_dm_panel_scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(v.vis > 0.9)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                if items.is_empty() {
+                    ui.label(
+                        egui::RichText::new("这一段还没有弹幕")
+                            .size(12.0)
+                            .color(egui::Color32::from_gray(150)),
+                    );
+                }
+                for (n, it) in items.iter().enumerate() {
+                    // 正在播的这一秒旁边点一个标记，滚到哪儿了一眼能看出来
+                    let live = (it.t - v.played).abs() < 1.5;
+                    let row = ui.horizontal(|ui| {
+                        if live {
                             ui.label(
-                                egui::RichText::new(stamp(it.t))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(egui::Color32::from_gray(148)),
+                                egui::RichText::new("▶")
+                                    .size(9.0)
+                                    .color(ui.visuals().selection.stroke.color),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&it.text).size(12.5).color(it.color),
-                                )
-                                .wrap(),
-                            );
-                        });
-                        let r = ui
-                            .interact(
-                                row.response.rect,
-                                egui::Id::new(("rs_dm_row", n)),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("点一下跳到这条弹幕");
-                        if r.clicked() {
-                            seek = Some(it.t);
                         }
+                        ui.label(
+                            egui::RichText::new(stamp(it.t))
+                                .monospace()
+                                .size(11.0)
+                                .color(egui::Color32::from_gray(148)),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&it.text).size(12.5).color(it.color),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    let r = ui
+                        .interact(
+                            row.response.rect,
+                            egui::Id::new(("rs_dm_row", n)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("点一下跳到这条弹幕");
+                    if r.clicked() {
+                        seek = Some(it.t);
                     }
-                });
+                }
+            });
 
-            seek
-        })
-        .inner;
-
-    seek
+        seek
+    })
+    .inner
 }
 
 #[cfg(test)]
@@ -231,7 +229,7 @@ mod tests {
         let pos = egui::pos2(x, y);
 
         // 按下
-        ctx.run(
+        let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 events: vec![
@@ -258,7 +256,7 @@ mod tests {
             },
         );
         // 松开 = 一次点击
-        ctx.run(
+        let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 events: vec![egui::Event::PointerButton {

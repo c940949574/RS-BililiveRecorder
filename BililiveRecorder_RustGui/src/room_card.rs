@@ -82,7 +82,7 @@ impl App {
         const WINDOW_SECS: f64 = 50.0;
         let card = egui::Frame::new()
             .fill(self.th.card)
-            .stroke(egui::Stroke::new(0.5, self.th.line))
+            .stroke(egui::Stroke::new(0.5_f32, self.th.line))
             .corner_radius(12.0)
             .inner_margin(egui::Margin::symmetric(14, 12))
             .shadow(self.th.card_shadow);
@@ -333,35 +333,36 @@ impl App {
             self.draw_sparkline(ui, rect, &s, recording, x0, x1, y_max, ma_short, ma_long);
             let response = Some(chart_resp);
 
-            if let Some(response) = response {
-                if recording && response.hovered() {
-                    let tip_pos = response.hover_pos().unwrap_or(response.rect.center());
-                    let (avg, max, min) = s.stats();
-                    let (ma_s, ma_l) = (self.ma_last(&s, ma_short), self.ma_last(&s, ma_long));
-                    egui::show_tooltip_at(
-                        ui.ctx(),
-                        ui.layer_id(),
-                        egui::Id::new(("spark_tip", &key)),
-                        tip_pos,
-                        |ui| {
-                            ui.label(egui::RichText::new("码率详情").strong());
-                            ui.label(format!("当前 {:.2} Mbps", mbps));
-                            let min_txt = if min.is_finite() {
-                                format!("{min:.2}")
-                            } else {
-                                "—".to_string()
-                            };
-                            ui.label(format!("均值 {avg:.2} / 峰值 {max:.2} / 谷值 {min_txt}"));
-                            ui.colored_label(th.short, format!("MA{ma_short} {ma_s:.2}"));
-                            ui.colored_label(th.long, format!("MA{ma_long} {ma_l:.2}"));
-                            ui.label(format!(
-                                "写入 {:.2} MB/s · 总写入 {:.1} MB",
-                                room.io_stats.disk_mbps,
-                                room.recording_stats.total_output_bytes as f64 / 1048576.0
-                            ));
-                        },
-                    );
-                }
+            if let Some(response) = response
+                && recording
+                && response.hovered()
+            {
+                let tip_pos = response.hover_pos().unwrap_or(response.rect.center());
+                let (avg, max, min) = s.stats();
+                let (ma_s, ma_l) = (self.ma_last(&s, ma_short), self.ma_last(&s, ma_long));
+                egui::show_tooltip_at(
+                    ui.ctx(),
+                    ui.layer_id(),
+                    egui::Id::new(("spark_tip", &key)),
+                    tip_pos,
+                    |ui| {
+                        ui.label(egui::RichText::new("码率详情").strong());
+                        ui.label(format!("当前 {:.2} Mbps", mbps));
+                        let min_txt = if min.is_finite() {
+                            format!("{min:.2}")
+                        } else {
+                            "—".to_string()
+                        };
+                        ui.label(format!("均值 {avg:.2} / 峰值 {max:.2} / 谷值 {min_txt}"));
+                        ui.colored_label(th.short, format!("MA{ma_short} {ma_s:.2}"));
+                        ui.colored_label(th.long, format!("MA{ma_long} {ma_l:.2}"));
+                        ui.label(format!(
+                            "写入 {:.2} MB/s · 总写入 {:.1} MB",
+                            room.io_stats.disk_mbps,
+                            room.recording_stats.total_output_bytes as f64 / 1048576.0
+                        ));
+                    },
+                );
             }
         });
     }
@@ -394,7 +395,7 @@ impl App {
             rect,
             egui::CornerRadius::same(6),
             self.th.pill,
-            egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
+            egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)),
             egui::StrokeKind::Inside,
         );
         let pos = rect.center() - galley.size() / 2.0;

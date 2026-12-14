@@ -71,10 +71,10 @@ impl App {
                     self.render_zoom_menu(ui);
                     if ui.button("日志").clicked() {
                         self.show_logs ^= true;
-                        if self.show_logs {
-                            if let Ok(logs) = self.client.fetch_logs() {
-                                self.logs = logs;
-                            }
+                        if self.show_logs
+                            && let Ok(logs) = self.client.fetch_logs()
+                        {
+                            self.logs = logs;
                         }
                     }
                     ui.horizontal(|ui| {

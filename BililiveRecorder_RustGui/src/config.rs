@@ -32,6 +32,7 @@ pub struct Field {
     pub hint: &'static str,
 }
 
+#[allow(dead_code)] // 分组顺序的单一来源，方便以后 UI 按它排
 pub const GROUP_ORDER: &[&str] = &[
     "录制",
     "弹幕",
@@ -423,65 +424,6 @@ pub fn unsupported_reason(key: &str) -> Option<&'static str> {
         .map(|(_, why)| *why)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{FIELDS, UNSUPPORTED, unsupported_reason};
-
-    /// 表里的键必须都是真字段，否则那行黄字永远不会出现（写错的死配置）
-    #[test]
-    fn unsupported_keys_exist_in_fields() {
-        for (k, _) in UNSUPPORTED {
-            assert!(
-                FIELDS.iter().any(|f| f.key == *k),
-                "UNSUPPORTED 里的 {k} 不是真实字段"
-            );
-        }
-    }
-
-    /// 核心已经读了的项不许再挂「不生效」——这张表曾经把 21 条已经实现的项
-    /// 全标成无效，用户按提示以为改了没用，实际早就生效了。
-    #[test]
-    fn implemented_keys_are_not_marked_unsupported() {
-        // 每一条都能在 rs-rec-core 里找到读取点，注释里写了文件名
-        let implemented = [
-            "optionalCuttingByTitle",   // recorder: eff_bool("cuttingByTitle")
-            "optionalSaveStreamCover",  // recorder: save_cover_file
-            "optionalRecordingQuality", // recorder: parse_allowed_qn
-            "optionalFlvProcessorSplitOnScriptTag", // recorder: split_on_script_tag
-            "optionalFlvProcessorDisableSplitOnH264AnnexB",
-            "optionalFlvWriteMetadata",    // recorder: meta_info
-            "optionalTitleFilterPatterns", // recorder: 标题黑名单
-            "optionalRecordDanmakuRaw",    // recorder: eff_overridden("recordDanmakuRaw")
-            "optionalDanmakuTransport",    // recorder: eff_i64("danmakuTransport")
-            "optionalDanmakuAuthenticateWithStreamerUid", // main: DmCfg.auth_with_streamer_uid
-            "optionalLiveApiHost",         // main: bili::set_api_host
-            "optionalNetworkTransportUseSystemProxy", // bili: use_system_proxy
-            "optionalNetworkTransportBindAddress", // bili: str_opt("networkTransportBindAddress")
-            "optionalNetworkTransportAllowedAddressFamily", // main: address_family 快照
-            "optionalTimingCheckInterval", // recorder: check_interval
-            "optionalTimingApiTimeout",    // bili: api_timeout
-            "optionalTimingStreamRetry",   // recorder: stream_retry
-            "optionalTimingStreamRetryNoQn", // recorder: no_qn_delay
-            "optionalTimingStreamConnect", // bili: connect_timeout
-            "optionalTimingDanmakuRetry",  // main: retry_ms
-            "optionalTimingWatchdogTimeout", // recorder: watchdog
-        ];
-        for k in implemented {
-            assert!(
-                unsupported_reason(k).is_none(),
-                "{k} 核心已经实现了，不该再挂黄字"
-            );
-        }
-        // 只剩 JS 脚本一条：C# 内置 Jint，Rust 核心没有 JS 运行时
-        assert_eq!(
-            UNSUPPORTED.len(),
-            1,
-            "又有项被标成不生效了，先确认核心里真的没读"
-        );
-        assert!(unsupported_reason("optionalUserScript").is_some());
-    }
-}
-
 pub fn find(key: &str) -> Option<&'static Field> {
     FIELDS.iter().find(|f| f.key == key)
 }
@@ -577,5 +519,64 @@ pub fn enum_text(kind: Kind, v: &Value) -> String {
             .unwrap_or_else(|| n.to_string())
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FIELDS, UNSUPPORTED, unsupported_reason};
+
+    /// 表里的键必须都是真字段，否则那行黄字永远不会出现（写错的死配置）
+    #[test]
+    fn unsupported_keys_exist_in_fields() {
+        for (k, _) in UNSUPPORTED {
+            assert!(
+                FIELDS.iter().any(|f| f.key == *k),
+                "UNSUPPORTED 里的 {k} 不是真实字段"
+            );
+        }
+    }
+
+    /// 核心已经读了的项不许再挂「不生效」——这张表曾经把 21 条已经实现的项
+    /// 全标成无效，用户按提示以为改了没用，实际早就生效了。
+    #[test]
+    fn implemented_keys_are_not_marked_unsupported() {
+        // 每一条都能在 rs-rec-core 里找到读取点，注释里写了文件名
+        let implemented = [
+            "optionalCuttingByTitle",   // recorder: eff_bool("cuttingByTitle")
+            "optionalSaveStreamCover",  // recorder: save_cover_file
+            "optionalRecordingQuality", // recorder: parse_allowed_qn
+            "optionalFlvProcessorSplitOnScriptTag", // recorder: split_on_script_tag
+            "optionalFlvProcessorDisableSplitOnH264AnnexB",
+            "optionalFlvWriteMetadata",    // recorder: meta_info
+            "optionalTitleFilterPatterns", // recorder: 标题黑名单
+            "optionalRecordDanmakuRaw",    // recorder: eff_overridden("recordDanmakuRaw")
+            "optionalDanmakuTransport",    // recorder: eff_i64("danmakuTransport")
+            "optionalDanmakuAuthenticateWithStreamerUid", // main: DmCfg.auth_with_streamer_uid
+            "optionalLiveApiHost",         // main: bili::set_api_host
+            "optionalNetworkTransportUseSystemProxy", // bili: use_system_proxy
+            "optionalNetworkTransportBindAddress", // bili: str_opt("networkTransportBindAddress")
+            "optionalNetworkTransportAllowedAddressFamily", // main: address_family 快照
+            "optionalTimingCheckInterval", // recorder: check_interval
+            "optionalTimingApiTimeout",    // bili: api_timeout
+            "optionalTimingStreamRetry",   // recorder: stream_retry
+            "optionalTimingStreamRetryNoQn", // recorder: no_qn_delay
+            "optionalTimingStreamConnect", // bili: connect_timeout
+            "optionalTimingDanmakuRetry",  // main: retry_ms
+            "optionalTimingWatchdogTimeout", // recorder: watchdog
+        ];
+        for k in implemented {
+            assert!(
+                unsupported_reason(k).is_none(),
+                "{k} 核心已经实现了，不该再挂黄字"
+            );
+        }
+        // 只剩 JS 脚本一条：C# 内置 Jint，Rust 核心没有 JS 运行时
+        assert_eq!(
+            UNSUPPORTED.len(),
+            1,
+            "又有项被标成不生效了，先确认核心里真的没读"
+        );
+        assert!(unsupported_reason("optionalUserScript").is_some());
     }
 }
