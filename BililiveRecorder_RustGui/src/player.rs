@@ -421,6 +421,14 @@ fn build_chain(
 
 /// 找 ffmpeg：设置里填的 ffmpeg.exe / ffplay.exe / 目录 → 程序目录 → PATH
 pub fn find_ffmpeg(exe_dir: &Path, player_path: &str) -> Option<PathBuf> {
+    // 排障开关：把 ffmpeg 当成不存在，等价于「别人机器上没装 ffmpeg」。
+    // 本机 PATH 里有 ffmpeg 时，这个开关是唯一能复现那种环境的办法。
+    if std::env::var("RS_NO_FFMPEG")
+        .map(|v| v != "0" && !v.is_empty())
+        .unwrap_or(false)
+    {
+        return None;
+    }
     let p = player_path.trim_matches('"').trim();
     if !p.is_empty() {
         let path = Path::new(p);
