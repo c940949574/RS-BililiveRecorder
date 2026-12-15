@@ -37,10 +37,10 @@ impl App {
                 }
             }
             CoreState::Disabled => {
-                ui.label("未连接录制核心。到「设置」里开启自动启动，或手动运行 CLI：");
+                ui.label("未连接录制核心。到「设置」里开启自动启动，或手动运行核心：");
                 ui.label(
                     egui::RichText::new(format!(
-                        "BililiveRecorder.Cli run --bind {} <工作目录>",
+                        "rs-rec-core_<版本> run --bind {} <工作目录>",
                         port_of(&self.cfg.base_url).unwrap_or(DEFAULT_PORT)
                     ))
                     .monospace()

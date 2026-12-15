@@ -669,6 +669,16 @@ impl Player {
         p
     }
 
+    /// 当前这一片的时长（秒）；拿不到就是 0
+    pub fn dur(&self) -> f64 {
+        self.dur
+    }
+
+    /// 累计解出并画出去的帧数，独立播放器的统计行用它算帧率
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
     pub fn stop(&mut self) {
         self.kill_proc();
     }
@@ -680,13 +690,30 @@ impl Player {
                 // 先把 GL 那边的注册拆掉再让解码器死，否则纹理会带着注册一起释放
                 g.reset();
             }
-            if let Some(mut g) = self.gpu.take() {
-                // 先丢掉接收端：解码线程可能正卡在「队列满的 send」上，
-                // 直接 join 会等成死锁
-                drop(g.rx);
-                g.pb.stop();
-            }
+            self.stop_decode_threads();
         }
+        self.stop_sources();
+    }
+
+    /// 暂停专用：只把解码停掉，最后一帧连同上屏注册都留着，
+    /// 否则一点暂停画面就变成「等待画面…」。
+    fn pause_keep_frame(&mut self) {
+        #[cfg(windows)]
+        self.stop_decode_threads();
+        self.stop_sources();
+    }
+
+    #[cfg(windows)]
+    fn stop_decode_threads(&mut self) {
+        if let Some(mut g) = self.gpu.take() {
+            // 先丢掉接收端：解码线程可能正卡在「队列满的 send」上，
+            // 直接 join 会等成死锁
+            drop(g.rx);
+            g.pb.stop();
+        }
+    }
+
+    fn stop_sources(&mut self) {
         if let Some(mut r) = self.rust.take() {
             r.stop();
         }
@@ -739,6 +766,11 @@ impl Player {
     }
 
     fn matches(name: &str, ids: &[String]) -> bool {
+        // ids 为空 = 不过滤：独立播放器（rs-player.exe）只给文件路径、不给房间号，
+        // 这时候同目录里的录制文件都算它的播放列表，点「下一片」才有东西可切
+        if ids.is_empty() {
+            return true;
+        }
         let name = name.trim();
         if ids.iter().any(|i| name == i) {
             return true;
@@ -1057,7 +1089,8 @@ impl Player {
     pub fn toggle_pause(&mut self) {
         match self.state {
             State::Playing => {
-                self.kill_proc();
+                // 暂停要停在最后一帧上，不能把上屏链路一起拆了
+                self.pause_keep_frame();
                 self.state = State::Paused;
             }
             State::Paused => {
@@ -1494,7 +1527,7 @@ impl Player {
             let drawn = false;
             #[cfg(windows)]
             if let Some(view) = gpu_view
-                && self.gpu.is_some()
+                && (self.gpu.is_some() || view.has_frame())
             {
                 let gv = Arc::clone(&view);
                 painter.add(egui::PaintCallback {

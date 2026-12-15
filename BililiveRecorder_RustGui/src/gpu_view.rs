@@ -125,6 +125,11 @@ impl GpuPresenter {
         self.fail.load(Ordering::Relaxed)
     }
 
+    /// 手上还有没有一帧可画。暂停后解码停了，但这一帧要一直留在屏幕上
+    pub fn has_frame(&self) -> bool {
+        self.latest.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
     /// 已经画出去多少帧（验证没黑屏用）
     #[allow(dead_code)] // 同上，只给探针示例读
     pub fn 画了多少帧(&self) -> u64 {

@@ -21,6 +21,17 @@ RS 录播姬是 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveR
 
 > 核心的内存占用从约 128 MB 降到 13~18 MB；弹幕、Webhook 已在 Rust 侧实现并实测通过。唯一的能力差异是官方 `UserScript` 的 JS 不执行（内核没有 JS 运行时），改用外部命令钩子 `PostProcessCommand`，细节见 [`rs-rec-core/README.md`](rs-rec-core/README.md)。
 
+## 成熟度（v1.0.1）
+
+日常使用这条主线上，该有的都跑通了，可以直接拿来当主力：
+
+- **录制**：FLV 与 HLS/fMP4 两条路径、H.264 / HEVC / AV1 选流、按时长与标题分段、断流重连与看门狗、弹幕 XML（含 raw / 礼物 / SC / 上舰）、封面、Webhook、文件名模板，均已在真实直播间连续录制验证；
+- **界面**：房间增删改查、批量操作、搜索排序筛选、日志面板、录制设置（常用 + 高级）、播放器设置页、旧配置导入，功能完整；
+- **播放器**：Media Foundation 硬解 H.264 / HEVC / AV1 + `WGL_NV_DX_interop2` 零拷贝上屏，1080p60 实测 120~230 帧/秒；拖动进度条、追到最新、暂停留帧、混合输出（AMD 核显 + NVIDIA 独显）都修好了；
+- **分发**：GUI 与核心都是 Rust 单文件，两个 exe 合计约 15 MB，不依赖 .NET，解压即用。
+
+仍然粗糙的地方集中在边缘场景：没有自动更新、只出 Windows x64、不含官方 WPF 的「工具箱」（坏文件修复 / 转封装），详见文末「已知限制」。
+
 ## 功能
 
 - 多房间同时录制，主播开播自动开始（自动录制按房间单独记忆）
@@ -40,9 +51,11 @@ RS 录播姬是 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveR
 - 导入旧配置：整体导入，或「仅导入房间」——只把房间按房间号合并进现有配置，保留当前的全局录制设置
 - 日志面板：按级别过滤、一键复制当前列表
 - 内嵌播放器：房间卡片「⏵ 播放」直接在程序里看，不再弹外部播放器窗口
-  - ffmpeg 解码 → 原始帧 → egui 纹理，切成多个 FLV 时自动接上，播放窗口不重建
-  - 画质档：原始分辨率 / 清晰 720p / 流畅 360p；竖屏源按源比例输出，不再被压进 16:9 画布
+  - 硬解：H.264 / HEVC / AV1 走 Media Foundation，`WGL_NV_DX_interop2` 零拷贝上屏，1080p60 实测 120~230 帧/秒；显卡跟不上时自动退回软解
+  - 双卡：混合输出（核显 + 独显）下按当前 GL 上下文选卡，跨卡注册直接失败也不会崩
   - 跟播：打开正在录制的文件时直接跳到实时位置；播放中可拖进度条回看，「⏭ 回到最新」一键追上直播
+  - 暂停保留最后一帧，恢复播放不重建窗口；切成多个 FLV 时自动接上
+  - 画质档：原始分辨率 / 清晰 720p / 流畅 360p；竖屏源按源比例输出，不再被压进 16:9 画布
   - 声音走独立 ffmpeg 通路 + cpal 输出，音量可调
   - 窗口随拖随变：画面按源比例缩放，底部控制栏自动折行，不会和画面重叠
 - 关窗口可最小化继续录制；`--dump-settings` 打印实际生效的全部设置、`--probe-room <房间号>` 校验房间号，方便排查
@@ -51,12 +64,12 @@ RS 录播姬是 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveR
 
 ## 下载
 
-到 [Releases](https://github.com/c940949574/RS-BililiveRecorder/releases) 下载 `RS录播姬-<版本>-win64.zip`，解压后双击 `RS录播姬.exe` 即可，无需安装。
+到 [Releases](https://github.com/c940949574/RS-BililiveRecorder/releases) 下载 `RS录播姬-<版本>-win64.zip`，解压后双击 `RS录播姬_<版本>.exe` 即可，无需安装，也不需要 .NET。
 
 | 路径 | 说明 |
 | --- | --- |
-| `RS录播姬.exe` | 界面 |
-| `cli\` | 录制核心（BililiveRecorder.Cli），由界面自动拉起和管理 |
+| `RS录播姬_<版本>.exe` | 界面 |
+| `rs-rec-core_<版本>.exe` | 录制核心，由界面自动拉起和管理（界面按 `rs-rec-core_*.exe` 里版本号最高的那个索引） |
 | `data\config.json` | 录制设置（全局 + 每个房间），核心读写 |
 | `data\gui-settings.json` | 界面设置（主题、保存目录、轮询间隔等） |
 | `录播文件\` | 默认录像目录，可在设置里改 |
@@ -73,15 +86,17 @@ RS 录播姬是 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveR
 
 ## 从源码构建
 
-需要 Rust 1.85+（edition 2024）和 .NET 10 SDK：
+只需要 Rust（1.85+，edition 2024），界面和核心都不用 .NET：
 
 ```powershell
 # 只编译界面
 cargo build --release --manifest-path BililiveRecorder_RustGui\Cargo.toml
 
-# 出完整发行包（GUI + 自包含 CLI，产出 zip）
+# 出完整发行包（GUI + rs-rec-core + 使用说明，产出 zip）
 pwsh BililiveRecorder_RustGui\tools\package.ps1 -OutDir .\out
 ```
+
+打包脚本会读两个 `Cargo.toml` 的版本号，产出 `RS录播姬_<版本>.exe` 与 `rs-rec-core_<版本>.exe`。
 
 图标由 `BililiveRecorder_RustGui\assets\app.ico`（7 档尺寸，编译进 exe）提供，窗口 / 任务栏图标读取同目录的 `app_256.png`。
 
@@ -101,8 +116,8 @@ pwsh BililiveRecorder_RustGui\tools\package.ps1 -OutDir .\out
 
 ## 已知限制
 
-- 目前只提供 Windows x64 构建（GUI 的进程管理与启动逻辑是 Windows 实现）；
-- 内嵌播放器依赖同目录的 `ffmpeg.exe` / `ffprobe.exe`，且只有 ffmpeg 能解的格式；单开一档「原始分辨率」时 1080×1920 每帧约 8 MB，CPU 弱的老机器建议降成 720p；
+- 目前只提供 Windows x64 构建（GUI 的进程管理、硬解与窗口逻辑都是 Windows 实现）；
+- 内嵌播放器依赖同目录的 `ffmpeg.exe` / `ffprobe.exe`（发布包已自带）；硬解不可用时退回纯 Rust 软解，此时 1080p60 会比较吃力，建议降到 720p 档；
 - 不含官方 WPF 版的「工具箱」（旧录像修复 / 转封装），需要修复损坏文件请用官方版；
 - 暂无自动更新，升级方式是替换整个目录（`data\` 可以保留）。
 

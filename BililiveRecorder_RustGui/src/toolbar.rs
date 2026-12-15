@@ -65,6 +65,23 @@ impl App {
                         }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
+                    if ui
+                        .button("仅退出界面")
+                        .on_hover_text(
+                            "只关掉界面：录制核心留在后台继续录，正在写的切片不会断。\n\
+                             下次打开界面会自动连上它，不会重复启动。\n\
+                             想正常收尾再停，请重新打开界面后用左边的「退出」。",
+                        )
+                        .clicked()
+                    {
+                        self.shutting_down = true;
+                        self.gui_log("用户点击仅退出界面：录制核心继续在后台运行");
+                        self.launcher.detach_core();
+                        if let Err(e) = self.save_settings() {
+                            self.gui_log(&format!("退出时保存设置失败：{e}"));
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                     if ui.button("设置").clicked() {
                         self.show_settings ^= true;
                     }

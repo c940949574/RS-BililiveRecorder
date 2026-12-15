@@ -151,7 +151,8 @@ jobs:
           body: |
             RS 录播姬（Rust GUI）v${{ steps.ver.outputs.version }}
 
-            解压后双击 `RS录播姬.exe` 即可，录制内核 `BililiveRecorder.Cli` 已打在 `cli\` 目录里，不需要另装 .NET。
+            解压后双击 `RS录播姬_${{ steps.ver.outputs.version }}.exe` 即可。录制核心是 Rust 写的
+            `rs-rec-core`，不需要另装 .NET；界面会自动拉起它。
 
             设置、日志与配置文件会自动生成在程序目录的 `data\` 下。
           generate_release_notes: true

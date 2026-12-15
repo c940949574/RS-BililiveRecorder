@@ -240,6 +240,15 @@ fn subtype_of(codec: MediaCodec) -> GUID {
     }
 }
 
+/// 排障用：设了 RS_GPU_DEBUG 才打印，正式跑一分钱开销都没有
+fn dbg_gpu(msg: impl std::fmt::Display) {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("RS_GPU_DEBUG").is_some()) {
+        eprintln!("[gpu] {msg}");
+    }
+}
+
 fn mk_sample(
     data: &[u8],
     ts: i64,
@@ -378,7 +387,10 @@ impl MediaGpuDecoder {
 
     /// 送一帧进去，顺手取一帧出来。返回 `None` 表示这一帧还没解出来。
     pub fn decode(&mut self, data: &[u8], pts: i64, dur: i64) -> Option<MediaGpuFrame> {
-        let sample = mk_sample(data, pts, dur)?;
+        let Some(sample) = mk_sample(data, pts, dur) else {
+            dbg_gpu(format!("取样失败：{} 字节 pts={pts}", data.len()));
+            return None;
+        };
         let mut tries = 0;
         loop {
             match unsafe { self.tr.ProcessInput(0, &sample, 0) } {
@@ -390,6 +402,10 @@ impl MediaGpuDecoder {
                         while self.pump_inner().is_some() {}
                         continue;
                     }
+                    dbg_gpu(format!(
+                        "ProcessInput 失败：0x{:08X} {e}",
+                        e.code().0 as u32
+                    ));
                     return None;
                 }
             }
@@ -437,8 +453,16 @@ impl MediaGpuDecoder {
                     .ProcessOutput(0, std::slice::from_mut(&mut data), &mut status)
             } {
                 Ok(()) => {
-                    let sample = unsafe { ManuallyDrop::take(&mut data.pSample) }?;
-                    return self.to_bgra(&sample);
+                    let sample = unsafe { ManuallyDrop::take(&mut data.pSample) };
+                    let Some(sample) = sample else {
+                        dbg_gpu("输出 Ok 但没有 sample");
+                        return None;
+                    };
+                    let f = self.to_bgra(&sample);
+                    if f.is_none() {
+                        dbg_gpu("to_bgra 失败");
+                    }
+                    return f;
                 }
                 Err(e) => {
                     let code = e.code().0 as u32;
@@ -448,9 +472,11 @@ impl MediaGpuDecoder {
                     if code == STREAM_CHANGE
                         && let Ok(t) = unsafe { self.tr.GetOutputAvailableType(0, 0) }
                     {
+                        dbg_gpu("输出类型变化，重设后继续");
                         let _ = unsafe { self.tr.SetOutputType(0, &t, 0) };
                         continue;
                     }
+                    dbg_gpu(format!("ProcessOutput 失败：0x{code:08X} {e}"));
                     return None;
                 }
             }

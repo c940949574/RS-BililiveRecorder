@@ -52,6 +52,9 @@ pub struct Launcher {
     pub log_path: Option<PathBuf>,
     url: String,
     auth_header: Option<String>,
+    /// 「仅退出界面」：收尾时只放掉进程句柄，不停录制、不杀核心。
+    /// 子进程是独立进程（没有 job object 绑定），句柄丢弃后它继续跑。
+    detach: bool,
 }
 
 impl Launcher {
@@ -65,6 +68,7 @@ impl Launcher {
             log_path: None,
             url,
             auth_header,
+            detach: false,
         }
     }
 
@@ -86,9 +90,21 @@ impl Launcher {
 
     /// 立即结束自己拉起的 CLI（不碰外部启动的）
     pub fn stop(&mut self) {
+        self.detach = false;
         self.shutdown();
         // 给系统一点时间释放端口，避免重新拉起时误判端口被占用
         std::thread::sleep(Duration::from_millis(400));
+    }
+
+    /// 只退出界面：录制继续、核心继续跑。
+    ///
+    /// 这里刻意什么都不停：不调 `/stop`（那会把正在写的切片切断），
+    /// 也不 `child.kill()`。只把进程句柄丢掉，Windows 上子进程照旧活着；
+    /// 下次开界面时 `bootstrap()` 先探 API，能连上就直接接管，不会再起一个。
+    pub fn detach_core(&mut self) {
+        self.detach = true;
+        // 句柄不要了：留着也没人 wait()，丢掉反而干净
+        let _ = self.child.take();
     }
 
     pub fn is_starting(&self) -> bool {
@@ -289,6 +305,12 @@ impl Launcher {
 
     /// 关闭前收尾：先停所有录制（FLV 正常写完），再结束 CLI。
     fn shutdown(&mut self) {
+        if self.detach {
+            // 「仅退出界面」模式：录制核心留在后台继续录，这里不碰它
+            self.state = CoreState::Disabled;
+            self.since = None;
+            return;
+        }
         if let Some(mut child) = self.child.take() {
             let _ = self.stop_all_recordings();
             let _ = child.kill();
@@ -388,95 +410,125 @@ pub fn free_port() -> u16 {
         .unwrap_or(2356)
 }
 
-/// 在 exe 同目录查找 CLI：
-/// 1) 环境变量 `BLR_CLI_PATH`
-/// 2) exe 同级的 BililiveRecorder.Cli.exe
+/// 核心程序的两种命名：
+/// · 新命名 `rs-rec-core_<版本>.exe`（版本写进文件名，同目录多版本共存时取最高）
+/// · 老命名 `BililiveRecorder.Cli.exe`（旧发布包和 C# 核心，留着兼容老用户）
+const CLI_PREFIX: &str = "rs-rec-core_";
+const CLI_LEGACY_STEM: &str = "BililiveRecorder.Cli";
+
+fn exe_suffix() -> &'static str {
+    if cfg!(windows) { ".exe" } else { "" }
+}
+
+/// `rs-rec-core_1.2.3.exe` → `Some([1, 2, 3])`；
+/// `rs-rec-core_1.2.3-beta1.exe` → `Some([1, 2, 3])`（非数字尾巴忽略）；
+/// 名字不合规 → `None`。
+fn cli_version_of(name: &str) -> Option<Vec<u64>> {
+    let rest = name.strip_prefix(CLI_PREFIX)?;
+    let rest = rest.strip_suffix(exe_suffix()).unwrap_or(rest);
+    let mut out = Vec::new();
+    for seg in rest.split('.') {
+        let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            break;
+        }
+        match digits.parse::<u64>() {
+            Ok(v) => out.push(v),
+            Err(_) => break,
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// 在某个目录（含子目录，最多 `depth` 层）里挑一个核心：
+/// 带版本号的新命名优先，版本号大的优先；老命名垫底。
+fn best_cli_in(dir: &Path, depth: u32) -> Option<PathBuf> {
+    let mut cands: Vec<(bool, Vec<u64>, PathBuf)> = Vec::new();
+    collect_clis(dir, depth, &mut cands);
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    cands.into_iter().next().map(|c| c.2)
+}
+
+fn collect_clis(dir: &Path, depth: u32, out: &mut Vec<(bool, Vec<u64>, PathBuf)>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let legacy = format!("{}{}", CLI_LEGACY_STEM, exe_suffix());
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if depth > 1 {
+                collect_clis(&p, depth - 1, out);
+            }
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name == legacy {
+            out.push((false, Vec::new(), p));
+        } else if let Some(v) = cli_version_of(name) {
+            out.push((true, v, p));
+        }
+    }
+}
+
+/// 在 exe 同目录查找核心：
+/// 1) 环境变量 `BLR_CLI_PATH`（指到哪个用哪个）
+/// 2) exe 同级：`rs-rec-core_<版本>.exe`（取最高版本）或老命名 `BililiveRecorder.Cli.exe`
 /// 3) exe/cli/ 下最多 3 层（官方 zip 解压出来是 cli\xxx\...）
 /// 4) exe 上一级的 cli/ 下最多 2 层（有人把 exe 放进子文件夹）
 pub fn find_cli(exe_dir: &Path) -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) {
-        "BililiveRecorder.Cli.exe"
-    } else {
-        "BililiveRecorder.Cli"
-    };
     if let Ok(p) = std::env::var("BLR_CLI_PATH") {
         let p = PathBuf::from(p);
         if p.is_file() {
             return Some(p);
         }
     }
-    let direct = exe_dir.join(exe_name);
-    if direct.is_file() {
-        return Some(direct);
+    if let Some(p) = best_cli_in(exe_dir, 1) {
+        return Some(p);
     }
-    if let Some(p) = search_in(&exe_dir.join("cli"), exe_name, 3) {
+    if let Some(p) = best_cli_in(&exe_dir.join("cli"), 3) {
         return Some(p);
     }
     if let Some(parent) = exe_dir.parent()
-        && let Some(p) = search_in(&parent.join("cli"), exe_name, 2)
+        && let Some(p) = best_cli_in(&parent.join("cli"), 2)
     {
         return Some(p);
     }
     None
 }
 
-/// 找不到 CLI 时给用户看的话：一行说清怎么办（详细查找路径写进 gui.log 太长，顶栏放不下）
+/// 找不到核心时给用户看的话：一行说清怎么办（详细查找路径写进 gui.log 太长，顶栏放不下）
 pub fn cli_missing_hint(exe_dir: &Path) -> String {
-    let exe_name = if cfg!(windows) {
-        "BililiveRecorder.Cli.exe"
-    } else {
-        "BililiveRecorder.Cli"
-    };
     let _ = exe_dir;
     format!(
-        "未找到录制核心 CLI：把 {} 连同同目录 dll 放进 cli 文件夹",
-        exe_name
+        "未找到录制核心：把 rs-rec-core_<版本>{} 或 {}{} 放到界面同一目录",
+        exe_suffix(),
+        CLI_LEGACY_STEM,
+        exe_suffix()
     )
 }
 
-/// 找不到 CLI 时实际查过的位置，拼成一行写日志用
+/// 找不到核心时实际查过的位置，拼成一行写日志用
 pub fn cli_search_paths(exe_dir: &Path) -> String {
-    let exe_name = if cfg!(windows) {
-        "BililiveRecorder.Cli.exe"
-    } else {
-        "BililiveRecorder.Cli"
-    };
     let mut paths = vec![
         "环境变量 BLR_CLI_PATH".to_string(),
-        exe_dir.join(exe_name).display().to_string(),
+        exe_dir
+            .join(format!("{}{}", CLI_PREFIX, "x.y.z"))
+            .display()
+            .to_string(),
+        exe_dir
+            .join(format!("{}{}", CLI_LEGACY_STEM, exe_suffix()))
+            .display()
+            .to_string(),
         exe_dir.join("cli").display().to_string(),
     ];
     if let Some(parent) = exe_dir.parent() {
         paths.push(parent.join("cli").display().to_string());
     }
     paths.join("、")
-}
-
-fn search_in(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
-    }
-    search(dir, name, depth)
-}
-
-fn search(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return None,
-    };
-    let mut dirs = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            dirs.push(p);
-        } else if p.file_name().map(|n| n == name).unwrap_or(false) {
-            return Some(p);
-        }
-    }
-    if depth == 0 {
-        return None;
-    }
-    dirs.iter().find_map(|d| search(d, name, depth - 1))
 }
 
 /// 播放器的选择结果
@@ -824,5 +876,99 @@ mod tests {
         let l = Launcher::new("http://localhost:2356".into(), None);
         assert_eq!(l.state, CoreState::Pending);
         assert!(!l.retry_due());
+    }
+
+    #[test]
+    fn parses_versioned_core_names() {
+        assert_eq!(cli_version_of("rs-rec-core_1.0.0.exe"), Some(vec![1, 0, 0]));
+        assert_eq!(cli_version_of("rs-rec-core_1.10.exe"), Some(vec![1, 10]));
+        assert_eq!(
+            cli_version_of("rs-rec-core_2.0.1-beta3.exe"),
+            Some(vec![2, 0, 1])
+        );
+        // 不是核心的命名，不该被认出来
+        assert_eq!(cli_version_of("BililiveRecorder.Cli.exe"), None);
+        assert_eq!(cli_version_of("rs-rec-core.exe"), None);
+        assert_eq!(cli_version_of("rs-rec-core_abc.exe"), None);
+    }
+
+    /// 同名多版本共存时取版本号最高的；老命名只能垫底
+    #[test]
+    fn picks_highest_versioned_core() {
+        let dir = std::env::temp_dir().join(format!(
+            "rs-cli-pick-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "rs-rec-core_1.0.0.exe",
+            "rs-rec-core_1.10.0.exe",
+            "rs-rec-core_1.9.9.exe",
+            "BililiveRecorder.Cli.exe",
+            "别的程序.exe",
+        ] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let got = best_cli_in(&dir, 1).unwrap();
+        assert_eq!(got.file_name().unwrap(), "rs-rec-core_1.10.0.exe");
+
+        // 只剩老命名时仍然要能用（兼容旧发布包）
+        std::fs::remove_file(dir.join("rs-rec-core_1.0.0.exe")).unwrap();
+        std::fs::remove_file(dir.join("rs-rec-core_1.10.0.exe")).unwrap();
+        std::fs::remove_file(dir.join("rs-rec-core_1.9.9.exe")).unwrap();
+        let got = best_cli_in(&dir, 1).unwrap();
+        assert_eq!(got.file_name().unwrap(), "BililiveRecorder.Cli.exe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 「仅退出界面」必须真的把核心留在后台：走 Drop 那条收尾路径后进程还得活着。
+    #[cfg(windows)]
+    #[test]
+    fn detach_leaves_child_running() {
+        let mut child = match Command::new("cmd")
+            .args(["/C", "ping -n 60 127.0.0.1 > nul"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return, // 环境起不了子进程就跳过，不制造假失败
+        };
+        let pid = child.id();
+        let mut l = Launcher::new("http://127.0.0.1:1".into(), None);
+        l.state = CoreState::Ready;
+        l.child = Some(std::mem::replace(
+            &mut child,
+            Command::new("cmd")
+                .args(["/C", "exit"])
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("占位子进程"),
+        ));
+        l.detach_core();
+        // 模拟 GUI 退出：Drop → shutdown()
+        drop(l);
+        let listed = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+            .unwrap_or(true);
+        assert!(listed, "「仅退出界面」后核心进程 {pid} 不该被杀掉");
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output();
+        let _ = child.wait();
+    }
+
+    /// 正常「退出」仍要清干净，且要把 detach 标志复位，免得影响下一次停止
+    #[test]
+    fn stop_resets_detach_flag() {
+        let mut l = Launcher::new("http://127.0.0.1:1".into(), None);
+        l.detach_core();
+        assert!(l.detach);
+        l.stop();
+        assert!(!l.detach);
+        assert_eq!(l.state, CoreState::Disabled);
     }
 }

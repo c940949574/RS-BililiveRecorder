@@ -65,6 +65,31 @@ impl MediaGpuPlayback {
         };
         // 直接把参数集、解码器建起来：建不起来就别占着位置，让上层回退
         let cfg = st.config().to_vec();
+        if std::env::var_os("RS_GPU_DEBUG").is_some() {
+            let f0 = st.frames().first().map(|f| (f.pts, f.key, f.len));
+            let kf = st.frames().iter().take(6).filter(|f| f.key).count();
+            let hex = |b: &[u8]| {
+                b.iter()
+                    .take(24)
+                    .map(|x| format!("{x:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let head = st
+                .read_frame(start)
+                .map(|d| hex(&d))
+                .unwrap_or_else(|_| "读失败".into());
+            eprintln!("[gpu] seq({}) = {}", cfg.len(), hex(&cfg));
+            eprintln!("[gpu] 首包 = {head}");
+            eprintln!(
+                "[gpu] seq={} 字节 首帧={:?} 帧数={} 起播索引={} 前6帧里关键帧={}",
+                cfg.len(),
+                f0,
+                st.frames().len(),
+                start,
+                kf
+            );
+        }
         let seq = if cfg.is_empty() { None } else { Some(cfg) };
         let fps_u = fps_now.round().max(1.0) as u32;
         let dev2 = dev.clone();
@@ -160,6 +185,10 @@ fn play_loop(
         }
     };
     let fdur = 10_000_000i64 / fps.max(1) as i64;
+    // 这个 MF 解码器只认 AnnexB，而且要求参数集内联在样张里（sequence header
+    // 属性会被忽略）。切片的第一个样张如果是 SEI 开头、不带 SPS/PPS，
+    // 解码器就一直不吐帧 —— 表现就是播放器黑屏。第一帧前面补一次序列头。
+    let mut inject = seq.clone();
     let mut base = 0.0f64;
     let mut t0 = Instant::now();
     let mut started = false;
@@ -180,6 +209,10 @@ fn play_loop(
             // 出画起点之前只喂不出：这些是参考帧，跳过去画面就解不出来
             if !started && fr.pts + 1e-6 < play_from {
                 if let Ok(raw) = st.read_frame(i) {
+                    let raw = match inject.take() {
+                        Some(p) => [p, raw].concat(),
+                        None => raw,
+                    };
                     let _ = dec.decode(&raw, (fr.pts * 1000.0) as i64, fdur);
                 }
                 i += 1;
@@ -198,7 +231,11 @@ fn play_loop(
             while t0.elapsed() < target {
                 std::hint::spin_loop();
             }
-            if let Ok(raw) = st.read_frame(i)
+            let fed = st.read_frame(i).ok().map(|raw| match inject.take() {
+                Some(p) => [p, raw].concat(),
+                None => raw,
+            });
+            if let Some(raw) = fed
                 && let Some(f) = dec.decode(&raw, (fr.pts * 1000.0) as i64, fdur)
             {
                 // 送不进去说明上层已经不要了，收工
