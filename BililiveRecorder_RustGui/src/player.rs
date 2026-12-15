@@ -581,6 +581,9 @@ pub struct Player {
     pub dm_alpha: f32,
     /// 右侧弹幕评论栏（带时间戳的列表）是否展开；底栏那个按钮点一下开、再点一下收
     pub show_dm_list: bool,
+    /// 这台机器上根本没找到 ffmpeg.exe（界面起播时会置位）。
+    /// 只影响兜底链路的提示文案，不影响纯 Rust 起播。
+    pub no_ffmpeg: bool,
 }
 
 #[allow(dead_code)] // start/ui 是给 e2e 示例直接驱动的入口
@@ -654,6 +657,7 @@ impl Player {
             show_danmaku: true,
             dm_alpha: 0.50,
             show_dm_list: false,
+            no_ffmpeg: false,
         };
         p.files = p.scan();
         if let Some(s) = start {
@@ -925,7 +929,11 @@ impl Player {
                 }
                 Err(e) => {
                     // 解不了就退回 ffmpeg，别让画面黑着
-                    self.error = Some(format!("纯 Rust 解码没起来，已退回 ffmpeg：{e}"));
+                    self.error = Some(if self.no_ffmpeg {
+                        format!("纯 Rust 解码没起来：{e}（这台机器上也没有 ffmpeg.exe 可以兜底）")
+                    } else {
+                        format!("纯 Rust 解码没起来，已退回 ffmpeg：{e}")
+                    });
                 }
             }
         }

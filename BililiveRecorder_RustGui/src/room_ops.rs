@@ -460,12 +460,12 @@ impl App {
         {
             self.api_workdir = Some(wd);
         }
-        let Some(ffmpeg) = player::find_ffmpeg(&self.exe_dir, &self.cfg.player_path) else {
-            self.status =
-                "没有找到 ffmpeg.exe：放到程序目录，或在「设置 → 播放」里指向 ffmpeg 所在目录"
-                    .into();
-            return;
-        };
+        // ffmpeg 只是兜底，不是起播前提：默认链路是纯 Rust（自带 demux + MF 硬解 + interop 上屏），
+        // 尺寸/时长/帧率都从解码器那边拿，不经过 ffprobe。没有 ffmpeg 也要能播，
+        // 否则一台没放过 ffmpeg 的机器会连 H.264 都打不开。
+        let found = player::find_ffmpeg(&self.exe_dir, &self.cfg.player_path);
+        let no_ffmpeg = found.is_none();
+        let ffmpeg = found.unwrap_or_else(|| PathBuf::from("ffmpeg"));
         let start = self.find_recording_file(room);
         let title = room.display_name().to_string();
         let ids = vec![room.room_id.to_string(), room.short_id.to_string()];
@@ -480,12 +480,17 @@ impl App {
             );
             // 弹幕浓淡跟着设置走（默认 0.50），底栏滑块改了只影响这一场
             p.dm_alpha = self.cfg.player_dm_alpha.clamp(0.15, 1.0);
+            p.no_ffmpeg = no_ffmpeg;
             p
         })));
         // 每开一个新播放器就换一块新牌子，别让上一场的"已关闭"把这场秒杀
         self.player_close = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.player_born = Instant::now();
-        self.status = format!("播放窗口：{title}（切片处自动接上）");
+        self.status = if no_ffmpeg {
+            format!("播放窗口：{title}（没找到 ffmpeg.exe，只走纯 Rust 解码，非 AAC 音轨会没声音）")
+        } else {
+            format!("播放窗口：{title}（切片处自动接上）")
+        };
     }
 
     /// 实际录制目录：核心报告的工作目录优先，其次界面设置里的保存目录

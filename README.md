@@ -117,7 +117,7 @@ pwsh BililiveRecorder_RustGui\tools\package.ps1 -OutDir .\out
 ## 已知限制
 
 - 目前只提供 Windows x64 构建（GUI 的进程管理、硬解与窗口逻辑都是 Windows 实现）；
-- 内嵌播放器依赖同目录的 `ffmpeg.exe` / `ffprobe.exe`（发布包已自带）；硬解不可用时退回纯 Rust 软解，此时 1080p60 会比较吃力，建议降到 720p 档；
+- 内嵌播放器默认走纯 Rust 解码（自带 FLV/fMP4 解封装 + Media Foundation 硬解），**不需要 ffmpeg 也能播**；`ffmpeg.exe` / `ffprobe.exe` 只是兜底：非 AAC 音轨（AC-3 / E-AC-3 等）、以及纯 Rust 解码报错时的备用链路。硬解扩展不可用时退回软解，此时 1080p60 会比较吃力，建议降到 720p 档；
 - 不含官方 WPF 版的「工具箱」（旧录像修复 / 转封装），需要修复损坏文件请用官方版；
 - 暂无自动更新，升级方式是替换整个目录（`data\` 可以保留）。
 
