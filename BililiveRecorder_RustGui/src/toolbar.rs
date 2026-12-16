@@ -94,6 +94,26 @@ impl App {
                             self.logs = logs;
                         }
                     }
+                    if ui
+                        .button("诊断")
+                        .on_hover_text(
+                            "生成诊断报告：版本、核心状态、显卡与解码器、ffmpeg 是否找到、\n\
+                             各房间有没有录像文件、两条日志的末尾，全部写进\n\
+                             data\\diag-日期-时间.txt 并打开。找人排障时把这个文件发过去就行。",
+                        )
+                        .clicked()
+                    {
+                        self.gui_log("用户点击诊断：生成诊断报告");
+                        match crate::diag::write_report(self) {
+                            Ok(p) => {
+                                self.status = format!("诊断报告：{}", p.display());
+                                if let Err(e) = launcher::open_with_default(&p) {
+                                    self.gui_log(&format!("打开诊断报告失败：{e}"));
+                                }
+                            }
+                            Err(e) => self.status = format!("诊断报告生成失败：{e}"),
+                        }
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         let (is_auto, is_light, is_dark) = (

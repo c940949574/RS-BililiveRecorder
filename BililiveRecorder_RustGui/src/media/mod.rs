@@ -58,6 +58,29 @@ pub use gpu_play::*;
 #[cfg(windows)]
 pub use interop::*;
 
+/// 往容量有限的转发通道里塞一个值，等待期间反复看停止标志。
+/// 不能直接 `send`：队列满时它会一直阻塞，而叫停的 UI 线程正阻塞在 `join` 里等这条线程退出，
+/// 没人再去取队列里的东西 —— 关窗 / 暂停就冻死了。返回 false 表示别等了（被叫停或对端已走）。
+pub(crate) fn send_or_stop<T>(
+    tx: &std::sync::mpsc::SyncSender<T>,
+    mut v: T,
+    stop: &std::sync::atomic::AtomicBool,
+) -> bool {
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        match tx.try_send(v) {
+            Ok(()) => return true,
+            Err(std::sync::mpsc::TrySendError::Full(back)) => {
+                v = back;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

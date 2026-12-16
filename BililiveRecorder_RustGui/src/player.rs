@@ -729,6 +729,8 @@ impl Player {
         if let Some(mut r) = self.rust.take() {
             r.stop();
         }
+        // 线程已经停了，队列里剩的旧帧直接扔掉，别让下一场起播先吞到上一条流的画面
+        while self.rx.try_recv().is_ok() {}
         if let Some(mut c) = self.proc.take() {
             let _ = c.kill();
             let _ = c.wait();

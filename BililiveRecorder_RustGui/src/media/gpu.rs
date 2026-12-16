@@ -733,3 +733,33 @@ pub fn set_low_latency(on: bool) {
 pub fn low_latency() -> bool {
     LOW_LATENCY.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// 列出 DXGI 看到的所有显卡（名称 / 厂商号 / 独立显存）。只给诊断报告用。
+pub fn adapter_list() -> Vec<String> {
+    init_runtime();
+    let mut out = Vec::new();
+    let f: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
+        Ok(f) => f,
+        Err(_) => return out,
+    };
+    for i in 0..8u32 {
+        let Ok(ad) = (unsafe { f.EnumAdapters1(i) }) else {
+            break;
+        };
+        let Ok(d) = (unsafe { ad.GetDesc1() }) else {
+            continue;
+        };
+        let len = d
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(d.Description.len());
+        let name = String::from_utf16_lossy(&d.Description[..len]);
+        out.push(format!(
+            "{name}（厂商 0x{:04X}，独立显存 {} MB）",
+            d.VendorId,
+            d.DedicatedVideoMemory / (1024 * 1024)
+        ));
+    }
+    out
+}

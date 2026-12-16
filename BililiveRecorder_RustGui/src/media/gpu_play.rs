@@ -238,8 +238,8 @@ fn play_loop(
             if let Some(raw) = fed
                 && let Some(f) = dec.decode(&raw, (fr.pts * 1000.0) as i64, fdur)
             {
-                // 送不进去说明上层已经不要了，收工
-                if tx.send(f).is_err() {
+                // 对方不要了，或者被叫停了（关窗 / 暂停时主线程正 join 我们，不会再取帧），收工
+                if !super::send_or_stop(&tx, f, &stop) {
                     done.store(true, Ordering::Relaxed);
                     return;
                 }

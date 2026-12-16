@@ -253,8 +253,9 @@ pub fn play_loop(
                 }
                 to_rgba_scaled(&y, &mut rgba, ow, oh);
                 // 不丢帧：节拍已经在按 pts 限速，这里再丢就是白白少显示一帧。
-                // 队列满只会反压解码线程，而解码线程本来就等着下一帧的时间点。
-                if tx.send(rgba.clone()).is_err() {
+                // 队列满就等一会儿再塞，但得盯着停止标志：UI 线程在 join 我们时不会再取帧，
+                // 之前直接 send 会永远卡在满队列上，点 X 关窗 / 暂停就整个界面冻住。
+                if !super::send_or_stop(&tx, rgba.clone(), &conv_stop) {
                     break;
                 }
             }
@@ -306,7 +307,10 @@ pub fn play_loop(
                 && let Ok(frames) = dec.push(&raw, (fr.pts * 1000.0) as i64)
             {
                 for y in frames {
-                    let _ = ytx.send(y);
+                    // 同样不能死等：被叫停时立刻放掉，别卡在满队列上
+                    if !super::send_or_stop(&ytx, y, &stop) {
+                        break;
+                    }
                 }
             }
             i += 1;
@@ -320,8 +324,12 @@ pub fn play_loop(
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    for y in dec.flush() {
-        let _ = ytx.send(y);
+    if !stop.load(Ordering::Relaxed) {
+        for y in dec.flush() {
+            if !super::send_or_stop(&ytx, y, &stop) {
+                break;
+            }
+        }
     }
     drop(ytx);
     conv_stop.store(true, Ordering::Relaxed);

@@ -2,6 +2,7 @@ mod api;
 mod audio;
 mod config;
 mod config_edit;
+mod diag;
 mod dialogs;
 mod dm_overlay;
 mod dm_panel;
