@@ -147,12 +147,33 @@ pub fn build_auth_header(username: &str, password: &str) -> Option<String> {
     Some(format!("Basic {}", encoded))
 }
 
+/// 录制核心只监听 127.0.0.1。Windows 上 `localhost` 会先解析到 `::1`，
+/// 连不上要等 300ms 才回退到 IPv4 —— 轮询跑在界面线程里，就是每 2 秒冻 0.3 秒，
+/// 播放窗口跟着卡一下、然后跳过几帧（声音在另一条线程上所以听不出断）。
+/// 所以凡是本机地址一律直接写 IPv4。
+pub fn local_ipv4(url: &str) -> String {
+    let b = url.trim();
+    let tail = b.trim_end_matches('/');
+    for scheme in ["http", "https"] {
+        for host in ["localhost", "[::1]"] {
+            let prefix = format!("{scheme}://{host}");
+            if let Some(rest) = tail.strip_prefix(&prefix)
+                && (rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
+            {
+                return format!("{scheme}://127.0.0.1{rest}");
+            }
+        }
+    }
+    b.to_string()
+}
+
 impl ApiClient {
     pub fn new(base: String, username: Option<String>, password: Option<String>) -> Self {
         let auth_header = match (username, password) {
             (Some(u), Some(p)) => build_auth_header(&u, &p),
             _ => None,
         };
+        let base = local_ipv4(&base);
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
@@ -420,6 +441,26 @@ mod tests {
             (io.disk_mbps - 391.21).abs() < 0.01,
             "disk_mbps={}",
             io.disk_mbps
+        );
+    }
+
+    /// 核心只监听 127.0.0.1，localhost 会先撞 ::1 卡 300ms 才回退，轮询就把界面冻住
+    #[test]
+    fn localhost_is_rewritten_to_ipv4() {
+        assert_eq!(local_ipv4("http://localhost:2356"), "http://127.0.0.1:2356");
+        assert_eq!(
+            local_ipv4("http://localhost:2356/"),
+            "http://127.0.0.1:2356"
+        );
+        assert_eq!(local_ipv4("http://[::1]:2356"), "http://127.0.0.1:2356");
+        assert_eq!(
+            local_ipv4("http://192.168.1.5:2356"),
+            "http://192.168.1.5:2356"
+        );
+        // 主机名只是以 localhost 开头的不算本机
+        assert_eq!(
+            local_ipv4("http://localhost.example.com:2356"),
+            "http://localhost.example.com:2356"
         );
     }
 }

@@ -66,7 +66,7 @@ impl Launcher {
             since: None,
             last_ready_check: None,
             log_path: None,
-            url,
+            url: crate::api::local_ipv4(&url),
             auth_header,
             detach: false,
         }
@@ -79,7 +79,9 @@ impl Launcher {
 
     /// GUI 重连时同步 API 地址与认证头
     pub fn set_endpoint(&mut self, url: &str, auth_header: Option<String>) {
-        self.url = url.trim_end_matches('/').to_string();
+        self.url = crate::api::local_ipv4(url)
+            .trim_end_matches('/')
+            .to_string();
         self.auth_header = auth_header;
     }
 
@@ -195,7 +197,7 @@ impl Launcher {
         } else {
             bind_port
         };
-        self.url = format!("http://localhost:{port}");
+        self.url = format!("http://127.0.0.1:{port}");
         self.set_state(CoreState::Starting);
 
         let mut cmd = Command::new(&cli);
@@ -391,6 +393,7 @@ fn api_healthy(url: &str, auth_header: &Option<String>) -> bool {
         .timeout(Duration::from_millis(1500))
         .build()
         .unwrap_or_else(|_| reqwest::blocking::Client::new());
+    let url = crate::api::local_ipv4(url);
     let mut r = client.get(format!("{}/api/version", url.trim_end_matches('/')));
     if let Some(h) = auth_header {
         r = r.header("Authorization", h);
